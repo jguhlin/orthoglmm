@@ -1,0 +1,53 @@
+[project]
+name = "orthoglmm"
+version = "0.1.0"
+description = "Orthogonal Generalized Linear Mixed Models"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+requires-python = ">=3.12"
+dependencies = [
+    "dendropy",
+    "numpy",
+    "jax",
+    "jaxlib",
+    "numpyro",
+    "uv",
+    "tqdm>=4.67.1",
+    "pyparsing>=3.2.3",
+    "matplotlib>=3.10.3",
+    "scikit-learn>=1.6.1",
+    "arviz>=0.21.0",
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["orthoglmm", "orthoglmm.phylo_relatedness", "orthoglmm.null_model", "orthoglmm.lmm"]
+
+[tool.pixi.workspace]
+channels = ["conda-forge", "bioconda"]
+platforms = ["linux-64"]
+
+[tool.pixi.pypi-dependencies]
+orthoglmm = { path = ".", editable = true }
+
+[tool.pixi.tasks]
+
+[tool.pixi.dependencies]
+uv = ">=0.7.8,<0.8"
+jupyter = ">=1.1.1,<2"
+black = ">=25.1.0,<26"
+
+[dependency-groups]
+dev = [
+    "black[jupyter]>=25.1.0",
+    "ipykernel>=6.29.5",
+    "ipywidgets>=8.1.7",
+    "jupyter>=1.1.1",
+    "pandas>=2.2.3",
+    "pip>=25.1.1",
+    "polars>=1.30.0",
+    "pyarrow>=20.0.0",
+    "tqdm>=4.67.1",
+]
