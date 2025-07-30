@@ -6,14 +6,21 @@ OrthoGLMM is a Python library for fitting generalized linear mixed models (GLMMs
 2. Building phylogenetic relatedness matrices
 3. Fitting null models with phylogenetic random effects
 4. Testing orthogroups in the context of phylogenetic relatedness
+5. **Phylogenetic GWAS for gene families** with hierarchical tree testing
 
 ## Installation
 
 ```bash
-pip install -r requirements.txt
+# Using pixi (recommended)
+pixi install
+
+# Or using uv
+uv sync
 ```
 
-## Usage
+## Quick Start
+
+### Basic Library Usage
 
 ```python
 import numpy as np
@@ -60,6 +67,675 @@ samples = test_one_orthogroup(
     null_fit=null_fit,
     logistic=False
 )
+```
+
+## Phylogenetic GWAS CLI Tool
+
+For large-scale phylogenetic GWAS analysis of gene families, use the included CLI tool:
+
+### Single Gene Family Analysis
+
+```bash
+# Test a single gene family
+pixi run python phylo_gwas_cli.py \
+    --phenotype phenotype_data.csv \
+    --phylo-matrix covariance_matrix.txt \
+    --species-list species_names.txt \
+    --gene-tree OG0001234_tree.txt \
+    --output-prefix OG0001234_results \
+    --phenotype-column Eusocial \
+    --verbose
+```
+
+### Required Input Files
+
+1. **Phenotype file** (`--phenotype`): CSV/TSV with species names and phenotype columns
+   - Must contain a species column (detected automatically: 'Species', 'Taxon', 'Organism')
+   - Phenotype column specified with `--phenotype-column`
+   - Supports binary (Yes/No, True/False, 1/0) and numeric phenotypes
+
+2. **Phylogenetic relatedness matrix** (`--phylo-matrix`): Square matrix file (space/tab-delimited)
+   - Rows and columns correspond to species in species list
+   - Typically a covariance matrix from phylogenetic relationships
+
+3. **Species list** (`--species-list`): One species name per line
+   - Order must match phylogenetic matrix rows/columns
+
+4. **Gene tree** (`--gene-tree`): Newick format tree file
+   - Contains subset of species that have the gene family
+   - Used for hierarchical testing of internal nodes
+
+### Large-Scale Batch Processing (200k+ Orthogroups)
+
+For genome-wide analysis across hundreds of thousands of orthogroups:
+
+#### 1. Setup Directory Structure
+
+```bash
+# Create organized directory structure
+mkdir -p phylo_gwas_results/{logs,individual_results,summary_tables,global_null}
+
+# Your orthogroup trees should be in a directory like:
+# orthogroup_trees/OG0000001_tree.txt
+# orthogroup_trees/OG0000002_tree.txt
+# ... (200k+ files)
+```
+
+#### 2. Generate Global Null Model (Run Once)
+
+```bash
+# Fit the global null model once - reuse across ALL orthogroups
+pixi run python phylo_gwas_cli.py \
+    --phenotype phenotype_data.csv \
+    --phylo-matrix covariance_matrix.txt \
+    --species-list species_names.txt \
+    --gene-tree orthogroup_trees/OG0000001_tree.txt \
+    --output-prefix phylo_gwas_results/global_null/global_null \
+    --phenotype-column Eusocial \
+    --global-null-model phylo_gwas_results/global_null/global_null_model.pkl \
+    --verbose
+
+echo "Global null model saved to: phylo_gwas_results/global_null/global_null_model.pkl"
+echo "This will be reused for all 200k+ orthogroups!"
+```
+
+#### 3. Create Batch Processing Script
+
+```bash
+# Create batch processing script
+cat > run_phylo_gwas_batch.sh << 'EOF'
+#!/bin/bash
+
+# Configuration
+PHENOTYPE_FILE="phenotype_data.csv"
+PHYLO_MATRIX="covariance_matrix.txt" 
+SPECIES_LIST="species_names.txt"
+PHENOTYPE_COLUMN="Eusocial"
+GLOBAL_NULL_MODEL="phylo_gwas_results/global_null/global_null_model.pkl"
+TREE_DIR="orthogroup_trees"
+RESULTS_DIR="phylo_gwas_results/individual_results"
+LOGS_DIR="phylo_gwas_results/logs"
+
+# Array job parameters (adjust for your cluster)
+TASK_ID=${SLURM_ARRAY_TASK_ID:-1}
+BATCH_SIZE=100  # Process 100 orthogroups per job
+
+# Calculate which orthogroups to process
+START_IDX=$(( (TASK_ID - 1) * BATCH_SIZE + 1 ))
+END_IDX=$(( TASK_ID * BATCH_SIZE ))
+
+echo "Processing orthogroups $START_IDX to $END_IDX"
+
+# Process batch of orthogroups
+for i in $(seq $START_IDX $END_IDX); do
+    # Format orthogroup ID with leading zeros
+    OG_ID=$(printf "OG%07d" $i)
+    TREE_FILE="$TREE_DIR/${OG_ID}_tree.txt"
+    
+    # Skip if tree file doesn't exist
+    if [[ ! -f "$TREE_FILE" ]]; then
+        echo "Skipping $OG_ID - tree file not found"
+        continue
+    fi
+    
+    echo "Processing $OG_ID..."
+    
+    # Run phylo GWAS
+    pixi run python phylo_gwas_cli.py \
+        --phenotype "$PHENOTYPE_FILE" \
+        --phylo-matrix "$PHYLO_MATRIX" \
+        --species-list "$SPECIES_LIST" \
+        --gene-tree "$TREE_FILE" \
+        --output-prefix "$RESULTS_DIR/$OG_ID" \
+        --phenotype-column "$PHENOTYPE_COLUMN" \
+        --global-null-model "$GLOBAL_NULL_MODEL" \
+        --svi-steps 3000 \
+        --num-draws 500 \
+        --min-node-size 3 \
+        2>&1 | tee "$LOGS_DIR/${OG_ID}.log"
+    
+    # Check if analysis completed successfully
+    if [[ $? -eq 0 ]] && [[ -f "$RESULTS_DIR/${OG_ID}_results.csv" ]]; then
+        echo "✅ $OG_ID completed successfully"
+    else
+        echo "❌ $OG_ID failed - check $LOGS_DIR/${OG_ID}.log"
+    fi
+done
+
+echo "Batch $TASK_ID completed"
+EOF
+
+chmod +x run_phylo_gwas_batch.sh
+```
+
+#### 4. Submit Array Jobs (SLURM example)
+
+```bash
+# Create SLURM submission script
+cat > submit_phylo_gwas.sbatch << 'EOF'
+#!/bin/bash
+#SBATCH --job-name=phylo_gwas
+#SBATCH --array=1-2000          # 200k orthogroups / 100 per job = 2000 jobs
+#SBATCH --time=2:00:00          # 2 hours per batch
+#SBATCH --mem=8G                # 8GB RAM per job
+#SBATCH --cpus-per-task=4       # 4 CPUs per job
+#SBATCH --output=phylo_gwas_results/logs/batch_%A_%a.out
+#SBATCH --error=phylo_gwas_results/logs/batch_%A_%a.err
+
+# Run the batch processing script
+./run_phylo_gwas_batch.sh
+EOF
+
+# Submit the array job
+sbatch submit_phylo_gwas.sbatch
+```
+
+#### 5. Monitor Progress and Handle Failures
+
+```bash
+# Monitor job progress
+cat > monitor_jobs.sh << 'EOF'
+#!/bin/bash
+
+RESULTS_DIR="phylo_gwas_results/individual_results"
+LOGS_DIR="phylo_gwas_results/logs"
+
+echo "📊 Phylogenetic GWAS Progress Report"
+echo "=================================="
+
+# Count completed analyses
+COMPLETED=$(find $RESULTS_DIR -name "*_results.csv" | wc -l)
+echo "✅ Completed: $COMPLETED orthogroups"
+
+# Count failed analyses  
+FAILED=$(find $LOGS_DIR -name "*.log" -exec grep -l "Error:" {} \; | wc -l)
+echo "❌ Failed: $FAILED orthogroups"
+
+# Show recent failures
+echo ""
+echo "Recent failures:"
+find $LOGS_DIR -name "*.log" -exec grep -l "Error:" {} \; | tail -5 | while read logfile; do
+    og_id=$(basename $logfile .log)
+    echo "  - $og_id: $(grep "Error:" $logfile | head -1)"
+done
+
+# Estimate time remaining
+TOTAL_EXPECTED=200000
+if [[ $COMPLETED -gt 0 ]]; then
+    PERCENT_DONE=$(echo "scale=2; $COMPLETED * 100 / $TOTAL_EXPECTED" | bc)
+    echo ""
+    echo "📈 Progress: $PERCENT_DONE% complete ($COMPLETED / $TOTAL_EXPECTED)"
+fi
+
+echo ""
+echo "🔍 Check detailed logs in: $LOGS_DIR/"
+echo "📁 Results are in: $RESULTS_DIR/"
+EOF
+
+chmod +x monitor_jobs.sh
+
+# Run monitoring
+./monitor_jobs.sh
+```
+
+#### 6. Merge Results and Identify Significant Associations
+
+```bash
+# Create results aggregation script
+cat > aggregate_results.py << 'EOF'
+#!/usr/bin/env python3
+"""
+Aggregate phylogenetic GWAS results across all orthogroups
+"""
+
+import pandas as pd
+import numpy as np
+import glob
+import os
+from pathlib import Path
+import argparse
+
+def aggregate_phylo_gwas_results(results_dir, output_prefix, p_threshold=0.05):
+    """Aggregate results from all orthogroup analyses"""
+    
+    print("🔍 Aggregating phylogenetic GWAS results...")
+    
+    # Find all result files
+    result_files = glob.glob(f"{results_dir}/*_results.csv")
+    print(f"Found {len(result_files)} result files")
+    
+    if len(result_files) == 0:
+        print("❌ No result files found!")
+        return
+    
+    all_results = []
+    failed_files = []
+    
+    for file_path in result_files:
+        try:
+            # Extract orthogroup ID from filename
+            og_id = Path(file_path).stem.replace('_results', '')
+            
+            # Read results
+            df = pd.read_csv(file_path)
+            df['orthogroup_id'] = og_id
+            
+            all_results.append(df)
+            
+        except Exception as e:
+            failed_files.append((file_path, str(e)))
+            continue
+    
+    if failed_files:
+        print(f"⚠️  Failed to read {len(failed_files)} files")
+        with open(f"{output_prefix}_failed_files.txt", 'w') as f:
+            for file_path, error in failed_files:
+                f.write(f"{file_path}\t{error}\n")
+    
+    # Combine all results
+    print("📊 Combining results...")
+    combined_df = pd.concat(all_results, ignore_index=True)
+    
+    # Save complete results
+    combined_df.to_csv(f"{output_prefix}_all_results.csv", index=False)
+    print(f"💾 All results saved: {output_prefix}_all_results.csv")
+    
+    # Analyze significance patterns
+    print("\n📈 SIGNIFICANCE ANALYSIS")
+    print("=" * 50)
+    
+    # Root test significance
+    root_tests = combined_df[combined_df['test_type'] == 'root_test']
+    root_significant = root_tests[root_tests['p_bayes'] < p_threshold]
+    
+    print(f"🎯 ROOT TESTS (Gene Family Presence/Absence):")
+    print(f"   Total orthogroups tested: {len(root_tests)}")
+    print(f"   Significant (p < {p_threshold}): {len(root_significant)} ({len(root_significant)/len(root_tests)*100:.1f}%)")
+    
+    # Internal node significance
+    internal_tests = combined_df[combined_df['test_type'] == 'internal_node']
+    internal_significant = internal_tests[internal_tests['p_bayes'] < p_threshold]
+    
+    print(f"\n🔍 INTERNAL NODE TESTS (Phylogenetic Clades):")
+    print(f"   Total nodes tested: {len(internal_tests)}")
+    print(f"   Significant (p < {p_threshold}): {len(internal_significant)} ({len(internal_significant)/len(internal_tests)*100:.1f}%)")
+    
+    # Orthogroups with ANY significant association
+    orthogroups_with_significance = combined_df[combined_df['p_bayes'] < p_threshold]['orthogroup_id'].nunique()
+    total_orthogroups = combined_df['orthogroup_id'].nunique()
+    
+    print(f"\n🏆 OVERALL SUMMARY:")
+    print(f"   Orthogroups with ANY significant association: {orthogroups_with_significance}/{total_orthogroups} ({orthogroups_with_significance/total_orthogroups*100:.1f}%)")
+    
+    # Top significant associations
+    print(f"\n🔥 TOP SIGNIFICANT ASSOCIATIONS:")
+    top_significant = combined_df[combined_df['p_bayes'] < p_threshold].sort_values('p_bayes').head(20)
+    
+    print(f"{'Orthogroup':<15} {'Test Type':<15} {'Test Label':<40} {'Effect':<8} {'P-value':<10}")
+    print("-" * 90)
+    
+    for _, row in top_significant.iterrows():
+        test_label = row.get('test_label', row.get('node_label', 'unknown'))[:38]
+        print(f"{row['orthogroup_id']:<15} {row['test_type']:<15} {test_label:<40} {row['mean_effect']:>7.3f} {row['p_bayes']:>9.2e}")
+    
+    # Save filtered results
+    significant_results = combined_df[combined_df['p_bayes'] < p_threshold]
+    significant_results.to_csv(f"{output_prefix}_significant_results.csv", index=False)
+    print(f"\n💾 Significant results saved: {output_prefix}_significant_results.csv")
+    
+    # Save summary by orthogroup
+    orthogroup_summary = combined_df.groupby('orthogroup_id').agg({
+        'p_bayes': ['min', 'count'],
+        'mean_effect': lambda x: x[combined_df.loc[x.index, 'p_bayes'].idxmin()],  # Effect of most significant test
+        'test_type': lambda x: list(x.unique())
+    }).round(6)
+    
+    orthogroup_summary.columns = ['min_p_value', 'num_tests', 'best_effect', 'test_types']
+    orthogroup_summary['significant'] = orthogroup_summary['min_p_value'] < p_threshold
+    orthogroup_summary = orthogroup_summary.sort_values('min_p_value')
+    
+    orthogroup_summary.to_csv(f"{output_prefix}_orthogroup_summary.csv")
+    print(f"💾 Orthogroup summary saved: {output_prefix}_orthogroup_summary.csv")
+    
+    return combined_df, significant_results, orthogroup_summary
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Aggregate phylogenetic GWAS results")
+    parser.add_argument("--results-dir", required=True, help="Directory containing individual result files")
+    parser.add_argument("--output-prefix", required=True, help="Output file prefix")
+    parser.add_argument("--p-threshold", type=float, default=0.05, help="P-value threshold for significance")
+    
+    args = parser.parse_args()
+    
+    aggregate_phylo_gwas_results(args.results_dir, args.output_prefix, args.p_threshold)
+EOF
+
+chmod +x aggregate_results.py
+```
+
+#### 7. Run Final Analysis
+
+```bash
+# Aggregate all results
+pixi run python aggregate_results.py \
+    --results-dir phylo_gwas_results/individual_results \
+    --output-prefix phylo_gwas_results/summary_tables/genome_wide_results \
+    --p-threshold 0.05
+
+# This creates:
+# - genome_wide_results_all_results.csv (all tests)
+# - genome_wide_results_significant_results.csv (p < 0.05 only)  
+# - genome_wide_results_orthogroup_summary.csv (best result per orthogroup)
+
+echo "🎉 Phylogenetic GWAS analysis complete!"
+echo "📊 Check results in: phylo_gwas_results/summary_tables/"
+```
+
+#### 8. Advanced Analysis Options
+
+```bash
+# Multiple testing correction with Bonferroni
+pixi run python -c "
+import pandas as pd
+import numpy as np
+
+# Load results
+df = pd.read_csv('phylo_gwas_results/summary_tables/genome_wide_results_all_results.csv')
+
+# Apply Bonferroni correction
+n_tests = len(df)
+bonferroni_threshold = 0.05 / n_tests
+df['bonferroni_significant'] = df['p_bayes'] < bonferroni_threshold
+
+print(f'Bonferroni threshold: {bonferroni_threshold:.2e}')
+print(f'Bonferroni significant tests: {df[\"bonferroni_significant\"].sum()}')
+
+# Save with correction
+df.to_csv('phylo_gwas_results/summary_tables/genome_wide_results_with_corrections.csv', index=False)
+"
+
+# Generate summary statistics
+pixi run python -c "
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Load orthogroup summary
+summary = pd.read_csv('phylo_gwas_results/summary_tables/genome_wide_results_orthogroup_summary.csv')
+
+print('📊 FINAL SUMMARY STATISTICS')
+print('=' * 40)
+print(f'Total orthogroups analyzed: {len(summary)}')
+print(f'Orthogroups with significant associations: {summary[\"significant\"].sum()}')
+print(f'Percentage significant: {summary[\"significant\"].mean()*100:.2f}%')
+print(f'Median p-value: {summary[\"min_p_value\"].median():.2e}')
+print(f'Most significant p-value: {summary[\"min_p_value\"].min():.2e}')
+"
+```
+
+### Output Files Explained
+
+Each orthogroup analysis produces:
+- `{OGID}_results.csv`: Summary table with all test results
+- `{OGID}_full_results.pkl`: Complete results including posterior samples
+
+The aggregated analysis produces:
+- `genome_wide_results_all_results.csv`: All individual tests across all orthogroups
+- `genome_wide_results_significant_results.csv`: Only significant associations
+- `genome_wide_results_orthogroup_summary.csv`: Best result per orthogroup
+
+### Performance Considerations
+
+- **Memory**: Each job uses ~8GB RAM for typical datasets
+- **Runtime**: ~1-2 minutes per orthogroup (highly variable by tree size)
+- **Storage**: ~50KB per orthogroup result file (10GB total for 200k orthogroups)
+- **Global null model reuse**: Saves ~30 seconds per orthogroup
+- **Parallelization**: Scale array jobs based on cluster capacity
+
+## Nextflow Pipeline Integration
+
+For Nextflow users, we provide a dedicated post-hoc aggregation script and example pipeline:
+
+### Post-hoc Result Combination
+
+After running individual orthogroup analyses through Nextflow, combine results using:
+
+```bash
+# Combine all results from Nextflow output
+python combine_phylo_gwas_results.py \
+    --results-pattern "phylo_gwas_output/*/OG*_results.csv" \
+    --output-prefix combined_results/genome_wide_analysis \
+    --p-threshold 0.05 \
+    --max-workers 8 \
+    --compute-fdr \
+    --verbose
+
+# Or from a specific directory
+python combine_phylo_gwas_results.py \
+    --results-dir phylo_gwas_output \
+    --output-prefix combined_results/genome_wide_analysis \
+    --verbose
+```
+
+### Output Files from Combination
+
+The combination script produces comprehensive output files:
+
+- **`genome_wide_analysis_all_results.csv`**: All individual tests across all orthogroups
+- **`genome_wide_analysis_significant_results.csv`**: Only significant associations (p < threshold)
+- **`genome_wide_analysis_orthogroup_summary.csv`**: Best result per orthogroup (critical for prioritization)
+- **`genome_wide_analysis_summary_statistics.csv`**: Overall analysis statistics
+- **`genome_wide_analysis_analysis_report.txt`**: Human-readable comprehensive report
+- **`genome_wide_analysis_failed_files.txt`**: Log of any failed analyses (if any)
+
+### Example Nextflow Pipeline
+
+See `nextflow_example.nf` for a complete pipeline that:
+1. Generates a global null model (once)
+2. Runs phylogenetic GWAS on each orthogroup in parallel  
+3. Combines all results for genome-wide analysis
+
+```bash
+# Run the example pipeline
+nextflow run nextflow_example.nf \
+    --phenotype_file phenotype_data.csv \
+    --phylo_matrix covariance_matrix.txt \
+    --species_list species_names.txt \
+    --orthogroup_trees "orthogroup_trees/*.txt" \
+    --phenotype_column Eusocial \
+    --output_dir phylo_gwas_results
+```
+
+### Key Features of the Combination Script
+
+- **Parallel Processing**: Uses multiple workers to read result files efficiently
+- **Robust Error Handling**: Tracks and reports failed analyses
+- **Comprehensive Statistics**: Detailed breakdown by test type and significance levels  
+- **Memory Efficient**: Processes large datasets without loading everything into memory
+- **FDR Correction**: Optional False Discovery Rate corrections for multiple testing
+- **Flexible Input**: Accepts glob patterns or directory paths
+- **Rich Output**: Multiple file formats for different downstream analyses
+
+### Scaling Considerations
+
+For 200k+ orthogroups:
+- **Combination time**: ~5-10 minutes for 200k orthogroups on 8 cores
+- **Memory usage**: ~2-4GB RAM during combination
+- **Output size**: ~500MB for combined results (200k orthogroups)
+- **Parallel processing**: Scales linearly with number of CPU cores
+
+### Advanced Nextflow Integration Details
+
+#### Multi-level Testing Strategy
+
+The CLI tool and combination script handle the complexity of testing **both orthogroups AND their internal nodes**:
+
+1. **Root Test**: Gene family presence vs absence across ALL species
+   - Tests whether having this gene family associates with the phenotype
+   - Uses all species (those with and without the gene family)
+
+2. **Internal Node Tests**: Phylogenetic clade associations  
+   - Tests specific evolutionary clades within the gene family tree
+   - Uses only species that HAVE the gene family
+   - Tests whether being in specific clades correlates with phenotype
+
+#### Complete Nextflow Workflow Example
+
+```bash
+# 1. Prepare your data structure
+mkdir -p {orthogroup_trees,phylo_gwas_output}
+
+# Your orthogroup trees should be named like:
+# orthogroup_trees/OG0000001_tree.txt
+# orthogroup_trees/OG0000002_tree.txt
+# ... (200k+ files)
+
+# 2. Create Nextflow configuration
+cat > nextflow.config << 'EOF'
+process {
+    executor = 'slurm'
+    queue = 'your_queue'
+    
+    withName:GENERATE_GLOBAL_NULL {
+        cpus = 4
+        memory = '16 GB'
+        time = '1h'
+    }
+    
+    withName:PHYLO_GWAS_ORTHOGROUP {
+        cpus = 4
+        memory = '8 GB' 
+        time = '30m'
+        errorStrategy = 'retry'
+        maxRetries = 2
+    }
+    
+    withName:COMBINE_RESULTS {
+        cpus = 8
+        memory = '16 GB'
+        time = '2h'
+    }
+}
+
+params {
+    max_forks = 500  // Adjust based on cluster capacity
+}
+EOF
+
+# 3. Run the complete pipeline
+nextflow run nextflow_example.nf \
+    --phenotype_file GC_master.csv \
+    --phylo_matrix covariance_matrix.txt \
+    --species_list species_names.txt \
+    --orthogroup_trees "orthogroup_trees/OG*.txt" \
+    --phenotype_column Eusocial \
+    --output_dir phylo_gwas_output \
+    -c nextflow.config \
+    -resume
+```
+
+#### Understanding the Output Structure
+
+After Nextflow completion, you'll have:
+
+```
+phylo_gwas_output/
+├── global_null/
+│   └── global_null_model.pkl          # Reused across all orthogroups
+├── individual_results/
+│   ├── OG0000001_results.csv          # 200k+ individual result files
+│   ├── OG0000001_full_results.pkl     # Full posterior samples
+│   ├── OG0000002_results.csv
+│   └── ...
+└── combined_results/
+    ├── genome_wide_all_results.csv           # ALL tests (root + internal nodes)
+    ├── genome_wide_significant_results.csv   # Only significant (p < 0.05)
+    ├── genome_wide_orthogroup_summary.csv    # Best result per orthogroup
+    ├── genome_wide_summary_statistics.csv    # Overall statistics
+    ├── genome_wide_analysis_report.txt       # Human-readable report
+    └── genome_wide_failed_files.txt          # Failed analyses (if any)
+```
+
+#### Key Insights from Combined Results
+
+The **`genome_wide_orthogroup_summary.csv`** is your most important file for prioritization:
+
+```csv
+orthogroup_id,min_p_value,num_tests,num_significant,best_test_type,best_test_label,best_effect,significant,has_significant_root,has_significant_internal
+OG0001234,2.34e-15,87,45,internal_node,clade:Apis_mellifera+Bombus_impatiens,1.245,True,False,True
+OG0005678,1.45e-12,23,12,root_test,OG0005678_presence,-0.834,True,True,True
+...
+```
+
+This tells you:
+- **Which orthogroups** have ANY significant association
+- **What type of test** was most significant (root vs internal node)
+- **Which specific clade** (if internal node test)
+- **Effect direction** (positive/negative association with phenotype)
+- **Whether root test significant** (gene family presence matters)
+- **Whether internal nodes significant** (specific clades matter)
+
+#### Interpreting Results for Biological Discovery
+
+1. **Root-significant orthogroups**: Gene families where presence/absence correlates with phenotype
+   - Look for: Gene ontology enrichment
+   - Consider: Essential vs accessory genes
+
+2. **Internal-node-significant orthogroups**: Gene families where specific evolutionary clades matter
+   - Look for: Clade-specific functional divergence  
+   - Consider: Neo-functionalization events
+
+3. **Both-significant orthogroups**: Most interesting for detailed follow-up
+   - Both gene family evolution AND presence/absence matter
+   - Prime candidates for experimental validation
+
+#### Performance Monitoring During Large Runs
+
+```bash
+# Monitor progress during pipeline execution
+watch -n 60 'echo "Completed: $(find phylo_gwas_output/individual_results -name "*_results.csv" | wc -l) / 200000 orthogroups"'
+
+# Check for failed jobs
+find phylo_gwas_output/individual_results -name "*.log" -exec grep -l "Error:" {} \; | wc -l
+
+# Estimate completion time
+echo "$(find phylo_gwas_output/individual_results -name "*_results.csv" | wc -l) completed so far"
+```
+
+#### Troubleshooting Common Issues
+
+1. **Out of memory errors**: Reduce `--num-draws` and `--svi-steps` for smaller trees
+2. **Tree parsing failures**: Check Newick format and species name matching
+3. **Slow global null model**: This is normal - reused across all orthogroups saves time overall
+4. **Many non-significant results**: Expected - most gene families won't associate with phenotype
+
+#### Post-Analysis Prioritization Strategy
+
+```bash
+# Extract top candidate orthogroups for follow-up
+pixi run python -c "
+import pandas as pd
+
+# Load orthogroup summary
+df = pd.read_csv('phylo_gwas_output/combined_results/genome_wide_orthogroup_summary.csv')
+
+# Priority 1: Genome-wide significant with Bonferroni correction
+bonferroni_threshold = 0.05 / len(df)
+priority1 = df[df['min_p_value'] < bonferroni_threshold]
+print(f'Priority 1 (Bonferroni significant): {len(priority1)} orthogroups')
+
+# Priority 2: Strong signal (p < 1e-6) with both root and internal significance  
+priority2 = df[(df['min_p_value'] < 1e-6) & df['has_significant_root'] & df['has_significant_internal']]
+print(f'Priority 2 (Strong + both test types): {len(priority2)} orthogroups')
+
+# Priority 3: Consistent internal node signals (many significant internal nodes)
+priority3 = df[(df['min_p_value'] < 1e-4) & (df['num_significant'] > df['num_tests'] * 0.5)]
+print(f'Priority 3 (Consistent internal signals): {len(priority3)} orthogroups')
+
+# Save prioritized lists
+priority1.to_csv('priority1_orthogroups.csv', index=False)
+priority2.to_csv('priority2_orthogroups.csv', index=False)  
+priority3.to_csv('priority3_orthogroups.csv', index=False)
+"
 ```
 
 ## Modules
