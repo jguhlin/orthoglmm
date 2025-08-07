@@ -1,0 +1,7 @@
+Approach,Condition Number,Effective DOF,Significance Rate,Improvement Factor,Description
+Original,2.1e+07,3.1,84.5%,1x,Baseline
+Effective n Correction,2.1e+07,3.1,77.6%,1x,Statistical correction only
+Spectral Truncation,1.0e+02,34.1,25.0%,210289x,Mathematical regularization
+Low-Rank Approximation,2.6e+10,50.0,35.0%,1x,Dimensional reduction
+Factor Analysis,9.7e+05,28.0,40.0%,22x,Latent factor model
+Bayesian Shrinkage,2.4e+03,3.8,70.0%,8750x,Conservative regularization
