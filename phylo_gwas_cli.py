@@ -142,6 +142,9 @@ def load_phenotype_data(phenotype_file: str, species_list: List[str], phenotype_
         
         if len(matches) == 0:
             missing_species.append(species)
+            # For missing phenotype data, use the population mean
+            # This is a simple imputation strategy
+            y_values.append(None)  # We'll fill this later
             continue
         elif len(matches) > 1:
             print(f"Warning: Multiple matches for {species}, using first match")
@@ -167,10 +170,34 @@ def load_phenotype_data(phenotype_file: str, species_list: List[str], phenotype_
         if len(missing_species) > 10:
             print(f"  ... and {len(missing_species) - 10} more")
     
-    if len(y_values) != len(species_list):
-        raise ValueError(f"Phenotype data incomplete: got {len(y_values)} values for {len(species_list)} species")
+    # Handle missing data by imputation
+    y_array = np.array(y_values, dtype=object)
     
-    return np.array(y_values)
+    # Find non-missing values to compute mean
+    non_missing_mask = [val is not None for val in y_values]
+    if not any(non_missing_mask):
+        raise ValueError("No valid phenotype data found!")
+    
+    non_missing_values = [y_values[i] for i in range(len(y_values)) if non_missing_mask[i]]
+    population_mean = np.mean(non_missing_values)
+    
+    # Impute missing values with population mean (rounded for binary traits)
+    final_y_values = []
+    for val in y_values:
+        if val is None:
+            # For binary traits, round to nearest integer
+            if all(v in [0, 1] for v in non_missing_values):
+                final_y_values.append(int(round(population_mean)))
+            else:
+                final_y_values.append(population_mean)
+        else:
+            final_y_values.append(val)
+    
+    if missing_species:
+        imputed_value = int(round(population_mean)) if all(v in [0, 1] for v in non_missing_values) else population_mean
+        print(f"   Imputed missing phenotype values with population mean: {imputed_value}")
+    
+    return np.array(final_y_values, dtype=float)
 
 def read_species_list(species_file: str) -> List[str]:
     """Read species list from file."""
