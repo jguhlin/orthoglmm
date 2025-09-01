@@ -118,7 +118,7 @@ def run_pipeline(orthogroup_id, gene_tree_dir, phenotype_file):
     print("--- Running Analysis Pipeline on Simulated Data ---")
     command = [
         'python',
-        'orthoglmm/pipeline.py',
+        '-m', 'orthoglmm.pipeline',  # invoke as module to satisfy relative imports
         '--orthogroup_id', orthogroup_id,
         '--gene_tree_dir', gene_tree_dir,
         '--phenotype_file', phenotype_file,
