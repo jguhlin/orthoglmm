@@ -1,0 +1,80 @@
+
+import argparse
+import dendropy
+import numpy as np
+
+def create_relatedness_matrix(species_tree_file: str, output_matrix_file: str, output_species_file: str):
+    """
+    Calculates a phylogenetic relatedness (covariance) matrix from a species tree.
+
+    Args:
+        species_tree_file: Path to the Newick file for the species tree.
+        output_matrix_file: Path to save the output covariance matrix.
+        output_species_file: Path to save the list of species.
+    """
+    print(f"--- Creating Phylogenetic Relatedness Matrix ---")
+    print(f"Loading species tree from: {species_tree_file}")
+
+    # 1. Load the phylogenetic tree using dendropy
+    tree = dendropy.Tree.get(
+        path=species_tree_file, schema="newick", preserve_underscores=True
+    )
+
+    # Get a list of species names in the order they appear in the matrix
+    species_names = [leaf.taxon.label for leaf in tree.leaf_node_iter()]
+    taxa = [leaf.taxon for leaf in tree.leaf_node_iter()]
+    n_species = len(species_names)
+    print(f"Found {n_species} species in the tree.")
+
+    # 2. Calculate the patristic distance matrix (phylogenetic distances)
+    pdm = tree.phylogenetic_distance_matrix()
+    dist_matrix = np.zeros((n_species, n_species))
+
+    for i, taxon1 in enumerate(taxa):
+        for j, taxon2 in enumerate(taxa):
+            dist_matrix[i, j] = pdm.distance(taxon1, taxon2)
+
+    # 3. Convert the distance matrix to a covariance matrix under a Brownian Motion model
+    # This is done by subtracting the distances from the maximum distance (tree height).
+    tree_height = np.max(dist_matrix)
+    cov_matrix = tree_height - dist_matrix
+
+    # 4. Standardize the covariance matrix so the diagonal elements are 1.
+    # This converts it to a correlation matrix, which is common for these analyses.
+    diag_inv_sqrt = 1.0 / np.sqrt(np.diag(cov_matrix))
+    corr_matrix = cov_matrix * np.outer(diag_inv_sqrt, diag_inv_sqrt)
+
+    # Ensure the matrix is perfectly symmetrical after floating point operations
+    corr_matrix = (corr_matrix + corr_matrix.T) / 2.0
+
+    # 5. Save the outputs
+    print(f"Saving covariance matrix to: {output_matrix_file}")
+    np.savetxt(output_matrix_file, corr_matrix, delimiter="\t")
+
+    print(f"Saving species list to: {output_species_file}")
+    np.savetxt(output_species_file, species_names, fmt="%s")
+
+    print("--- Matrix generation complete. ---")
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Create a phylogenetic relatedness matrix from a species tree.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    parser.add_argument("--species_tree", default="SpeciesTree.tre", 
+                        help="Path to the input species tree file in Newick format.")
+    parser.add_argument("--output_matrix", default="covariance_matrix.txt", 
+                        help="Path for the output covariance matrix file.")
+    parser.add_argument("--output_species", default="species_names.txt", 
+                        help="Path for the output species list file.")
+    
+    args = parser.parse_args()
+
+    create_relatedness_matrix(
+        args.species_tree, 
+        args.output_matrix, 
+        args.output_species
+    )
+
+if __name__ == "__main__":
+    main()
