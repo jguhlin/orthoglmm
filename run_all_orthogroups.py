@@ -1,11 +1,13 @@
 
 import argparse
 import glob
-import subprocess
 import json
+import os
+import subprocess
+
+import numpy as np
 import pandas as pd
 from tqdm import tqdm
-import os
 
 def run_all_analyses(gene_tree_dir: str, output_csv: str):
     """
@@ -62,6 +64,38 @@ def run_all_analyses(gene_tree_dir: str, output_csv: str):
         return
 
     results_df = pd.DataFrame(all_results)
+
+    # --- Multiple testing correction ---
+    def normal_cdf(x: np.ndarray) -> np.ndarray:
+        return 0.5 * np.erfc(-x / np.sqrt(2))
+
+    def benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
+        n = len(pvals)
+        order = np.argsort(pvals)
+        ranked = pvals[order]
+        adj = ranked * n / (np.arange(1, n + 1))
+        adj = np.minimum.accumulate(adj[::-1])[::-1]
+        out = np.empty_like(adj)
+        out[order] = np.clip(adj, 0, 1)
+        return out
+
+    effect_cols = [c for c in results_df.columns if c.endswith("_effect")]
+    for eff_col in effect_cols:
+        ci_low = eff_col.replace("_effect", "_ci_low")
+        ci_high = eff_col.replace("_effect", "_ci_high")
+        if ci_low not in results_df.columns or ci_high not in results_df.columns:
+            continue
+        se = (results_df[ci_high] - results_df[ci_low]) / (2 * 1.96)
+        se = se.replace(0, np.nan)
+        z = results_df[eff_col] / se
+        pvals = 2 * (1 - normal_cdf(np.abs(z)))
+        pval_col = eff_col.replace("_effect", "_pval")
+        fdr_col = eff_col.replace("_effect", "_fdr")
+        results_df[pval_col] = pvals
+        valid = results_df[pval_col].notna()
+        if valid.any():
+            results_df.loc[valid, fdr_col] = benjamini_hochberg(results_df.loc[valid, pval_col].values)
+
     print(f"Saving {len(results_df)} results to {output_csv}")
     results_df.to_csv(output_csv, index=False)
     print("\nDone.")

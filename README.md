@@ -35,7 +35,7 @@ pixi run python eusociality_gwas_pipeline.py \
 ✅ **No Placeholders**: Every component fully implemented with proper statistical inference  
 ✅ **Built-in Validation**: PMM controls + corbiculate bee evolutionary tests  
 ✅ **Production Ready**: Handles 200K+ orthogroups with cluster deployment  
-✅ **Complete Results Export**: All p-values, q-values, effect sizes, evolutionary events  
+✅ **Complete Results Export**: All p-values, Benjamini–Hochberg FDR-adjusted q-values, effect sizes, evolutionary events
 
 ### Testing & Validation
 
@@ -85,8 +85,12 @@ pixi run python eusociality_gwas_pipeline.py \
 
 **Output Files**:
 - `gwas_results/final_prioritization.csv` - Top candidates ranked by evidence
-- `gwas_results/stage3_node_test_results.csv` - Sister-clade contrast test results  
+- `gwas_results/stage3_node_test_results.csv` - Sister-clade contrast test results
 - `gwas_results/stage*_results.pkl` - Complete analysis results
+
+### Multiple Testing Correction
+
+Aggregated orthogroup results include raw `<effect>_pval` columns and Benjamini–Hochberg adjusted `<effect>_fdr` values that control the false-discovery rate across orthogroups.
 
 ### Documentation
 
