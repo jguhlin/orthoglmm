@@ -20,24 +20,30 @@ def create_relatedness_matrix(species_tree_file: str, output_matrix_file: str, o
         path=species_tree_file, schema="newick", preserve_underscores=True
     )
 
-    # Get a list of species names in the order they appear in the matrix
-    species_names = [leaf.taxon.label for leaf in tree.leaf_node_iter()]
-    taxa = [leaf.taxon for leaf in tree.leaf_node_iter()]
+    # Get a list of leaf nodes and associated taxa
+    leaf_nodes = list(tree.leaf_node_iter())
+    species_names = [leaf.taxon.label for leaf in leaf_nodes]
+    taxa = [leaf.taxon for leaf in leaf_nodes]
     n_species = len(species_names)
     print(f"Found {n_species} species in the tree.")
 
-    # 2. Calculate the patristic distance matrix (phylogenetic distances)
+    # 2. Compute distances from the root to each tip
+    root_dists = {leaf.taxon: leaf.distance_from_root() for leaf in leaf_nodes}
+
+    # 3. Calculate the patristic distance matrix (phylogenetic distances)
     pdm = tree.phylogenetic_distance_matrix()
-    dist_matrix = np.zeros((n_species, n_species))
+    cov_matrix = np.zeros((n_species, n_species))
 
     for i, taxon1 in enumerate(taxa):
         for j, taxon2 in enumerate(taxa):
-            dist_matrix[i, j] = pdm.distance(taxon1, taxon2)
+            dist = pdm.distance(taxon1, taxon2)
+            cov_matrix[i, j] = (root_dists[taxon1] + root_dists[taxon2] - dist) / 2.0
 
-    # 3. Convert the distance matrix to a covariance matrix under a Brownian Motion model
-    # This is done by subtracting the distances from the maximum distance (tree height).
-    tree_height = np.max(dist_matrix)
-    cov_matrix = tree_height - dist_matrix
+    # Numerical stability: ensure the matrix is positive semi-definite
+    eigvals = np.linalg.eigvalsh(cov_matrix)
+    min_eig = eigvals.min()
+    if min_eig < 0:
+        cov_matrix += np.eye(n_species) * (-min_eig + 1e-8)
 
     # 4. Standardize the covariance matrix so the diagonal elements are 1.
     # This converts it to a correlation matrix, which is common for these analyses.
