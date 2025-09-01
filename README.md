@@ -809,6 +809,9 @@ echo "$(find phylo_gwas_output/individual_results -name "*_results.csv" | wc -l)
 2. **Tree parsing failures**: Check Newick format and species name matching
 3. **Slow global null model**: This is normal - reused across all orthogroups saves time overall
 4. **Many non-significant results**: Expected - most gene families won't associate with phenotype
+5. **NaN ELBO values**: Indicates numerical instability during SVI. The pipeline warns and
+   removes these from the recorded trajectory; consider tightening priors or checking the
+   covariance matrix if this persists
 
 #### Post-Analysis Prioritization Strategy
 
