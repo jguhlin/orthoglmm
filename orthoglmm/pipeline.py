@@ -75,18 +75,44 @@ def generate_reconciliation_predictors(species_tree_file, gene_tree_file, specie
     x_losses = jnp.array([events.get(sp, {}).get("losses", 0) for sp in species_list], dtype=jnp.int32)
     return x_duplications, x_losses
 
-def run_svi(model, *args):
-    """Helper function to run SVI inference."""
+def run_svi(model, *args, num_steps=2000, window=50, tol=1e-3):
+    """Helper function to run SVI inference and track convergence metrics."""
     guide = AutoNormal(model)
     optimizer = numpyro.optim.Adam(step_size=0.01)
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
-    svi_result = svi.run(random.PRNGKey(0), 2000, *args, progress_bar=False)
-    final_elbo = float(svi_result.losses[-1])
+    svi_result = svi.run(random.PRNGKey(0), num_steps, *args, progress_bar=False)
+
+    losses = np.array(svi_result.losses)
+    final_elbo = float(losses[-1])
+
+    stabilization_iter = None
+    if len(losses) >= window:
+        for i in range(window, len(losses)):
+            improvement = losses[i - window] - losses[i]
+            if improvement < tol:
+                stabilization_iter = i
+                break
+        stalled = (losses[-window] - losses[-1]) < tol
+    else:
+        stalled = False
+
+    if stalled:
+        warnings.warn(
+            f"ELBO did not improve more than {tol} over the last {window} steps",
+            UserWarning,
+        )
+
+    convergence_info = {
+        "elbo_trajectory": losses.tolist(),
+        "stabilization_iter": stabilization_iter,
+        "stalled": stalled,
+    }
+
     posterior_samples = Predictive(
         guide, params=svi_result.params, num_samples=5000,
         return_sites=None
     )(random.PRNGKey(1), *args)
-    return posterior_samples, final_elbo
+    return posterior_samples, final_elbo, convergence_info
 
 # --- Model Definitions ---
 
@@ -174,51 +200,78 @@ def main():
 
     # --- Enrichment Tests (gene ~ phenotype) ---
     try:
-        posterior_pa, final_elbo_pa = run_svi(gene_model_logistic, x_presence, y_phenotype.astype(jnp.float32), P_reg)
-        results["pa_enrichment_effect"] = float(jnp.mean(posterior_pa['beta_pheno']))
-        results["pa_enrichment_ci_low"], results["pa_enrichment_ci_high"] = jnp.percentile(posterior_pa['beta_pheno'], jnp.array([2.5, 97.5]))
-        results["pa_enrichment_phylo_var"] = float(jnp.mean(posterior_pa['phylo_var']))
+        posterior_pa, final_elbo_pa, conv_pa = run_svi(
+            gene_model_logistic, x_presence, y_phenotype.astype(jnp.float32), P_reg
+        )
+        results["pa_enrichment_effect"] = float(jnp.mean(posterior_pa["beta_pheno"]))
+        results["pa_enrichment_ci_low"], results["pa_enrichment_ci_high"] = jnp.percentile(
+            posterior_pa["beta_pheno"], jnp.array([2.5, 97.5])
+        )
+        results["pa_enrichment_phylo_var"] = float(jnp.mean(posterior_pa["phylo_var"]))
         results["pa_enrichment_final_elbo"] = final_elbo_pa
+        results["pa_enrichment_convergence"] = conv_pa
     except Exception as e:
         results["pa_enrichment_error"] = str(e)
 
     try:
-        posterior_cn, final_elbo_cn = run_svi(gene_model_poisson, x_copynumber, y_phenotype.astype(jnp.float32), P_reg)
-        results["cn_enrichment_effect"] = float(jnp.mean(posterior_cn['beta_pheno']))
-        results["cn_enrichment_ci_low"], results["cn_enrichment_ci_high"] = jnp.percentile(posterior_cn['beta_pheno'], jnp.array([2.5, 97.5]))
-        results["cn_enrichment_phylo_var"] = float(jnp.mean(posterior_cn['phylo_var']))
+        posterior_cn, final_elbo_cn, conv_cn = run_svi(
+            gene_model_poisson, x_copynumber, y_phenotype.astype(jnp.float32), P_reg
+        )
+        results["cn_enrichment_effect"] = float(jnp.mean(posterior_cn["beta_pheno"]))
+        results["cn_enrichment_ci_low"], results["cn_enrichment_ci_high"] = jnp.percentile(
+            posterior_cn["beta_pheno"], jnp.array([2.5, 97.5])
+        )
+        results["cn_enrichment_phylo_var"] = float(jnp.mean(posterior_cn["phylo_var"]))
         results["cn_enrichment_final_elbo"] = final_elbo_cn
+        results["cn_enrichment_convergence"] = conv_cn
     except Exception as e:
         results["cn_enrichment_error"] = str(e)
 
     if x_duplications is not None and jnp.sum(x_duplications) > 0:
         try:
-            posterior_dup, final_elbo_dup = run_svi(gene_model_poisson, x_duplications, y_phenotype.astype(jnp.float32), P_reg)
-            results["dup_enrichment_effect"] = float(jnp.mean(posterior_dup['beta_pheno']))
-            results["dup_enrichment_ci_low"], results["dup_enrichment_ci_high"] = jnp.percentile(posterior_dup['beta_pheno'], jnp.array([2.5, 97.5]))
-            results["dup_enrichment_phylo_var"] = float(jnp.mean(posterior_dup['phylo_var']))
+            posterior_dup, final_elbo_dup, conv_dup = run_svi(
+                gene_model_poisson, x_duplications, y_phenotype.astype(jnp.float32), P_reg
+            )
+            results["dup_enrichment_effect"] = float(jnp.mean(posterior_dup["beta_pheno"]))
+            results["dup_enrichment_ci_low"], results["dup_enrichment_ci_high"] = jnp.percentile(
+                posterior_dup["beta_pheno"], jnp.array([2.5, 97.5])
+            )
+            results["dup_enrichment_phylo_var"] = float(jnp.mean(posterior_dup["phylo_var"]))
             results["dup_enrichment_final_elbo"] = final_elbo_dup
+            results["dup_enrichment_convergence"] = conv_dup
         except Exception as e:
             results["dup_enrichment_error"] = str(e)
 
     if x_losses is not None and jnp.sum(x_losses) > 0:
         try:
-            posterior_loss, final_elbo_loss = run_svi(gene_model_poisson, x_losses, y_phenotype.astype(jnp.float32), P_reg)
-            results["loss_enrichment_effect"] = float(jnp.mean(posterior_loss['beta_pheno']))
-            results["loss_enrichment_ci_low"], results["loss_enrichment_ci_high"] = jnp.percentile(posterior_loss['beta_pheno'], jnp.array([2.5, 97.5]))
-            results["loss_enrichment_phylo_var"] = float(jnp.mean(posterior_loss['phylo_var']))
+            posterior_loss, final_elbo_loss, conv_loss = run_svi(
+                gene_model_poisson, x_losses, y_phenotype.astype(jnp.float32), P_reg
+            )
+            results["loss_enrichment_effect"] = float(jnp.mean(posterior_loss["beta_pheno"]))
+            results["loss_enrichment_ci_low"], results["loss_enrichment_ci_high"] = jnp.percentile(
+                posterior_loss["beta_pheno"], jnp.array([2.5, 97.5])
+            )
+            results["loss_enrichment_phylo_var"] = float(jnp.mean(posterior_loss["phylo_var"]))
             results["loss_enrichment_final_elbo"] = final_elbo_loss
+            results["loss_enrichment_convergence"] = conv_loss
         except Exception as e:
             results["loss_enrichment_error"] = str(e)
 
     # --- Gene Effect Tests (phenotype ~ gene) ---
     try:
-        posterior_rs, final_elbo_rs = run_svi(pmm_logistic_random_slope, y_phenotype, x_presence, P_reg)
-        results["pa_rs_effect"] = float(jnp.mean(posterior_rs['beta_gene_mean']))
-        results["pa_rs_ci_low"], results["pa_rs_ci_high"] = jnp.percentile(posterior_rs['beta_gene_mean'], jnp.array([2.5, 97.5]))
-        results["pa_rs_slope_variance"] = float(jnp.mean(posterior_rs['phylo_var_slope']))
-        results["pa_rs_intercept_variance"] = float(jnp.mean(posterior_rs['phylo_var_intercept']))
+        posterior_rs, final_elbo_rs, conv_rs = run_svi(
+            pmm_logistic_random_slope, y_phenotype, x_presence, P_reg
+        )
+        results["pa_rs_effect"] = float(jnp.mean(posterior_rs["beta_gene_mean"]))
+        results["pa_rs_ci_low"], results["pa_rs_ci_high"] = jnp.percentile(
+            posterior_rs["beta_gene_mean"], jnp.array([2.5, 97.5])
+        )
+        results["pa_rs_slope_variance"] = float(jnp.mean(posterior_rs["phylo_var_slope"]))
+        results["pa_rs_intercept_variance"] = float(
+            jnp.mean(posterior_rs["phylo_var_intercept"])
+        )
         results["pa_rs_final_elbo"] = final_elbo_rs
+        results["pa_rs_convergence"] = conv_rs
     except Exception as e:
         results["pa_rs_error"] = str(e)
 
@@ -246,11 +299,16 @@ def main():
                         
                         node_test_result = {"node_id": node_count, "n_in_clade": n_in_clade}
                         try:
-                            posterior_node, final_elbo_node = run_svi(phenotype_model_logistic, y_subset, clade_membership, P_subset)
-                            node_test_result["clade_effect"] = float(jnp.mean(posterior_node['beta_gene']))
-                            node_test_result["clade_ci_low"], node_test_result["clade_ci_high"] = jnp.percentile(posterior_node['beta_gene'], jnp.array([2.5, 97.5]))
-                            node_test_result["clade_phylo_var"] = float(jnp.mean(posterior_node['phylo_var']))
+                            posterior_node, final_elbo_node, conv_node = run_svi(
+                                phenotype_model_logistic, y_subset, clade_membership, P_subset
+                            )
+                            node_test_result["clade_effect"] = float(jnp.mean(posterior_node["beta_gene"]))
+                            node_test_result["clade_ci_low"], node_test_result["clade_ci_high"] = jnp.percentile(
+                                posterior_node["beta_gene"], jnp.array([2.5, 97.5])
+                            )
+                            node_test_result["clade_phylo_var"] = float(jnp.mean(posterior_node["phylo_var"]))
                             node_test_result["clade_final_elbo"] = final_elbo_node
+                            node_test_result["convergence"] = conv_node
                         except Exception as e:
                             node_test_result["error"] = str(e)
                         results["node_tests"].append(node_test_result)
