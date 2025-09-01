@@ -83,7 +83,7 @@ def simulate_gene_tree(species_list, associated_species, output_file, scenario, 
 
     t = Tree()
     if scenario == "copy_number":
-        copies = []
+        leaf_names = []
         seed = int(jax.random.randint(rng_key, (), 0, 1_000_000))
         rng = np.random.default_rng(seed)
         for sp in species_list:
@@ -97,9 +97,10 @@ def simulate_gene_tree(species_list, associated_species, output_file, scenario, 
                 dispersion = 1.0
                 p = dispersion / (dispersion + mean)
                 num_copies = rng.negative_binomial(dispersion, p)
-            copies.extend([sp] * num_copies)
-        t.populate(len(copies), names_library=copies, reuse_names=True)
-        print(f"Copy number scenario: created tree with {len(copies)} total copies (overdispersed counts).")
+            for i in range(num_copies):
+                leaf_names.append(f"{sp}_{i+1}")
+        t.populate(len(leaf_names), names_library=leaf_names)
+        print(f"Copy number scenario: created tree with {len(leaf_names)} total copies (overdispersed counts).")
     else:
         t.populate(len(present_species), names_library=present_species)
     
