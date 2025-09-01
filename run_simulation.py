@@ -84,16 +84,22 @@ def simulate_gene_tree(species_list, associated_species, output_file, scenario, 
     t = Tree()
     if scenario == "copy_number":
         copies = []
+        seed = int(jax.random.randint(rng_key, (), 0, 1_000_000))
+        rng = np.random.default_rng(seed)
         for sp in species_list:
             if sp in associated_species:
-                num_copies = int(jax.random.poisson(rng_key, 1.5) + 1) # 1 to ~5 copies
-                copies.extend([sp] * num_copies)
+                mean = 3.0
+                dispersion = 1.0
+                p = dispersion / (dispersion + mean)
+                num_copies = rng.negative_binomial(dispersion, p) + 1
             else:
-                # Chance to have a single copy even if not associated
-                if jax.random.bernoulli(rng_key, p=0.1):
-                    copies.append(sp)
+                mean = 0.5
+                dispersion = 1.0
+                p = dispersion / (dispersion + mean)
+                num_copies = rng.negative_binomial(dispersion, p)
+            copies.extend([sp] * num_copies)
         t.populate(len(copies), names_library=copies, reuse_names=True)
-        print(f"Copy number scenario: created tree with {len(copies)} total copies.")
+        print(f"Copy number scenario: created tree with {len(copies)} total copies (overdispersed counts).")
     else:
         t.populate(len(present_species), names_library=present_species)
     

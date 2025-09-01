@@ -113,6 +113,20 @@ def gene_model_poisson(y_counts, x_pheno, P_reg):
     rate = jnp.exp(log_rate)
     numpyro.sample("y", dist.Poisson(rate), obs=y_counts)
 
+def gene_model_neg_binomial(y_counts, x_pheno, P_reg):
+    """Models gene counts (y_counts) with a Gamma–Poisson (negative binomial) likelihood."""
+    n_species = y_counts.shape[0]
+    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.5))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    phylo_cov = phylo_var * P_reg + 1e-6 * jnp.eye(n_species)
+    phylo_effects = numpyro.sample("phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov))
+    log_mean = intercept + x_pheno * beta_pheno + phylo_effects
+    mean = jnp.exp(log_mean)
+    dispersion = numpyro.sample("dispersion", dist.Gamma(2.0, 2.0))
+    probs = dispersion / (dispersion + mean)
+    numpyro.sample("y", dist.NegativeBinomial(total_count=dispersion, probs=probs), obs=y_counts)
+
 def phenotype_model_logistic(y_pheno, x_gene, P_reg):
     """Models a phenotype (y_pheno) as a function of a gene predictor (x_gene)."""
     n_species = y_pheno.shape[0]
@@ -183,7 +197,7 @@ def main():
         results["pa_enrichment_error"] = str(e)
 
     try:
-        posterior_cn, final_elbo_cn = run_svi(gene_model_poisson, x_copynumber, y_phenotype.astype(jnp.float32), P_reg)
+        posterior_cn, final_elbo_cn = run_svi(gene_model_neg_binomial, x_copynumber, y_phenotype.astype(jnp.float32), P_reg)
         results["cn_enrichment_effect"] = float(jnp.mean(posterior_cn['beta_pheno']))
         results["cn_enrichment_ci_low"], results["cn_enrichment_ci_high"] = jnp.percentile(posterior_cn['beta_pheno'], jnp.array([2.5, 97.5]))
         results["cn_enrichment_phylo_var"] = float(jnp.mean(posterior_cn['phylo_var']))
@@ -193,7 +207,7 @@ def main():
 
     if x_duplications is not None and jnp.sum(x_duplications) > 0:
         try:
-            posterior_dup, final_elbo_dup = run_svi(gene_model_poisson, x_duplications, y_phenotype.astype(jnp.float32), P_reg)
+            posterior_dup, final_elbo_dup = run_svi(gene_model_neg_binomial, x_duplications, y_phenotype.astype(jnp.float32), P_reg)
             results["dup_enrichment_effect"] = float(jnp.mean(posterior_dup['beta_pheno']))
             results["dup_enrichment_ci_low"], results["dup_enrichment_ci_high"] = jnp.percentile(posterior_dup['beta_pheno'], jnp.array([2.5, 97.5]))
             results["dup_enrichment_phylo_var"] = float(jnp.mean(posterior_dup['phylo_var']))
@@ -203,7 +217,7 @@ def main():
 
     if x_losses is not None and jnp.sum(x_losses) > 0:
         try:
-            posterior_loss, final_elbo_loss = run_svi(gene_model_poisson, x_losses, y_phenotype.astype(jnp.float32), P_reg)
+            posterior_loss, final_elbo_loss = run_svi(gene_model_neg_binomial, x_losses, y_phenotype.astype(jnp.float32), P_reg)
             results["loss_enrichment_effect"] = float(jnp.mean(posterior_loss['beta_pheno']))
             results["loss_enrichment_ci_low"], results["loss_enrichment_ci_high"] = jnp.percentile(posterior_loss['beta_pheno'], jnp.array([2.5, 97.5]))
             results["loss_enrichment_phylo_var"] = float(jnp.mean(posterior_loss['phylo_var']))
