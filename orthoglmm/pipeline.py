@@ -14,7 +14,14 @@ from ete3 import Tree
 from collections import Counter
 from numpyro.infer import SVI, Trace_ELBO, Predictive
 from numpyro.infer.autoguide import AutoNormal
-from .reconciliation import reconcile_and_count_events
+
+# Allow this script to be executed directly or as a module
+if __package__ is None or __package__ == "":
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, parent)
+    from orthoglmm.reconciliation import reconcile_and_count_events
+else:
+    from .reconciliation import reconcile_and_count_events
 
 def load_data(species_list_file, cov_matrix_file, phenotype_file, phenotype_column):
     """Loads all the necessary data for the analysis."""
