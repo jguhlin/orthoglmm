@@ -271,7 +271,15 @@ def main():
         default=10,
         help="Minimum number of species for a clade to be tested.",
     )
+    parser.add_argument(
+        "--output_file",
+        type=str,
+        default=None,
+        help="Path to write JSON results (default: <orthogroup_id>.json)",
+    )
     args = parser.parse_args()
+
+    output_file = args.output_file or f"{args.orthogroup_id}.json"
 
     species_list, P_reg, y_phenotype = load_data(
         args.species_list, args.cov_matrix, args.phenotype_file, args.phenotype_column
@@ -281,14 +289,12 @@ def main():
     try:
         gene_tree = Tree(gene_tree_file, format=1)
     except Exception as e:
-        print(
-            json.dumps(
-                {
-                    "orthogroup_id": args.orthogroup_id,
-                    "error": f"Error loading gene tree: {e}",
-                }
-            )
-        )
+        error_result = {
+            "orthogroup_id": args.orthogroup_id,
+            "error": f"Error loading gene tree: {e}",
+        }
+        with open(output_file, "w") as fh:
+            json.dump(error_result, fh, default=float)
         sys.exit(0)
 
     x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
@@ -297,14 +303,12 @@ def main():
     )
 
     if x_presence is None or jnp.sum(x_presence) == 0:
-        print(
-            json.dumps(
-                {
-                    "orthogroup_id": args.orthogroup_id,
-                    "error": "No species with gene present in tree.",
-                }
-            )
-        )
+        error_result = {
+            "orthogroup_id": args.orthogroup_id,
+            "error": "No species with gene present in tree.",
+        }
+        with open(output_file, "w") as fh:
+            json.dump(error_result, fh, default=float)
         sys.exit(0)
 
     results = {"orthogroup_id": args.orthogroup_id}
@@ -458,7 +462,8 @@ def main():
                             node_test_result["error"] = str(e)
                         results["node_tests"].append(node_test_result)
 
-    print(json.dumps(results, default=float))
+    with open(output_file, "w") as fh:
+        json.dump(results, fh, default=float)
 
 
 if __name__ == "__main__":
