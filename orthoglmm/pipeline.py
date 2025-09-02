@@ -15,6 +15,17 @@ from collections import Counter
 from numpyro.infer import SVI, Trace_ELBO, Predictive
 from numpyro.infer.autoguide import AutoNormal
 
+# -----------------------------------------------------------------------------
+# Utility functions
+# -----------------------------------------------------------------------------
+
+
+def _ensure_finite(name, array):
+    """Raise a ``ValueError`` if ``array`` contains NaN or infinite values."""
+    arr = jnp.asarray(array)
+    if not bool(jnp.isfinite(arr).all()):
+        raise ValueError(f"{name} contains NaN or infinite values")
+
 # Allow this script to be executed directly or as a module
 if __package__ is None or __package__ == "":
     parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +40,7 @@ def load_data(species_list_file, cov_matrix_file, phenotype_file, phenotype_colu
     species_list = np.loadtxt(species_list_file, dtype=str).tolist()
     n_species = len(species_list)
     P_reg = jnp.array(np.loadtxt(cov_matrix_file))
+    _ensure_finite("covariance matrix", P_reg)
     if P_reg.shape[0] != n_species:
         raise ValueError(
             "Mismatch between species list and covariance matrix dimensions."
@@ -62,6 +74,7 @@ def load_data(species_list_file, cov_matrix_file, phenotype_file, phenotype_colu
     if pheno_df_aligned["pheno_binary"].isnull().any():
         pheno_df_aligned["pheno_binary"] = pheno_df_aligned["pheno_binary"].fillna(0)
     y_phenotype = jnp.array(pheno_df_aligned["pheno_binary"].values, dtype=jnp.int32)
+    _ensure_finite("phenotype vector", y_phenotype)
     return species_list, P_reg, y_phenotype
 
 
@@ -116,15 +129,12 @@ def run_svi(model, *args, num_steps=2000, window=50, tol=1e-3):
     svi_result = svi.run(random.PRNGKey(0), num_steps, *args, progress_bar=False)
 
     losses = np.array(svi_result.losses)
-    # NaN values may appear in the ELBO trajectory when optimization diverges or encounters
-    # invalid values.  Warn the user and drop these entries to avoid propagating them through
-    # downstream JSON output.
-    if np.isnan(losses).any():
-        warnings.warn(
-            "NaN values encountered in ELBO trajectory; check data and priors for numerical issues.",
-            UserWarning,
+    # Guard against numerical issues in the ELBO trajectory, which often stem from
+    # invalid input data. Fail fast so the caller can address the underlying problem.
+    if not np.isfinite(losses).all():
+        raise ValueError(
+            "Non-finite values encountered in ELBO trajectory; check data and priors for numerical issues."
         )
-        losses = losses[~np.isnan(losses)]
     final_elbo = float(losses[-1])
 
     stabilization_iter = None
@@ -298,9 +308,15 @@ def main():
         sys.exit(0)
 
     x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
+    _ensure_finite("gene presence vector", x_presence)
+    _ensure_finite("gene copy number vector", x_copynumber)
     x_duplications, x_losses = generate_reconciliation_predictors(
         args.species_tree, gene_tree_file, species_list
     )
+    if x_duplications is not None:
+        _ensure_finite("duplication counts", x_duplications)
+    if x_losses is not None:
+        _ensure_finite("loss counts", x_losses)
 
     if x_presence is None or jnp.sum(x_presence) == 0:
         error_result = {
