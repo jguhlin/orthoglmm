@@ -9,7 +9,22 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-def run_all_analyses(gene_tree_dir: str, output_csv: str):
+def run_all_analyses(
+    gene_tree_dir: str,
+    output_csv: str,
+    species_list: str,
+    cov_matrix: str,
+    phenotype_file: str,
+    phenotype_column: str,
+    species_tree: str,
+    svi_steps: int,
+    svi_step_size: float,
+    mvn_jitter: float,
+    posterior_samples: int,
+    run_node_tests: bool,
+    min_clade_size: int,
+    output_dir: str,
+):
     """
     Runs the orthoglmm pipeline for all orthogroups found in a directory
     and compiles the results into a single CSV file.
@@ -29,32 +44,46 @@ def run_all_analyses(gene_tree_dir: str, output_csv: str):
 
     print(f"Found {len(orthogroup_files)} orthogroups to analyze.")
 
+    os.makedirs(output_dir, exist_ok=True)
     all_results = []
     # 2. Loop through each orthogroup and run the pipeline
     for tree_file in tqdm(orthogroup_files, desc="Analyzing Orthogroups"):
         orthogroup_id = os.path.basename(tree_file).replace("_tree.txt", "")
         
+        output_json = os.path.join(output_dir, f"{orthogroup_id}.json")
         command = [
             'python',
             'orthoglmm/pipeline.py',
-            '--orthogroup_id',
-            orthogroup_id,
-            '--gene_tree_dir',
-            gene_tree_dir
+            '--orthogroup_id', orthogroup_id,
+            '--gene_tree_dir', gene_tree_dir,
+            '--species_list', species_list,
+            '--cov_matrix', cov_matrix,
+            '--phenotype_file', phenotype_file,
+            '--phenotype_column', phenotype_column,
+            '--species_tree', species_tree,
+            '--svi-steps', str(svi_steps),
+            '--svi-step-size', str(svi_step_size),
+            '--mvn-jitter', str(mvn_jitter),
+            '--posterior-samples', str(posterior_samples),
+            '--min_clade_size', str(min_clade_size),
+            '--output_file', output_json,
         ]
+        if run_node_tests:
+            command.append('--run-node-tests')
+        else:
+            command.append('--no-run-node-tests')
 
         try:
-            process = subprocess.run(
-                command, check=True, capture_output=True, text=True
-            )
-            # The last line of stdout should be our JSON result
-            result_line = process.stdout.strip().split('\n')[-1]
-            result = json.loads(result_line)
+            subprocess.run(command, check=True, capture_output=False, text=True)
+            # Load result from JSON file written by the pipeline
+            with open(output_json) as fh:
+                result = json.load(fh)
             all_results.append(result)
-        except (subprocess.CalledProcessError, json.JSONDecodeError, IndexError) as e:
+        except subprocess.CalledProcessError as e:
             print(f"\nError processing {orthogroup_id}: {e}")
-            print(f"   STDOUT: {process.stdout}")
-            print(f"   STDERR: {process.stderr}")
+            all_results.append({"orthogroup_id": orthogroup_id, "error": str(e)})
+        except Exception as e:
+            print(f"\nError reading result for {orthogroup_id}: {e}")
             all_results.append({"orthogroup_id": orthogroup_id, "error": str(e)})
 
     # 3. Compile results into a DataFrame and save
@@ -105,14 +134,47 @@ def main():
         description="Run the full orthoglmm analysis pipeline on all orthogroups.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("--gene_tree_dir", default="./data", 
+    parser.add_argument("--gene_tree_dir", default="./data",
                         help="Directory containing the orthogroup gene tree files.")
-    parser.add_argument("--output_csv", default="orthogroup_results.csv", 
+    parser.add_argument("--output_csv", default="orthogroup_results.csv",
                         help="Path to save the final aggregated results CSV.")
-    
+    parser.add_argument("--output_dir", default=".", help="Directory to write per-OG JSON results.")
+
+    # Pass-through inputs to pipeline
+    parser.add_argument("--species_list", default="species_names_new.txt")
+    parser.add_argument("--cov_matrix", default="covariance_matrix_new_regularized.txt")
+    parser.add_argument("--phenotype_file", required=True)
+    parser.add_argument("--phenotype_column", required=True)
+    parser.add_argument("--species_tree", default="SpeciesTree.tre")
+
+    # Robust inference tuning
+    parser.add_argument("--svi-steps", type=int, default=4000)
+    parser.add_argument("--svi-step-size", type=float, default=0.001)
+    parser.add_argument("--mvn-jitter", type=float, default=1e-3)
+    parser.add_argument("--posterior-samples", type=int, default=5000)
+
+    # Node testing options
+    parser.add_argument("--run-node-tests", default=True, action=argparse.BooleanOptionalAction)
+    parser.add_argument("--min_clade_size", type=int, default=10)
+
     args = parser.parse_args()
 
-    run_all_analyses(args.gene_tree_dir, args.output_csv)
+    run_all_analyses(
+        gene_tree_dir=args.gene_tree_dir,
+        output_csv=args.output_csv,
+        species_list=args.species_list,
+        cov_matrix=args.cov_matrix,
+        phenotype_file=args.phenotype_file,
+        phenotype_column=args.phenotype_column,
+        species_tree=args.species_tree,
+        svi_steps=args.svi_steps,
+        svi_step_size=args.svi_step_size,
+        mvn_jitter=args.mvn_jitter,
+        posterior_samples=args.posterior_samples,
+        run_node_tests=args.run_node_tests,
+        min_clade_size=args.min_clade_size,
+        output_dir=args.output_dir,
+    )
 
 if __name__ == "__main__":
     main()

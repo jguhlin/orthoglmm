@@ -35,11 +35,23 @@ else:
     from .reconciliation import reconcile_and_count_events
 
 
-def load_data(species_list_file, cov_matrix_file, phenotype_file, phenotype_column):
-    """Loads all the necessary data for the analysis."""
+def load_data(
+    species_list_file,
+    cov_matrix_file,
+    phenotype_file,
+    phenotype_column,
+    drop_missing_phenotypes: bool = True,
+):
+    """Loads all the necessary data for the analysis.
+
+    If ``drop_missing_phenotypes`` is True, species with ambiguous/absent phenotype
+    annotations are removed (and the covariance and species list are filtered to match).
+    """
     species_list = np.loadtxt(species_list_file, dtype=str).tolist()
     n_species = len(species_list)
     P_reg = jnp.array(np.loadtxt(cov_matrix_file))
+    # Ensure exact symmetry to avoid MVN numerical issues due to tiny asymmetries
+    P_reg = 0.5 * (P_reg + P_reg.T)
     _ensure_finite("covariance matrix", P_reg)
     if P_reg.shape[0] != n_species:
         raise ValueError(
@@ -63,17 +75,35 @@ def load_data(species_list_file, cov_matrix_file, phenotype_file, phenotype_colu
     pheno_df = pd.read_csv(phenotype_file, sep="\t")
     pheno_df.columns = pheno_df.columns.str.strip()
 
-    def to_binary(x):
+    def to_binary_or_nan(x):
         val = str(x).strip().lower()
-        if val in ["yes", "eusocial", "1", "1.0", "true"]:
+        pos = {"yes", "eusocial", "1", "1.0", "true"}
+        neg = {"no", "solitary", "0", "0.0", "false"}
+        missing = {"", "na", "nan", "none", "unknown"}
+        if val in pos:
             return 1
-        return 0
+        if val in neg:
+            return 0
+        if val in missing:
+            return np.nan
+        # Unrecognized: treat as missing to avoid biasing toward 0
+        return np.nan
 
-    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(to_binary)
+    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(to_binary_or_nan)
     pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
-    if pheno_df_aligned["pheno_binary"].isnull().any():
-        pheno_df_aligned["pheno_binary"] = pheno_df_aligned["pheno_binary"].fillna(0)
-    y_phenotype = jnp.array(pheno_df_aligned["pheno_binary"].values, dtype=jnp.int32)
+    mask = ~pheno_df_aligned["pheno_binary"].isna()
+    if drop_missing_phenotypes:
+        # Filter species list and covariance to observed phenotypes only
+        kept_idx = np.where(mask.values)[0]
+        if kept_idx.size == 0:
+            raise ValueError("No species with non-missing phenotype after filtering.")
+        species_list = [species_list[i] for i in kept_idx]
+        P_reg = P_reg[jnp.array(kept_idx)][:, jnp.array(kept_idx)]
+        pheno_vals = pheno_df_aligned["pheno_binary"].values[kept_idx]
+    else:
+        # If not dropping, impute missing with NaN sentinel and raise later if used
+        pheno_vals = pheno_df_aligned["pheno_binary"].values
+    y_phenotype = jnp.array(pheno_vals, dtype=jnp.int32)
     _ensure_finite("phenotype vector", y_phenotype)
     return species_list, P_reg, y_phenotype
 
@@ -121,10 +151,19 @@ def generate_reconciliation_predictors(species_tree_file, gene_tree_file, specie
     return x_duplications, x_losses
 
 
-def run_svi(model, *args, num_steps=2000, window=50, tol=1e-3):
+def run_svi(
+    model,
+    *args,
+    num_steps=4000,
+    step_size=0.001,
+    posterior_samples=5000,
+    window=50,
+    tol=1e-3,
+):
     """Helper function to run SVI inference and track convergence metrics."""
     guide = AutoNormal(model)
-    optimizer = numpyro.optim.Adam(step_size=0.01)
+    # Use a smaller step size to improve numerical stability during SVI.
+    optimizer = numpyro.optim.Adam(step_size=step_size)
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
     svi_result = svi.run(random.PRNGKey(0), num_steps, *args, progress_bar=False)
 
@@ -150,7 +189,7 @@ def run_svi(model, *args, num_steps=2000, window=50, tol=1e-3):
 
     if stalled:
         warnings.warn(
-            f"ELBO did not improve more than {tol} over the last {window} steps",
+            f"ELBO loss did not improve more than {tol} over the last {window} steps",
             UserWarning,
         )
 
@@ -161,21 +200,27 @@ def run_svi(model, *args, num_steps=2000, window=50, tol=1e-3):
     }
 
     posterior_samples = Predictive(
-        guide, params=svi_result.params, num_samples=5000, return_sites=None
+        guide, params=svi_result.params, num_samples=posterior_samples, return_sites=None
     )(random.PRNGKey(1), *args)
-    return posterior_samples, final_elbo, convergence_info
+    # Also return the final loss explicitly for clarity.
+    return posterior_samples, final_elbo, {
+        **convergence_info,
+        "final_loss": final_elbo,
+        "loss_trajectory": losses.tolist(),
+    }
 
 
 # --- Model Definitions ---
 
 
-def gene_model_logistic(y_gene, x_pheno, P_reg):
+def gene_model_logistic(y_gene, x_pheno, P_reg, jitter: float = 1e-3):
     """Models gene presence (y_gene) as a function of a phenotype (x_pheno)."""
     n_species = y_gene.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.5))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    phylo_cov = phylo_var * P_reg + 1e-6 * jnp.eye(n_species)
+    # Increase jitter to stabilize MVN covariance
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -183,28 +228,56 @@ def gene_model_logistic(y_gene, x_pheno, P_reg):
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_gene)
 
 
-def gene_model_poisson(y_counts, x_pheno, P_reg):
+def gene_model_poisson(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
     """Models gene counts (y_counts) as a function of a phenotype (x_pheno)."""
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.5))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    phylo_cov = phylo_var * P_reg + 1e-6 * jnp.eye(n_species)
+    # Increase jitter to stabilize MVN covariance
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
     log_rate = intercept + x_pheno * beta_pheno + phylo_effects
-    rate = jnp.exp(log_rate)
+    # Clamp the log-rate to avoid exp overflow and non-finite ELBO values
+    rate = jnp.exp(jnp.clip(log_rate, -20.0, 20.0))
     numpyro.sample("y", dist.Poisson(rate), obs=y_counts)
 
 
-def phenotype_model_logistic(y_pheno, x_gene, P_reg):
+def gene_model_nb(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
+    """Negative Binomial (Gamma-Poisson) PMM for counts with overdispersion.
+
+    NB2 parameterization via Gamma-Poisson mixture: Var = mu + alpha * mu^2.
+    """
+    n_species = y_counts.shape[0]
+    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
+    phylo_effects = numpyro.sample(
+        "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
+    )
+    log_mu = intercept + x_pheno * beta_pheno + phylo_effects
+    mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
+    # Overdispersion alpha (>= 0). HalfCauchy prior provides heavy tails.
+    alpha = numpyro.sample("overdisp_alpha", dist.HalfCauchy(1.0))
+    # Gamma-Poisson mixture: theta ~ Gamma(k, r), y ~ Poisson(theta)
+    # NB2 mapping: k = 1/alpha, r = 1/(alpha * mu)
+    k = 1.0 / (alpha + 1e-8)
+    r = 1.0 / (alpha * mu + 1e-8)
+    theta = numpyro.sample("theta", dist.Gamma(concentration=k, rate=r))
+    numpyro.sample("y", dist.Poisson(theta), obs=y_counts)
+
+
+def phenotype_model_logistic(y_pheno, x_gene, P_reg, jitter: float = 1e-3):
     """Models a phenotype (y_pheno) as a function of a gene predictor (x_gene)."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 2.5))
+    beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    phylo_cov = phylo_var * P_reg + 1e-6 * jnp.eye(n_species)
+    # Increase jitter to stabilize MVN covariance
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -212,26 +285,114 @@ def phenotype_model_logistic(y_pheno, x_gene, P_reg):
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
 
 
-def pmm_logistic_random_slope(y_pheno, x_gene, P_reg):
+def pmm_logistic_random_slope(y_pheno, x_gene, P_reg, jitter: float = 1e-3):
     """Bayesian PMM with phylogenetic random slopes for a binary outcome."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 2.5))
+    beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 2.0))
     phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfCauchy(1.0))
-    phylo_cov_intercept = phylo_var_intercept * P_reg + 1e-6 * jnp.eye(n_species)
+    # Increase jitter to stabilize MVN covariance
+    phylo_cov_intercept = phylo_var_intercept * P_reg + jitter * jnp.eye(n_species)
     phylo_effects_intercept = numpyro.sample(
         "phylo_effects_intercept",
         dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov_intercept),
     )
     phylo_var_slope = numpyro.sample("phylo_var_slope", dist.HalfCauchy(1.0))
-    phylo_cov_slope = phylo_var_slope * P_reg + 1e-6 * jnp.eye(n_species)
+    # Increase jitter to stabilize MVN covariance
+    phylo_cov_slope = phylo_var_slope * P_reg + jitter * jnp.eye(n_species)
+    # Species-specific slope deviations with phylogenetic covariance
     phylo_effects_slope = numpyro.sample(
         "phylo_effects_slope",
         dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov_slope),
     )
+    # Random-slope formulation: slope varies by species around global mean
     beta_gene_per_species = beta_gene_mean + phylo_effects_slope
     mu = intercept + x_gene * beta_gene_per_species + phylo_effects_intercept
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
+
+# -----------------------------------------------------------------------------
+# Result helpers for clearer naming and interpretability
+# -----------------------------------------------------------------------------
+
+def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv):
+    beta = posterior[beta_key]
+    mean = float(jnp.mean(beta))
+    ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
+    or_point = float(jnp.exp(mean))
+    or_samples = jnp.exp(beta)
+    or_mean = float(jnp.mean(or_samples))
+    or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
+    phylo_var_mean = float(jnp.mean(posterior[phylo_var_key]))
+    pr_gt0 = float(jnp.mean(beta > 0))
+    pr_lt0 = 1.0 - pr_gt0
+    bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
+
+    # Backwards-compatible flat keys
+    results[f"{old_prefix}_effect"] = mean
+    results[f"{old_prefix}_ci_low"] = float(ci_low)
+    results[f"{old_prefix}_ci_high"] = float(ci_high)
+    results[f"{old_prefix}_phylo_var"] = phylo_var_mean
+    results[f"{old_prefix}_final_elbo"] = conv.get("final_loss", None)
+    results[f"{old_prefix}_convergence"] = conv
+
+    # New structured, human-readable key
+    results[new_key] = {
+        "description": desc,
+        "family": "logistic",
+        "effect_logit": mean,
+        "ci_logit": [float(ci_low), float(ci_high)],
+        "odds_ratio": or_mean,
+        "odds_ratio_point": or_point,
+        "ci_or": [float(or_low), float(or_high)],
+        "phylo_var_mean": phylo_var_mean,
+        "post_pr_gt0": pr_gt0,
+        "post_pr_lt0": pr_lt0,
+        "bayes_two_sided": bayes_two_sided,
+        "convergence": conv,
+    }
+
+
+def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv, family_label: str = "poisson"):
+    beta = posterior[beta_key]
+    mean = float(jnp.mean(beta))
+    ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
+    rr_point = float(jnp.exp(mean))
+    rr_samples = jnp.exp(beta)
+    rr_mean = float(jnp.mean(rr_samples))
+    rr_low, rr_high = jnp.percentile(rr_samples, jnp.array([2.5, 97.5]))
+    phylo_var_mean = float(jnp.mean(posterior[phylo_var_key]))
+    overdisp_mean = None
+    if "overdisp_alpha" in posterior:
+        try:
+            overdisp_mean = float(jnp.mean(posterior["overdisp_alpha"]))
+        except Exception:
+            overdisp_mean = None
+    pr_gt0 = float(jnp.mean(beta > 0))
+    pr_lt0 = 1.0 - pr_gt0
+    bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
+
+    results[f"{old_prefix}_effect"] = mean
+    results[f"{old_prefix}_ci_low"] = float(ci_low)
+    results[f"{old_prefix}_ci_high"] = float(ci_high)
+    results[f"{old_prefix}_phylo_var"] = phylo_var_mean
+    results[f"{old_prefix}_final_elbo"] = conv.get("final_loss", None)
+    results[f"{old_prefix}_convergence"] = conv
+
+    results[new_key] = {
+        "description": desc,
+        "family": family_label,
+        "effect_log_rate": mean,
+        "ci_log_rate": [float(ci_low), float(ci_high)],
+        "rate_ratio": rr_mean,
+        "rate_ratio_point": rr_point,
+        "ci_rate_ratio": [float(rr_low), float(rr_high)],
+        "phylo_var_mean": phylo_var_mean,
+        "overdisp_alpha_mean": overdisp_mean,
+        "post_pr_gt0": pr_gt0,
+        "post_pr_lt0": pr_lt0,
+        "bayes_two_sided": bayes_two_sided,
+        "convergence": conv,
+    }
 
 
 def main():
@@ -276,6 +437,36 @@ def main():
         help="Enable iterative testing of internal gene tree nodes.",
     )
     parser.add_argument(
+        "--drop-missing-phenotypes",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Drop species with ambiguous or missing phenotype annotations.",
+    )
+    parser.add_argument(
+        "--count-family",
+        choices=["poisson", "nb"],
+        default="nb",
+        help="Likelihood for count models: Poisson or Negative Binomial (NB2).",
+    )
+    parser.add_argument(
+        "--svi-steps", type=int, default=4000, help="Number of SVI optimization steps."
+    )
+    parser.add_argument(
+        "--svi-step-size", type=float, default=0.001, help="SVI optimizer step size."
+    )
+    parser.add_argument(
+        "--mvn-jitter",
+        type=float,
+        default=1e-3,
+        help="Diagonal jitter added to phylogenetic covariance for numerical stability.",
+    )
+    parser.add_argument(
+        "--posterior-samples",
+        type=int,
+        default=5000,
+        help="Number of posterior samples to draw from the variational guide.",
+    )
+    parser.add_argument(
         "--min_clade_size",
         type=int,
         default=10,
@@ -292,7 +483,11 @@ def main():
     output_file = args.output_file or f"{args.orthogroup_id}.json"
 
     species_list, P_reg, y_phenotype = load_data(
-        args.species_list, args.cov_matrix, args.phenotype_file, args.phenotype_column
+        args.species_list,
+        args.cov_matrix,
+        args.phenotype_file,
+        args.phenotype_column,
+        drop_missing_phenotypes=args.drop_missing_phenotypes,
     )
 
     gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
@@ -327,83 +522,138 @@ def main():
             json.dump(error_result, fh, default=float)
         sys.exit(0)
 
-    results = {"orthogroup_id": args.orthogroup_id}
+    results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
 
     # --- Enrichment Tests (gene ~ phenotype) ---
     try:
         posterior_pa, final_elbo_pa, conv_pa = run_svi(
-            gene_model_logistic, x_presence, y_phenotype.astype(jnp.float32), P_reg
+            gene_model_logistic,
+            x_presence,
+            y_phenotype.astype(jnp.float32),
+            P_reg,
+            args.mvn_jitter,
+            num_steps=args.svi_steps,
+            step_size=args.svi_step_size,
+            posterior_samples=args.posterior_samples,
         )
-        results["pa_enrichment_effect"] = float(jnp.mean(posterior_pa["beta_pheno"]))
-        results["pa_enrichment_ci_low"], results["pa_enrichment_ci_high"] = (
-            jnp.percentile(posterior_pa["beta_pheno"], jnp.array([2.5, 97.5]))
+        _add_logistic_result(
+            results,
+            old_prefix="pa_enrichment",
+            new_key="gene_presence_enrichment",
+            desc="Gene presence ~ phenotype (phylogenetic logistic mixed model)",
+            posterior=posterior_pa,
+            beta_key="beta_pheno",
+            phylo_var_key="phylo_var",
+            conv=conv_pa,
         )
-        results["pa_enrichment_phylo_var"] = float(jnp.mean(posterior_pa["phylo_var"]))
-        results["pa_enrichment_final_elbo"] = final_elbo_pa
-        results["pa_enrichment_convergence"] = conv_pa
     except Exception as e:
         results["pa_enrichment_error"] = str(e)
 
     try:
+        count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
         posterior_cn, final_elbo_cn, conv_cn = run_svi(
-            gene_model_poisson, x_copynumber, y_phenotype.astype(jnp.float32), P_reg
+            count_model,
+            x_copynumber,
+            y_phenotype.astype(jnp.float32),
+            P_reg,
+            args.mvn_jitter,
+            num_steps=args.svi_steps,
+            step_size=args.svi_step_size,
+            posterior_samples=args.posterior_samples,
         )
-        results["cn_enrichment_effect"] = float(jnp.mean(posterior_cn["beta_pheno"]))
-        results["cn_enrichment_ci_low"], results["cn_enrichment_ci_high"] = (
-            jnp.percentile(posterior_cn["beta_pheno"], jnp.array([2.5, 97.5]))
+        _add_poisson_result(
+            results,
+            old_prefix="cn_enrichment",
+            new_key="gene_copynumber_enrichment",
+            desc=(
+                "Gene copy number ~ phenotype (phylogenetic NB PMM)"
+                if args.count_family == "nb"
+                else "Gene copy number ~ phenotype (phylogenetic Poisson PMM)"
+            ),
+            posterior=posterior_cn,
+            beta_key="beta_pheno",
+            phylo_var_key="phylo_var",
+            conv=conv_cn,
+            family_label=("nb" if args.count_family == "nb" else "poisson"),
         )
-        results["cn_enrichment_phylo_var"] = float(jnp.mean(posterior_cn["phylo_var"]))
-        results["cn_enrichment_final_elbo"] = final_elbo_cn
-        results["cn_enrichment_convergence"] = conv_cn
     except Exception as e:
         results["cn_enrichment_error"] = str(e)
 
     if x_duplications is not None and jnp.sum(x_duplications) > 0:
         try:
+            count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
             posterior_dup, final_elbo_dup, conv_dup = run_svi(
-                gene_model_poisson,
+                count_model,
                 x_duplications,
                 y_phenotype.astype(jnp.float32),
                 P_reg,
+                args.mvn_jitter,
+                num_steps=args.svi_steps,
+                step_size=args.svi_step_size,
+                posterior_samples=args.posterior_samples,
             )
-            results["dup_enrichment_effect"] = float(
-                jnp.mean(posterior_dup["beta_pheno"])
+            _add_poisson_result(
+                results,
+                old_prefix="dup_enrichment",
+                new_key="gene_duplication_enrichment",
+                desc=(
+                    "Gene duplication counts ~ phenotype (phylogenetic NB PMM)"
+                    if args.count_family == "nb"
+                    else "Gene duplication counts ~ phenotype (phylogenetic Poisson PMM)"
+                ),
+                posterior=posterior_dup,
+                beta_key="beta_pheno",
+                phylo_var_key="phylo_var",
+                conv=conv_dup,
+                family_label=("nb" if args.count_family == "nb" else "poisson"),
             )
-            results["dup_enrichment_ci_low"], results["dup_enrichment_ci_high"] = (
-                jnp.percentile(posterior_dup["beta_pheno"], jnp.array([2.5, 97.5]))
-            )
-            results["dup_enrichment_phylo_var"] = float(
-                jnp.mean(posterior_dup["phylo_var"])
-            )
-            results["dup_enrichment_final_elbo"] = final_elbo_dup
-            results["dup_enrichment_convergence"] = conv_dup
         except Exception as e:
             results["dup_enrichment_error"] = str(e)
 
     if x_losses is not None and jnp.sum(x_losses) > 0:
         try:
+            count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
             posterior_loss, final_elbo_loss, conv_loss = run_svi(
-                gene_model_poisson, x_losses, y_phenotype.astype(jnp.float32), P_reg
+                count_model,
+                x_losses,
+                y_phenotype.astype(jnp.float32),
+                P_reg,
+                args.mvn_jitter,
+                num_steps=args.svi_steps,
+                step_size=args.svi_step_size,
+                posterior_samples=args.posterior_samples,
             )
-            results["loss_enrichment_effect"] = float(
-                jnp.mean(posterior_loss["beta_pheno"])
+            _add_poisson_result(
+                results,
+                old_prefix="loss_enrichment",
+                new_key="gene_loss_enrichment",
+                desc=(
+                    "Gene loss counts ~ phenotype (phylogenetic NB PMM)"
+                    if args.count_family == "nb"
+                    else "Gene loss counts ~ phenotype (phylogenetic Poisson PMM)"
+                ),
+                posterior=posterior_loss,
+                beta_key="beta_pheno",
+                phylo_var_key="phylo_var",
+                conv=conv_loss,
+                family_label=("nb" if args.count_family == "nb" else "poisson"),
             )
-            results["loss_enrichment_ci_low"], results["loss_enrichment_ci_high"] = (
-                jnp.percentile(posterior_loss["beta_pheno"], jnp.array([2.5, 97.5]))
-            )
-            results["loss_enrichment_phylo_var"] = float(
-                jnp.mean(posterior_loss["phylo_var"])
-            )
-            results["loss_enrichment_final_elbo"] = final_elbo_loss
-            results["loss_enrichment_convergence"] = conv_loss
         except Exception as e:
             results["loss_enrichment_error"] = str(e)
 
     # --- Gene Effect Tests (phenotype ~ gene) ---
     try:
         posterior_rs, final_elbo_rs, conv_rs = run_svi(
-            pmm_logistic_random_slope, y_phenotype, x_presence, P_reg
+            pmm_logistic_random_slope,
+            y_phenotype,
+            x_presence,
+            P_reg,
+            args.mvn_jitter,
+            num_steps=args.svi_steps,
+            step_size=args.svi_step_size,
+            posterior_samples=args.posterior_samples,
         )
+        # Back-compat flat keys
         results["pa_rs_effect"] = float(jnp.mean(posterior_rs["beta_gene_mean"]))
         results["pa_rs_ci_low"], results["pa_rs_ci_high"] = jnp.percentile(
             posterior_rs["beta_gene_mean"], jnp.array([2.5, 97.5])
@@ -414,8 +664,22 @@ def main():
         results["pa_rs_intercept_variance"] = float(
             jnp.mean(posterior_rs["phylo_var_intercept"])
         )
-        results["pa_rs_final_elbo"] = final_elbo_rs
+        results["pa_rs_final_elbo"] = conv_rs.get("final_loss", None)
         results["pa_rs_convergence"] = conv_rs
+
+        # New structured, human-readable key
+        beta = posterior_rs["beta_gene_mean"]
+        mean = float(jnp.mean(beta))
+        ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
+        results["phenotype_vs_gene_random_slope"] = {
+            "description": "Phenotype ~ gene presence with phylogenetic random slopes (logistic PMM)",
+            "family": "logistic",
+            "effect_logit": mean,
+            "ci_logit": [float(ci_low), float(ci_high)],
+            "slope_variance": float(jnp.mean(posterior_rs["phylo_var_slope"])),
+            "intercept_variance": float(jnp.mean(posterior_rs["phylo_var_intercept"])),
+            "convergence": conv_rs,
+        }
     except Exception as e:
         results["pa_rs_error"] = str(e)
 
@@ -459,6 +723,10 @@ def main():
                                 y_subset,
                                 clade_membership,
                                 P_subset,
+                                args.mvn_jitter,
+                                num_steps=args.svi_steps,
+                                step_size=args.svi_step_size,
+                                posterior_samples=args.posterior_samples,
                             )
                             node_test_result["clade_effect"] = float(
                                 jnp.mean(posterior_node["beta_gene"])
@@ -469,8 +737,26 @@ def main():
                             ) = jnp.percentile(
                                 posterior_node["beta_gene"], jnp.array([2.5, 97.5])
                             )
+                            # Add interpretability on the odds scale
+                            or_point = float(jnp.exp(node_test_result["clade_effect"]))
+                            or_samples = jnp.exp(posterior_node["beta_gene"])
+                            or_low, or_high = jnp.percentile(
+                                or_samples, jnp.array([2.5, 97.5])
+                            )
+                            node_test_result["clade_odds_ratio"] = float(
+                                jnp.mean(or_samples)
+                            )
+                            node_test_result["clade_or_point"] = or_point
+                            node_test_result["clade_or_ci_low"] = float(or_low)
+                            node_test_result["clade_or_ci_high"] = float(or_high)
                             node_test_result["clade_phylo_var"] = float(
                                 jnp.mean(posterior_node["phylo_var"])
+                            )
+                            pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+                            node_test_result["clade_post_pr_gt0"] = pr_gt0
+                            node_test_result["clade_post_pr_lt0"] = 1.0 - pr_gt0
+                            node_test_result["clade_bayes_two_sided"] = float(
+                                2 * min(pr_gt0, 1.0 - pr_gt0)
                             )
                             node_test_result["clade_final_elbo"] = final_elbo_node
                             node_test_result["convergence"] = conv_node

@@ -4,12 +4,21 @@ nextflow.enable.dsl=2
 // ---
 // --- Main pipeline parameters ---
 // ---
-params.gene_trees = "data/OG*.txt"
-params.phenotype_file = "GC_master.csv"
-params.species_list = "species_names_new.txt"
-params.cov_matrix = "covariance_matrix_new_regularized.txt"
+params.gene_trees       = "data/OG*_tree.txt"
+params.phenotype_file   = "GC_master.csv"
+params.species_list     = "species_names_new.txt"
+params.cov_matrix       = "covariance_matrix_new_regularized.txt"
 params.phenotype_column = "Eusocial"
-params.output_dir = "nextflow_results"
+params.species_tree     = "SpeciesTree.tre"
+params.output_dir       = "nextflow_results"
+
+// Robust inference tuning (passed through to pipeline.py)
+params.svi_steps         = 4000
+params.svi_step_size     = 0.001
+params.mvn_jitter        = 1e-3
+params.posterior_samples = 5000
+params.run_node_tests    = true
+params.min_clade_size    = 10
 
 // ---
 // --- Workflow Definition ---
@@ -24,40 +33,8 @@ workflow {
     // 2. Run the analysis for each orthogroup in parallel
     run_pipeline(ch_gene_trees)
 
-    // 3. Collect the JSON results and create a summary CSV
-    ch_gene_trees.collect()
-        .map { it -> it.name.replace("_tree.txt", "") }
-        .set { ch_ortho_ids }
-
-    run_pipeline.out.results
-        .join(ch_ortho_ids)
-        .map { result_file, ortho_id ->
-            def result_json = new groovy.json.JsonSlurper().parseText(result_file.text)
-            result_json.orthogroup_id = ortho_id
-            return result_json
-        }
-        .collect()
-        .map { results_list ->
-            // Convert list of JSON objects to a CSV file
-            def header = "orthogroup_id,pa_effect,pa_ci_low,pa_ci_high,cn_effect,cn_ci_low,cn_ci_high,error\n"
-            def csv_lines = results_list.collect {
-                res ->
-                [   res.orthogroup_id,
-                    res.pa_effect ?: 'NA',
-                    res.pa_ci_low ?: 'NA',
-                    res.pa_ci_high ?: 'NA',
-                    res.cn_effect ?: 'NA',
-                    res.cn_ci_low ?: 'NA',
-                    res.cn_ci_high ?: 'NA',
-                    res.error ? "\"${res.error}\"" : 'NA'
-                ].join(",")
-            }
-            return header + csv_lines.join("\n")
-        }
-        .set { ch_csv_content }
-
-    // 4. Save the final CSV file
-    ch_csv_content.view { it -> file("${params.output_dir}/summary_results.csv").write(it) }
+    // 3. Concatenate JSONs into tidy CSVs using the built-in tool
+    concat_results(run_pipeline.out.results)
 }
 
 // ---
@@ -76,12 +53,42 @@ process run_pipeline {
     script:
     def orthogroup_id = gene_tree.name.replace("_tree.txt", "")
     """
-    python orthoglmm/pipeline.py \
+    pixi run python orthoglmm/pipeline.py \
         --orthogroup_id ${orthogroup_id} \
-        --gene_tree_dir .
-        --phenotype_file ${baseDir}/${params.phenotype_file} \
+        --gene_tree_dir . \
         --species_list ${baseDir}/${params.species_list} \
         --cov_matrix ${baseDir}/${params.cov_matrix} \
-        --phenotype_column ${params.phenotype_column} > ${orthogroup_id}.json
+        --phenotype_file ${baseDir}/${params.phenotype_file} \
+        --phenotype_column ${params.phenotype_column} \
+        --species_tree ${baseDir}/${params.species_tree} \
+        --svi-steps ${params.svi_steps} \
+        --svi-step-size ${params.svi_step_size} \
+        --mvn-jitter ${params.mvn_jitter} \
+        --posterior-samples ${params.posterior_samples} \
+        ${params.run_node_tests ? '--run-node-tests' : '--no-run-node-tests'} \
+        --min_clade_size ${params.min_clade_size} \
+        --output_file ${orthogroup_id}.json
+    """
+}
+
+process concat_results {
+    publishDir "${params.output_dir}/", mode: 'copy', pattern: "summary_*.csv"
+
+    input:
+    path jsons
+
+    output:
+    path "summary_*.csv"
+
+    when:
+    jsons.size() > 0
+
+    script:
+    """
+    python -m orthoglmm.concat_results \
+      --results_glob "*.json" \
+      --summary_csv summary_main_tests.csv \
+      --nodes_csv summary_node_tests.csv \
+      --metrics_csv summary_metrics.csv
     """
 }

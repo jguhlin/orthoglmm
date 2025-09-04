@@ -198,6 +198,82 @@ pixi run python phylo_gwas_cli.py \
 
 2. **Phylogenetic relatedness matrix** (`--phylo-matrix`): Square matrix file (space/tab-delimited)
    - Rows and columns correspond to species in species list
+
+---
+
+## Orthogroup Analysis Runner (pipeline.py)
+
+Use `orthoglmm/pipeline.py` to analyze a single orthogroup with robust defaults and explicit control over inference stability.
+
+Example:
+
+```
+pixi run python orthoglmm/pipeline.py \
+  --orthogroup_id OG0002328 \
+  --gene_tree_dir . \
+  --species_list species_names.txt \
+  --cov_matrix covariance_matrix.txt \
+  --phenotype_file GC_master.csv \
+  --phenotype_column Eusocial \
+  --species_tree SpeciesTree.tre \
+  --svi-steps 4000 \
+  --svi-step-size 0.001 \
+  --mvn-jitter 1e-3 \
+  --posterior-samples 5000
+```
+
+Robust tuning flags:
+- `--svi-steps`: number of SVI iterations (default 4000)
+- `--svi-step-size`: Adam step size (default 0.001)
+- `--mvn-jitter`: diagonal jitter added to phylogenetic MVNs (default 1e-3)
+- `--posterior-samples`: draws from the variational guide (default 5000)
+
+Output JSON schema (schema_version = 2):
+- Human-readable keys:
+  - `gene_presence_enrichment`: Logistic PMM; keys include `effect_logit`, `ci_logit`, `odds_ratio`, `ci_or`, `phylo_var_mean`, `convergence`.
+  - `gene_copynumber_enrichment`: Poisson PMM; `effect_log_rate`, `ci_log_rate`, `rate_ratio`, `ci_rate_ratio`, `phylo_var_mean`, `convergence`.
+  - `gene_duplication_enrichment` and `gene_loss_enrichment`: Poisson PMM with same fields as above (when applicable).
+  - `phenotype_vs_gene_random_slope`: Logistic PMM with phylogenetic random slopes; includes slope/intercept variances.
+- Node tests (`node_tests`): per clade, includes `clade_effect`, `clade_ci_low`, `clade_ci_high`, `clade_odds_ratio`, `clade_or_ci_low`, `clade_or_ci_high`, plus convergence info.
+- Backward-compatible flat keys (e.g. `pa_enrichment_effect`) are also populated for legacy consumers.
+
+Notes on effect scales:
+- Logistic models: `effect_logit` is the log-odds coefficient; `odds_ratio = exp(effect_logit)` with 95% CI.
+- Poisson models: `effect_log_rate` is the log-rate coefficient; `rate_ratio = exp(effect_log_rate)` with 95% CI.
+
+---
+
+## Concatenate Results and QC (λGC)
+
+Use `orthoglmm/concat_results.py` to combine many `OG*.json` files into tidy CSVs and compute a genomic-control style λGC per test.
+
+Examples:
+
+```
+# Concatenate per-OG JSON into tidy tables
+pixi run python -m orthoglmm.concat_results \
+  --results_glob 'OG*.json' \
+  --summary_csv summary_main_tests.csv \
+  --nodes_csv summary_node_tests.csv \
+  --metrics_csv summary_metrics.csv
+
+# Outputs
+# - summary_main_tests.csv: one row per OG per main test
+#   columns: orthogroup_id, test, family, effect, ci_low, ci_high,
+#            ratio, ratio_point, ratio_ci_low, ratio_ci_high,
+#            phylo_var_mean, convergence_stalled, stabilization_iter, final_loss,
+#            z, pval, fdr
+# - summary_node_tests.csv: clade-level results for node tests
+# - summary_metrics.csv: per-test λGC and counts
+```
+
+λGC metric (quality control across many OGs):
+- We compute Wald z = effect / SE, with SE ≈ (CI_high − CI_low) / (2 × 1.96), then λGC = median(z²)/0.456 (1 df).
+- Interpretation:
+  - ≈ 1: well-calibrated
+  - > 1: inflation (possible unmodeled structure / underestimated variance)
+  - < 1: conservative
+
    - Typically a covariance matrix from phylogenetic relationships
 
 3. **Species list** (`--species-list`): One species name per line
