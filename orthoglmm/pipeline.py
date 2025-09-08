@@ -49,7 +49,8 @@ def load_data(
     """
     species_list = np.loadtxt(species_list_file, dtype=str).tolist()
     n_species = len(species_list)
-    P_reg = jnp.array(np.loadtxt(cov_matrix_file))
+    # Load as float32 to reduce memory/compile pressure
+    P_reg = jnp.array(np.loadtxt(cov_matrix_file), dtype=jnp.float32)
     # Ensure exact symmetry to avoid MVN numerical issues due to tiny asymmetries
     P_reg = 0.5 * (P_reg + P_reg.T)
     _ensure_finite("covariance matrix", P_reg)
@@ -159,6 +160,7 @@ def run_svi(
     posterior_samples=5000,
     window=50,
     tol=1e-3,
+    return_sites=None,
 ):
     """Helper function to run SVI inference and track convergence metrics."""
     guide = AutoNormal(model)
@@ -199,8 +201,12 @@ def run_svi(
         "stalled": stalled,
     }
 
+    # Only materialize the sites we need to summarize to reduce memory.
     posterior_samples = Predictive(
-        guide, params=svi_result.params, num_samples=posterior_samples, return_sites=None
+        guide,
+        params=svi_result.params,
+        num_samples=posterior_samples,
+        return_sites=return_sites,
     )(random.PRNGKey(1), *args)
     # Also return the final loss explicitly for clarity.
     return posterior_samples, final_elbo, {
@@ -220,7 +226,7 @@ def gene_model_logistic(y_gene, x_pheno, P_reg, jitter: float = 1e-3):
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -235,7 +241,7 @@ def gene_model_poisson(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -254,7 +260,7 @@ def gene_model_nb(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -277,7 +283,7 @@ def phenotype_model_logistic(y_pheno, x_gene, P_reg, jitter: float = 1e-3):
     beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species)
+    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
     phylo_effects = numpyro.sample(
         "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
     )
@@ -463,14 +469,26 @@ def main():
     parser.add_argument(
         "--posterior-samples",
         type=int,
-        default=5000,
+        default=2000,
         help="Number of posterior samples to draw from the variational guide.",
+    )
+    parser.add_argument(
+        "--node-posterior-samples",
+        type=int,
+        default=500,
+        help="Number of posterior samples for node tests (overrides --posterior-samples for node tests only).",
     )
     parser.add_argument(
         "--min_clade_size",
         type=int,
         default=10,
         help="Minimum number of species for a clade to be tested.",
+    )
+    parser.add_argument(
+        "--max_node_tests",
+        type=int,
+        default=0,
+        help="Optional cap on number of node tests to run (0 means no cap).",
     )
     parser.add_argument(
         "--output_file",
@@ -535,6 +553,7 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            return_sites=["beta_pheno", "phylo_var"],
         )
         _add_logistic_result(
             results,
@@ -551,6 +570,7 @@ def main():
 
     try:
         count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
+        count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
         posterior_cn, final_elbo_cn, conv_cn = run_svi(
             count_model,
             x_copynumber,
@@ -560,6 +580,7 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            return_sites=count_sites,
         )
         _add_poisson_result(
             results,
@@ -582,6 +603,7 @@ def main():
     if x_duplications is not None and jnp.sum(x_duplications) > 0:
         try:
             count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
+            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
             posterior_dup, final_elbo_dup, conv_dup = run_svi(
                 count_model,
                 x_duplications,
@@ -591,6 +613,7 @@ def main():
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
                 posterior_samples=args.posterior_samples,
+                return_sites=count_sites,
             )
             _add_poisson_result(
                 results,
@@ -613,6 +636,7 @@ def main():
     if x_losses is not None and jnp.sum(x_losses) > 0:
         try:
             count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
+            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
             posterior_loss, final_elbo_loss, conv_loss = run_svi(
                 count_model,
                 x_losses,
@@ -622,6 +646,7 @@ def main():
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
                 posterior_samples=args.posterior_samples,
+                return_sites=count_sites,
             )
             _add_poisson_result(
                 results,
@@ -652,6 +677,11 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            return_sites=[
+                "beta_gene_mean",
+                "phylo_var_slope",
+                "phylo_var_intercept",
+            ],
         )
         # Back-compat flat keys
         results["pa_rs_effect"] = float(jnp.mean(posterior_rs["beta_gene_mean"]))
@@ -698,6 +728,7 @@ def main():
             species_subset = species_list_np[has_gene_indices]
 
             node_count = 0
+            tests_run = 0
             for node in gene_tree.traverse():
                 if not node.is_leaf():
                     node_count += 1
@@ -708,6 +739,8 @@ def main():
                         n_in_clade >= args.min_clade_size
                         and n_in_clade < len(species_subset) - args.min_clade_size
                     ):
+                        if args.max_node_tests and tests_run >= args.max_node_tests:
+                            break
                         clade_membership = jnp.array(
                             [1 if sp in clade_species else 0 for sp in species_subset],
                             dtype=jnp.int32,
@@ -726,7 +759,10 @@ def main():
                                 args.mvn_jitter,
                                 num_steps=args.svi_steps,
                                 step_size=args.svi_step_size,
-                                posterior_samples=args.posterior_samples,
+                                posterior_samples=(
+                                    args.node_posterior_samples or args.posterior_samples
+                                ),
+                                return_sites=["beta_gene", "phylo_var"],
                             )
                             node_test_result["clade_effect"] = float(
                                 jnp.mean(posterior_node["beta_gene"])
@@ -763,6 +799,7 @@ def main():
                         except Exception as e:
                             node_test_result["error"] = str(e)
                         results["node_tests"].append(node_test_result)
+                        tests_run += 1
 
     with open(output_file, "w") as fh:
         json.dump(results, fh, default=float)

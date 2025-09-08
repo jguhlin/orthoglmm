@@ -17,8 +17,11 @@ params.svi_steps         = 4000
 params.svi_step_size     = 0.001
 params.mvn_jitter        = 1e-3
 params.posterior_samples = 5000
+params.node_posterior_samples = 500
 params.run_node_tests    = true
 params.min_clade_size    = 10
+params.max_node_tests    = 200
+params.enable_qc         = true
 
 // ---
 // --- Workflow Definition ---
@@ -32,6 +35,11 @@ workflow {
 
     // 2. Run the analysis for each orthogroup in parallel
     run_pipeline(ch_gene_trees)
+
+    if (params.enable_qc) {
+        analyze_og(ch_gene_trees)
+        concat_qc(analyze_og.out.qc)
+    }
 
     // 3. Concatenate JSONs into tidy CSVs using the built-in tool
     concat_results(run_pipeline.out.results)
@@ -65,9 +73,48 @@ process run_pipeline {
         --svi-step-size ${params.svi_step_size} \
         --mvn-jitter ${params.mvn_jitter} \
         --posterior-samples ${params.posterior_samples} \
+        --node-posterior-samples ${params.node_posterior_samples} \
         ${params.run_node_tests ? '--run-node-tests' : '--no-run-node-tests'} \
         --min_clade_size ${params.min_clade_size} \
+        --max_node_tests ${params.max_node_tests} \
         --output_file ${orthogroup_id}.json
+    """
+}
+
+process analyze_og {
+    publishDir "${params.output_dir}/qc/", mode: 'copy', pattern: "*_qc.csv"
+
+    input:
+    path gene_tree
+
+    output:
+    path "*_qc.csv", emit: qc
+
+    script:
+    def orthogroup_id = gene_tree.name.replace("_tree.txt", "")
+    """
+    pixi run python analyze_og.py \
+        --gene_tree ${gene_tree} \
+        --orthogroup_id ${orthogroup_id} \
+        --csv_out ${orthogroup_id}_qc.csv
+    """
+}
+
+process concat_qc {
+    publishDir "${params.output_dir}/", mode: 'copy', pattern: "qc_summary.csv"
+
+    input:
+    path qc_csvs
+
+    output:
+    path "qc_summary.csv"
+
+    when:
+    qc_csvs.size() > 0
+
+    script:
+    """
+    awk 'FNR==1 && NR!=1 {next} {print}' ${qc_csvs} > qc_summary.csv
     """
 }
 
