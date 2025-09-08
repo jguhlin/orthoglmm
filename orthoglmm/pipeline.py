@@ -496,9 +496,42 @@ def main():
         default=None,
         help="Path to write JSON results (default: <orthogroup_id>.json)",
     )
+    parser.add_argument(
+        "--disable-jit",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Disable JAX JIT to reduce XLA compile memory (slower but lighter).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Limit CPU threads (JAX/OMP/XLA) to reduce memory pressure (e.g., 1-4).",
+    )
     args = parser.parse_args()
 
     output_file = args.output_file or f"{args.orthogroup_id}.json"
+
+    # Apply low-memory runtime options BEFORE any JAX work happens.
+    try:
+        # Ensure we stay on CPU; avoids accidental GPU init and big allocations.
+        jax.config.update("jax_platform_name", "cpu")
+        # Optionally disable JIT to avoid large XLA codegen on big models.
+        if args.disable_jit:
+            jax.config.update("jax_disable_jit", True)
+        # Optionally cap threads to avoid large parallel workspaces during compile.
+        if args.threads is not None and args.threads > 0:
+            os.environ.setdefault("OMP_NUM_THREADS", str(args.threads))
+            os.environ.setdefault("JAX_NUM_THREADS", str(args.threads))
+            # Reduce Eigen multithreading and set intra-op threads for XLA CPU
+            prev = os.environ.get("XLA_FLAGS", "").strip()
+            extra = f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={args.threads}"
+            os.environ["XLA_FLAGS"] = (prev + (" " if prev else "") + extra).strip()
+        # Avoid large preallocations by the XLA Python client (mostly relevant on GPU but harmless on CPU)
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    except Exception:
+        # Best-effort; continue even if environment tweaking fails
+        pass
 
     species_list, P_reg, y_phenotype = load_data(
         args.species_list,
