@@ -3,6 +3,8 @@ import os
 import sys
 import json
 import warnings
+import time
+import random as pyrandom
 import jax
 import jax.numpy as jnp
 from jax import random
@@ -13,7 +15,87 @@ import pandas as pd
 import dendropy
 from collections import Counter
 from numpyro.infer import SVI, Trace_ELBO, Predictive
+from numpyro.infer.initialization import init_to_value
 from numpyro.infer.autoguide import AutoNormal
+
+# -----------------------------------------------------------------------------
+# Parallel node test worker context (initialized per process)
+# -----------------------------------------------------------------------------
+
+_NODE_WORKER_CTX: dict | None = None
+
+def _node_worker_init(y_arr, L_arr, mvn_jitter_val, step_size, svi_steps, svi_min_steps,
+                      svi_early_stop, svi_window, svi_tol, grad_clip, threads):
+    """Initializer for ProcessPool workers: configure JAX CPU threads and stash arrays."""
+    import os as _os
+    import jax as _jax
+    import jax.numpy as _jnp
+    try:
+        _os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
+        _os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false")
+        _jax.config.update("jax_platform_name", "cpu")
+        if threads and int(threads) > 0:
+            _jax.config.update("jax_cpu_multi_thread_per_process", int(threads))
+    except Exception:
+        pass
+    global _NODE_WORKER_CTX
+    _NODE_WORKER_CTX = {
+        "y_subset": _jnp.array(y_arr),
+        "L_P_subset": _jnp.array(L_arr),
+        "mvn_jitter": float(mvn_jitter_val),
+        "step_size": float(step_size),
+        "svi_steps": int(svi_steps),
+        "svi_min_steps": int(svi_min_steps),
+        "svi_early_stop": bool(svi_early_stop),
+        "svi_window": int(svi_window),
+        "svi_tol": float(svi_tol),
+        "grad_clip": float(grad_clip),
+    }
+
+def _node_worker_eval(mask_bool: np.ndarray, init_locs: dict | None, posterior_samples: int):
+    """Evaluate one node test inside a worker process. Returns a small JSON-serializable dict."""
+    global _NODE_WORKER_CTX
+    if _NODE_WORKER_CTX is None:
+        return {"ok": False, "error": "worker not initialized"}
+    clade = jnp.array(mask_bool.astype(np.int32))
+    try:
+        posterior_node, final_elbo_node, conv_node = run_svi(
+            phenotype_model_logistic,
+            _NODE_WORKER_CTX["y_subset"],
+            clade,
+            _NODE_WORKER_CTX["L_P_subset"],
+            _NODE_WORKER_CTX["mvn_jitter"],
+            num_steps=_NODE_WORKER_CTX["svi_steps"],
+            step_size=_NODE_WORKER_CTX["step_size"],
+            posterior_samples=int(posterior_samples),
+            return_sites=["beta_gene", "phylo_var"],
+            enable_early_stop=_NODE_WORKER_CTX["svi_early_stop"],
+            window=_NODE_WORKER_CTX["svi_window"],
+            tol=_NODE_WORKER_CTX["svi_tol"],
+            min_steps=_NODE_WORKER_CTX["svi_min_steps"],
+            grad_clip_norm=_NODE_WORKER_CTX["grad_clip"],
+            init_locs=init_locs,
+        )
+        beta_mean = float(jnp.mean(posterior_node["beta_gene"]))
+        phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
+        ci_low, ci_high = jnp.percentile(posterior_node["beta_gene"], jnp.array([2.5, 97.5]))
+        or_samples = jnp.exp(posterior_node["beta_gene"]) 
+        or_mean = float(jnp.mean(or_samples))
+        or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
+        pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+        return {
+            "ok": True,
+            "beta_mean": beta_mean,
+            "beta_ci": (float(ci_low), float(ci_high)),
+            "phylo_var_mean": phylo_var_mean,
+            "or_mean": or_mean,
+            "or_ci": (float(or_low), float(or_high)),
+            "pr_gt0": pr_gt0,
+            "conv": conv_node,
+            "final_elbo": float(conv_node.get("final_loss", 0.0)),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 # -----------------------------------------------------------------------------
 # Utility functions
@@ -208,58 +290,75 @@ def run_svi(
     window=50,
     tol=1e-3,
     return_sites=None,
+    enable_early_stop=True,
+    min_steps=200,
+    init_locs: dict | None = None,
+    grad_clip_norm: float = 1.0,
 ):
-    """Helper function to run SVI inference and track convergence metrics."""
-    guide = AutoNormal(model)
-    # Use a smaller step size to improve numerical stability during SVI.
-    optimizer = numpyro.optim.Adam(step_size=step_size)
+    """Run SVI with optional early stopping and return posterior and convergence info."""
+    if init_locs:
+        guide = AutoNormal(model, init_loc_fn=init_to_value(values=init_locs))
+    else:
+        guide = AutoNormal(model)
+    # Prefer optax with gradient clipping when available; fall back to Adam
+    try:
+        import optax  # type: ignore
+        from numpyro.optim import optax_to_numpyro as _optax_wrap
+        _opt = optax.chain(
+            optax.clip_by_global_norm(max(1e-8, float(grad_clip_norm))),
+            optax.adam(step_size),
+        )
+        optimizer = _optax_wrap(_opt)
+    except Exception:
+        optimizer = numpyro.optim.Adam(step_size=step_size)
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
-    svi_result = svi.run(random.PRNGKey(0), num_steps, *args, progress_bar=False)
 
-    losses = np.array(svi_result.losses)
-    # Guard against numerical issues in the ELBO trajectory, which often stem from
-    # invalid input data. Fail fast so the caller can address the underlying problem.
-    if not np.isfinite(losses).all():
+    rng = random.PRNGKey(0)
+    state = svi.init(rng, *args)
+    losses = []
+    stabilization_iter = None
+    final_steps = num_steps
+    for i in range(num_steps):
+        state, loss = svi.update(state, *args)
+        loss_f = float(loss)
+        losses.append(loss_f)
+        # Early stop check
+        if enable_early_stop and (i + 1) >= max(min_steps, window):
+            improvement = losses[-window] - losses[-1]
+            if improvement < tol:
+                stabilization_iter = i + 1
+                final_steps = i + 1
+                break
+
+    losses_np = np.array(losses, dtype=float)
+    if not np.isfinite(losses_np).all():
         raise ValueError(
             "Non-finite values encountered in ELBO trajectory; check data and priors for numerical issues."
         )
-    final_elbo = float(losses[-1])
-
-    stabilization_iter = None
-    if len(losses) >= window:
-        for i in range(window, len(losses)):
-            improvement = losses[i - window] - losses[i]
-            if improvement < tol:
-                stabilization_iter = i
-                break
-        stalled = (losses[-window] - losses[-1]) < tol
-    else:
-        stalled = False
-
-    if stalled:
-        warnings.warn(
-            f"ELBO loss did not improve more than {tol} over the last {window} steps",
-            UserWarning,
-        )
+    final_elbo = float(losses_np[-1])
+    stalled = False
+    if len(losses_np) >= window:
+        stalled = (losses_np[-window] - losses_np[-1]) < tol
+        if stalled and stabilization_iter is None:
+            stabilization_iter = len(losses_np)
 
     convergence_info = {
-        "elbo_trajectory": losses.tolist(),
+        "elbo_trajectory": losses_np.tolist(),
         "stabilization_iter": stabilization_iter,
         "stalled": stalled,
+        "steps_run": final_steps,
     }
 
-    # Only materialize the sites we need to summarize to reduce memory.
-    posterior_samples = Predictive(
+    posterior = Predictive(
         guide,
-        params=svi_result.params,
+        params=state.params,
         num_samples=posterior_samples,
         return_sites=return_sites,
     )(random.PRNGKey(1), *args)
-    # Also return the final loss explicitly for clarity.
-    return posterior_samples, final_elbo, {
+    return posterior, final_elbo, {
         **convergence_info,
         "final_loss": final_elbo,
-        "loss_trajectory": losses.tolist(),
+        "loss_trajectory": losses_np.tolist(),
     }
 
 
@@ -500,6 +599,36 @@ def main():
         "--svi-step-size", type=float, default=0.001, help="SVI optimizer step size."
     )
     parser.add_argument(
+        "--grad-clip-norm",
+        type=float,
+        default=1.0,
+        help="Global-norm gradient clipping for SVI (via optax if available).",
+    )
+    parser.add_argument(
+        "--svi-early-stop",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Enable ELBO early stopping during SVI (window/tol/min-steps control behavior).",
+    )
+    parser.add_argument(
+        "--svi-early-window",
+        type=int,
+        default=50,
+        help="Window size for ELBO improvement check.",
+    )
+    parser.add_argument(
+        "--svi-early-tol",
+        type=float,
+        default=1e-3,
+        help="Minimum ELBO improvement over the window to continue training.",
+    )
+    parser.add_argument(
+        "--svi-min-steps",
+        type=int,
+        default=200,
+        help="Minimum SVI steps before early stopping can trigger.",
+    )
+    parser.add_argument(
         "--mvn-jitter",
         type=float,
         default=1e-3,
@@ -514,8 +643,14 @@ def main():
     parser.add_argument(
         "--node-posterior-samples",
         type=int,
-        default=500,
+        default=250,
         help="Number of posterior samples for node tests (overrides --posterior-samples for node tests only).",
+    )
+    parser.add_argument(
+        "--node-svi-steps",
+        type=int,
+        default=0,
+        help="Number of SVI steps for node tests (0 = use --svi-steps).",
     )
     parser.add_argument(
         "--min_clade_size",
@@ -528,6 +663,30 @@ def main():
         type=int,
         default=0,
         help="Optional cap on number of node tests to run (0 means no cap).",
+    )
+    parser.add_argument(
+        "--node-order",
+        choices=["postorder", "bfs", "random", "score"],
+        default="postorder",
+        help="Traversal/selection order for node testing.",
+    )
+    parser.add_argument(
+        "--node-prefilter",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Enable a fast first-pass filter to prioritize promising nodes.",
+    )
+    parser.add_argument(
+        "--node-prefilter-topk",
+        type=int,
+        default=0,
+        help="Keep only the top-K nodes by absolute prefilter score (0 = keep all that pass).",
+    )
+    parser.add_argument(
+        "--node-prefilter-min-abs-z",
+        type=float,
+        default=0.0,
+        help="Minimum absolute z-score in the prefilter to keep a node (0 = no threshold).",
     )
     parser.add_argument(
         "--node-early-stop",
@@ -548,6 +707,24 @@ def main():
         help="Number of consecutive node tests without a 'hit' before stopping early.",
     )
     parser.add_argument(
+        "--node-second-pass",
+        choices=["none", "laplace", "svi"],
+        default="svi",
+        help="Optional second-pass screening to refine candidates before full SVI.",
+    )
+    parser.add_argument(
+        "--node-second-pass-topk",
+        type=int,
+        default=0,
+        help="For second pass = laplace, keep only top-K by |z| (0 = keep all).",
+    )
+    parser.add_argument(
+        "--node-second-pass-min-abs-z",
+        type=float,
+        default=0.0,
+        help="For second pass = laplace, minimum |z| to keep a node (0 = none).",
+    )
+    parser.add_argument(
         "--output_file",
         type=str,
         default=None,
@@ -565,12 +742,86 @@ def main():
         default=None,
         help="Limit CPU threads (JAX/OMP/XLA) to reduce memory pressure (e.g., 1-4).",
     )
+    parser.add_argument(
+        "--oom-recovery",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="On OOM/resource errors during node SVI, retry once with reduced steps/samples.",
+    )
+    parser.add_argument(
+        "--oom-recovery-factor",
+        type=float,
+        default=0.5,
+        help="Factor to multiply node steps/samples by on OOM retry (0.5 halves them).",
+    )
+    parser.add_argument(
+        "--clear-caches-every",
+        type=int,
+        default=0,
+        help="Call jax.clear_caches() every N node fits (0 = never). Helps long runs reduce memory.",
+    )
+    parser.add_argument(
+        "--jax-log-compiles",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Set JAX_LOG_COMPILES=1 to log any recompiles for diagnostics.",
+    )
+    parser.add_argument(
+        "--xla-allocator",
+        type=str,
+        default=None,
+        help="Set XLA_PYTHON_CLIENT_ALLOCATOR (e.g., 'platform') to adjust memory behavior.",
+    )
+    parser.add_argument(
+        "--xla-mem-fraction",
+        type=float,
+        default=None,
+        help="Set XLA_PYTHON_CLIENT_MEM_FRACTION (0-1) to cap client memory usage.",
+    )
+    parser.add_argument(
+        "--verbose",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Print progress updates for candidate selection and node testing.",
+    )
+    parser.add_argument(
+        "--node-parallel-workers",
+        type=int,
+        default=0,
+        help="If > 0, run node tests in parallel with this many worker processes.",
+    )
+    parser.add_argument(
+        "--node-parallel-mode",
+        choices=["independent", "by_depth"],
+        default="by_depth",
+        help="Parallel strategy for node tests: independent (no warm-starts) or by_depth (preserve parent→child warm-starts).",
+    )
+    parser.add_argument(
+        "--node-batch-size",
+        type=int,
+        default=32,
+        help="Submit node tests to the parallel pool in batches of this size (memory throttle).",
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=50,
+        help="When not a TTY, print a progress line every N completed node tests.",
+    )
     args = parser.parse_args()
 
     output_file = args.output_file or f"{args.orthogroup_id}.json"
 
     # Apply low-memory runtime options BEFORE any JAX work happens.
     try:
+        # Optional logging of compiles for diagnostics
+        if getattr(args, "jax_log_compiles", False):
+            os.environ.setdefault("JAX_LOG_COMPILES", "1")
+        # Optional allocator/memory fraction hints (mostly relevant on GPU; harmless on CPU)
+        if getattr(args, "xla_allocator", None):
+            os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", str(args.xla_allocator))
+        if getattr(args, "xla_mem_fraction", None) is not None:
+            os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", str(args.xla_mem_fraction))
         # Ensure we stay on CPU; avoids accidental GPU init and big allocations.
         jax.config.update("jax_platform_name", "cpu")
         # Optionally disable JIT to avoid large XLA codegen on big models.
@@ -686,6 +937,11 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            enable_early_stop=args.svi_early_stop,
+            window=args.svi_early_window,
+            tol=args.svi_early_tol,
+            min_steps=args.svi_min_steps,
+            grad_clip_norm=args.grad_clip_norm,
             return_sites=["beta_pheno", "phylo_var"],
         )
         _add_logistic_result(
@@ -713,6 +969,11 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            enable_early_stop=args.svi_early_stop,
+            window=args.svi_early_window,
+            tol=args.svi_early_tol,
+            min_steps=args.svi_min_steps,
+            grad_clip_norm=args.grad_clip_norm,
             return_sites=count_sites,
         )
         _add_poisson_result(
@@ -746,6 +1007,11 @@ def main():
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
                 posterior_samples=args.posterior_samples,
+                enable_early_stop=args.svi_early_stop,
+                window=args.svi_early_window,
+                tol=args.svi_early_tol,
+                min_steps=args.svi_min_steps,
+                grad_clip_norm=args.grad_clip_norm,
                 return_sites=count_sites,
             )
             _add_poisson_result(
@@ -779,6 +1045,11 @@ def main():
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
                 posterior_samples=args.posterior_samples,
+                enable_early_stop=args.svi_early_stop,
+                window=args.svi_early_window,
+                tol=args.svi_early_tol,
+                min_steps=args.svi_min_steps,
+                grad_clip_norm=args.grad_clip_norm,
                 return_sites=count_sites,
             )
             _add_poisson_result(
@@ -810,6 +1081,11 @@ def main():
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
+            enable_early_stop=args.svi_early_stop,
+            window=args.svi_early_window,
+            tol=args.svi_early_tol,
+            min_steps=args.svi_min_steps,
+            grad_clip_norm=args.grad_clip_norm,
             return_sites=[
                 "beta_gene_mean",
                 "phylo_var_slope",
@@ -862,107 +1138,468 @@ def main():
             L_P_subset = jnp.linalg.cholesky(P_subset + 1e-6 * jnp.eye(m_species, dtype=P_subset.dtype))
             species_subset = species_list_np[has_gene_indices]
 
+            # Helper traversals
+            def _iter_nodes_postorder(tree):
+                for nd in tree.postorder_node_iter():
+                    if not nd.is_leaf():
+                        yield nd
+
+            def _iter_nodes_bfs(tree):
+                from collections import deque
+                dq = deque()
+                if tree.seed_node is not None:
+                    dq.append(tree.seed_node)
+                while dq:
+                    nd = dq.popleft()
+                    if not nd.is_leaf():
+                        yield nd
+                        for ch in nd.child_node_iter():
+                            dq.append(ch)
+
+            # Choose traversal order
+            order = (args.node_order if hasattr(args, "node_order") else "postorder")
+            if order == "bfs":
+                node_iter = _iter_nodes_bfs(gene_tree)
+            else:
+                node_iter = _iter_nodes_postorder(gene_tree)
+
+            # Build candidate node list with optional prefilter scores
             node_count = 0
-            tests_run = 0
-            hits_found = 0
-            no_hit_streak = 0
-            for node in gene_tree.postorder_node_iter():
-                if not node.is_leaf():
-                    node_count += 1
-                    clade_species = get_species_for_node(node)
-                    n_in_clade = len(clade_species)
-
-                    if (
-                        n_in_clade >= args.min_clade_size
-                        and n_in_clade < len(species_subset) - args.min_clade_size
-                    ):
-                        if args.max_node_tests and tests_run >= args.max_node_tests:
-                            break
-                        clade_membership = jnp.array(
-                            [1 if sp in clade_species else 0 for sp in species_subset],
-                            dtype=jnp.int32,
-                        )
-
-                        node_test_result = {
+            candidates = []
+            for node in node_iter:
+                node_count += 1
+                clade_species = get_species_for_node(node)
+                n_in_clade = len(clade_species)
+                if (
+                    n_in_clade >= args.min_clade_size
+                    and n_in_clade < len(species_subset) - args.min_clade_size
+                ):
+                    if args.node_prefilter:
+                        mask = np.array([sp in clade_species for sp in species_subset], dtype=bool)
+                        n1 = int(mask.sum())
+                        n2 = int(mask.size - n1)
+                        z_abs = 0.0
+                        if n1 > 1 and n2 > 1:
+                            y1 = np.asarray(y_subset)[mask]
+                            y0 = np.asarray(y_subset)[~mask]
+                            p1 = float(y1.mean()) if y1.size else 0.0
+                            p0 = float(y0.mean()) if y0.size else 0.0
+                            p = (p1 * n1 + p0 * n2) / float(n1 + n2)
+                            denom = max(p * (1.0 - p) * (1.0 / n1 + 1.0 / n2), 1e-8)
+                            z_abs = float(abs((p1 - p0) / np.sqrt(denom)))
+                        candidates.append({
                             "node_id": node_count,
+                            "node_obj": node,
+                            "clade_species": clade_species,
                             "n_in_clade": n_in_clade,
-                        }
+                            "score_abs_z": z_abs,
+                        })
+                    else:
+                        candidates.append({
+                            "node_id": node_count,
+                            "node_obj": node,
+                            "clade_species": clade_species,
+                            "n_in_clade": n_in_clade,
+                        })
+
+            # Apply prefilter selection and ordering
+            use_prefilter = args.node_prefilter or (hasattr(args, "node_order") and args.node_order == "score")
+            if use_prefilter:
+                if args.node_prefilter_min_abs_z > 0.0:
+                    candidates = [c for c in candidates if c.get("score_abs_z", 0.0) >= args.node_prefilter_min_abs_z]
+                candidates.sort(key=lambda c: c.get("score_abs_z", 0.0), reverse=True)
+                if args.node_prefilter_topk and args.node_prefilter_topk > 0:
+                    candidates = candidates[: args.node_prefilter_topk]
+            elif hasattr(args, "node_order") and args.node_order == "random":
+                pyrandom.shuffle(candidates)
+
+            if args.verbose:
+                print(f"[{args.orthogroup_id}] Node candidates after prefilter: {len(candidates)}", file=sys.stderr)
+
+            # Optional second-pass Laplace screening (logistic w/ ridge, no PMM) to refine candidates
+            if getattr(args, "node_second_pass", None) == "laplace" and len(candidates) > 0:
+                def _laplace_logistic_z(y_bin: np.ndarray, x_bin: np.ndarray, lam: float = 1.0):
+                    # x_bin is clade membership (0/1); add intercept
+                    X = np.column_stack([np.ones_like(x_bin, dtype=float), x_bin.astype(float)])
+                    beta = np.zeros(2, dtype=float)
+                    for _ in range(25):  # a few Newton steps
+                        eta = X @ beta
+                        # Stabilize sigmoid
+                        eta = np.clip(eta, -20.0, 20.0)
+                        p = 1.0 / (1.0 + np.exp(-eta))
+                        W = p * (1.0 - p)
+                        # Avoid degeneracy
+                        if np.all(W < 1e-8):
+                            break
+                        # Hessian and gradient with ridge penalty (no penalty on intercept)
+                        H = X.T @ (W[:, None] * X)
+                        H[1, 1] += lam
+                        g = X.T @ (y_bin - p)
+                        g[1] -= lam * beta[1]
                         try:
-                            posterior_node, final_elbo_node, conv_node = run_svi(
-                                phenotype_model_logistic,
-                                y_subset,
-                                clade_membership,
+                            step = np.linalg.solve(H, g)
+                        except np.linalg.LinAlgError:
+                            break
+                        beta += step
+                        if np.linalg.norm(step) < 1e-6:
+                            break
+                    # Approximate variance: inverse Hessian diagonal
+                    try:
+                        cov = np.linalg.inv(H)
+                        se1 = float(np.sqrt(max(cov[1, 1], 1e-12)))
+                    except np.linalg.LinAlgError:
+                        se1 = float('inf')
+                    z = float(beta[1] / se1) if se1 and np.isfinite(se1) else 0.0
+                    return z
+
+                for c in candidates:
+                    mask = np.array([sp in c["clade_species"] for sp in species_subset], dtype=bool)
+                    if mask.sum() <= 1 or mask.sum() >= (mask.size - 1):
+                        c["laplace_abs_z"] = 0.0
+                        continue
+                    z = _laplace_logistic_z(np.asarray(y_subset, dtype=float), mask.astype(float), lam=1.0)
+                    c["laplace_abs_z"] = abs(z)
+
+                # Thresholds for second pass
+                min_z2 = getattr(args, "node_second_pass_min_abs_z", 0.0)
+                topk2 = getattr(args, "node_second_pass_topk", 0)
+                if min_z2 and min_z2 > 0.0:
+                    candidates = [c for c in candidates if c.get("laplace_abs_z", 0.0) >= min_z2]
+                candidates.sort(key=lambda c: c.get("laplace_abs_z", 0.0), reverse=True)
+                if topk2 and topk2 > 0:
+                    candidates = candidates[: topk2]
+
+                if args.verbose:
+                    print(f"[{args.orthogroup_id}] Candidates after Laplace second-pass: {len(candidates)}", file=sys.stderr)
+
+            # Precompute boolean masks for final candidate set (saves repeated membership checks)
+            for c in candidates:
+                if "mask" not in c:
+                    c["mask"] = np.array([sp in c["clade_species"] for sp in species_subset], dtype=bool)
+
+            # Map parent relationships for warm-starts (if parent is also a candidate)
+            obj_to_id = {c["node_obj"]: c["node_id"] for c in candidates}
+            for c in candidates:
+                p = getattr(c["node_obj"], "parent_node", None)
+                c["parent_id"] = obj_to_id.get(p) if p is not None else None
+
+            # Compute depth (distance from root) for optional by-depth parallelization
+            id_to_cand = {c["node_id"]: c for c in candidates}
+            for c in candidates:
+                depth = 0
+                pid = c.get("parent_id")
+                # Limit iteration depth defensively
+                while pid is not None and depth < 10000:
+                    parent = id_to_cand.get(pid)
+                    if parent is None:
+                        break
+                    pid = parent.get("parent_id")
+                    depth += 1
+                c["depth"] = depth
+
+            # Run tests serially or in parallel based on CLI flags
+            use_parallel = (getattr(args, "node_parallel_workers", 0) or 0) > 0
+
+            # Helper: heuristic init from mask
+            def _heuristic_init_from_mask(y_bin: jnp.ndarray | np.ndarray, mask_bool: np.ndarray) -> dict | None:
+                try:
+                    y_np = np.asarray(y_bin, dtype=float)
+                    m = np.asarray(mask_bool, dtype=bool)
+                    n1 = int(m.sum())
+                    n2 = int((~m).sum())
+                    if n1 > 0 and n2 > 0:
+                        p1 = float(y_np[m].mean())
+                        p0 = float(y_np[~m].mean())
+                        eps = 1e-3
+                        def _logit(p):
+                            p = min(max(p, eps), 1.0 - eps)
+                            return np.log(p / (1.0 - p))
+                        beta0 = _logit(p1) - _logit(p0)
+                        return {"intercept": 0.0, "beta_gene": float(np.clip(beta0, -5.0, 5.0)), "phylo_var": 0.5}
+                except Exception:
+                    pass
+                return None
+
+            if not use_parallel:
+                # Original serial execution with optional tqdm-based progress
+                tests_run = 0
+                hits_found = 0
+                no_hit_streak = 0
+                parent_means = {}
+                try:
+                    from tqdm import tqdm as _tqdm  # type: ignore
+                    _use_tqdm = sys.stderr.isatty() or sys.stdout.isatty()
+                except Exception:
+                    _tqdm = None
+                    _use_tqdm = False
+                iterator = candidates
+                if _use_tqdm and _tqdm is not None:
+                    iterator = _tqdm(candidates, desc=f"{args.orthogroup_id} node tests", file=sys.stderr)
+                for cand in iterator:
+                    if args.max_node_tests and tests_run >= args.max_node_tests:
+                        break
+                    n_in_clade = cand["n_in_clade"]
+                    mask = cand.get("mask")
+                    clade_membership = jnp.array(mask.astype(np.int32))
+                    msum = int(jnp.sum(clade_membership))
+                    if msum <= 1 or msum >= (clade_membership.size - 1):
+                        continue
+                    node_test_result = {"node_id": cand.get("node_id"), "n_in_clade": n_in_clade}
+                    try:
+                        node_steps = int(args.node_svi_steps or args.svi_steps)
+                        node_samples = int(args.node_posterior_samples or args.posterior_samples)
+                        init_locs = None
+                        pid = cand.get("parent_id")
+                        if pid is not None and pid in parent_means:
+                            pm = parent_means[pid]
+                            init_locs = {
+                                "intercept": 0.0,
+                                "beta_gene": float(np.clip(pm.get("beta_gene", 0.0), -5.0, 5.0)),
+                                "phylo_var": max(1e-3, float(pm.get("phylo_var", 0.5))),
+                            }
+                        else:
+                            init_locs = _heuristic_init_from_mask(y_subset, mask)
+                        posterior_node, final_elbo_node, conv_node = run_svi(
+                            phenotype_model_logistic,
+                            y_subset,
+                            clade_membership,
                             L_P_subset,
                             args.mvn_jitter,
-                                num_steps=args.svi_steps,
-                                step_size=args.svi_step_size,
-                                posterior_samples=(
-                                    args.node_posterior_samples or args.posterior_samples
-                                ),
-                                return_sites=["beta_gene", "phylo_var"],
-                            )
-                            node_test_result["clade_effect"] = float(
-                                jnp.mean(posterior_node["beta_gene"])
-                            )
-                            (
-                                node_test_result["clade_ci_low"],
-                                node_test_result["clade_ci_high"],
-                            ) = jnp.percentile(
-                                posterior_node["beta_gene"], jnp.array([2.5, 97.5])
-                            )
-                            # Add interpretability on the odds scale
-                            or_point = float(jnp.exp(node_test_result["clade_effect"]))
-                            or_samples = jnp.exp(posterior_node["beta_gene"])
-                            or_low, or_high = jnp.percentile(
-                                or_samples, jnp.array([2.5, 97.5])
-                            )
-                            node_test_result["clade_odds_ratio"] = float(
-                                jnp.mean(or_samples)
-                            )
-                            node_test_result["clade_or_point"] = or_point
-                            node_test_result["clade_or_ci_low"] = float(or_low)
-                            node_test_result["clade_or_ci_high"] = float(or_high)
-                            node_test_result["clade_phylo_var"] = float(
-                                jnp.mean(posterior_node["phylo_var"])
-                            )
-                            pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
-                            node_test_result["clade_post_pr_gt0"] = pr_gt0
-                            node_test_result["clade_post_pr_lt0"] = 1.0 - pr_gt0
-                            node_test_result["clade_bayes_two_sided"] = float(
-                                2 * min(pr_gt0, 1.0 - pr_gt0)
-                            )
-                            node_test_result["clade_final_elbo"] = final_elbo_node
-                            node_test_result["convergence"] = conv_node
-                        except Exception as e:
-                            node_test_result["error"] = str(e)
-                        results["node_tests"].append(node_test_result)
-                        tests_run += 1
-
-                        # Early-stop bookkeeping
-                        p_two_sided = node_test_result.get("clade_bayes_two_sided")
-                        if p_two_sided is not None and p_two_sided < args.node_early_stop_p:
-                            hits_found += 1
-                            no_hit_streak = 0
+                            num_steps=node_steps,
+                            step_size=args.svi_step_size,
+                            posterior_samples=node_samples,
+                            return_sites=["beta_gene", "phylo_var"],
+                            enable_early_stop=args.svi_early_stop,
+                            window=args.svi_early_window,
+                            tol=args.svi_early_tol,
+                            min_steps=args.svi_min_steps,
+                            grad_clip_norm=args.grad_clip_norm,
+                            init_locs=init_locs,
+                        )
+                        node_test_result["clade_effect"] = float(jnp.mean(posterior_node["beta_gene"]))
+                        (node_test_result["clade_ci_low"], node_test_result["clade_ci_high"]) = jnp.percentile(
+                            posterior_node["beta_gene"], jnp.array([2.5, 97.5])
+                        )
+                        or_point = float(jnp.exp(node_test_result["clade_effect"]))
+                        or_samples = jnp.exp(posterior_node["beta_gene"])
+                        or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
+                        node_test_result["clade_odds_ratio"] = float(jnp.mean(or_samples))
+                        node_test_result["clade_or_point"] = or_point
+                        node_test_result["clade_or_ci_low"] = float(or_low)
+                        node_test_result["clade_or_ci_high"] = float(or_high)
+                        phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
+                        node_test_result["clade_phylo_var"] = phylo_var_mean
+                        pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+                        node_test_result["clade_post_pr_gt0"] = pr_gt0
+                        node_test_result["clade_post_pr_lt0"] = 1.0 - pr_gt0
+                        node_test_result["clade_bayes_two_sided"] = float(2 * min(pr_gt0, 1.0 - pr_gt0))
+                        node_test_result["clade_final_elbo"] = final_elbo_node
+                        node_test_result["convergence"] = conv_node
+                        parent_means[cand.get("node_id")] = {
+                            "beta_gene": float(jnp.mean(posterior_node["beta_gene"])) ,
+                            "phylo_var": phylo_var_mean,
+                        }
+                    except Exception as e:
+                        msg = str(e)
+                        if args.oom_recovery and any(tok in msg.lower() for tok in ["out of memory", "resource exhausted"]):
+                            try:
+                                rfac = max(min(args.oom_recovery_factor, 0.9), 0.1)
+                                node_steps2 = max(int(node_steps * rfac), 100)
+                                node_samples2 = max(int(node_samples * rfac), 100)
+                                print(
+                                    f"[{args.orthogroup_id}] OOM during node {cand.get('node_id')}, retrying with steps={node_steps2}, samples={node_samples2}",
+                                    file=sys.stderr,
+                                )
+                                posterior_node, final_elbo_node, conv_node = run_svi(
+                                    phenotype_model_logistic,
+                                    y_subset,
+                                    clade_membership,
+                                    L_P_subset,
+                                    args.mvn_jitter,
+                                    num_steps=node_steps2,
+                                    step_size=args.svi_step_size,
+                                    posterior_samples=node_samples2,
+                                    return_sites=["beta_gene", "phylo_var"],
+                                    enable_early_stop=args.svi_early_stop,
+                                    window=args.svi_early_window,
+                                    tol=args.svi_early_tol,
+                                    min_steps=args.svi_min_steps,
+                                    grad_clip_norm=args.grad_clip_norm,
+                                )
+                            except Exception as e2:
+                                node_test_result["error"] = f"primary: {msg}; retry: {e2}"
                         else:
-                            no_hit_streak += 1
+                            node_test_result["error"] = msg
+                    results["node_tests"].append(node_test_result)
+                    tests_run += 1
+                    if args.clear_caches_every and tests_run % args.clear_caches_every == 0:
+                        try:
+                            jax.clear_caches()
+                        except Exception:
+                            pass
+                    p_two_sided = node_test_result.get("clade_bayes_two_sided")
+                    if p_two_sided is not None and p_two_sided < args.node_early_stop_p:
+                        hits_found += 1
+                        no_hit_streak = 0
+                    else:
+                        no_hit_streak += 1
+                    if (
+                        args.node_early_stop
+                        and args.node_early_stop_patience > 0
+                        and no_hit_streak >= args.node_early_stop_patience
+                    ):
+                        results["node_tests_early_stopped"] = True
+                        results["node_tests_hits"] = hits_found
+                        results["node_tests_run"] = tests_run
+                        results["node_tests_early_stop_params"] = {
+                            "p_threshold": args.node_early_stop_p,
+                            "patience": args.node_early_stop_patience,
+                        }
+                        print(
+                            f"[{args.orthogroup_id}] Early-stopped node tests after {tests_run} nodes with no hits (p < {args.node_early_stop_p}).",
+                            file=sys.stderr,
+                        )
+                        break
+            else:
+                # Parallel execution via ProcessPoolExecutor
+                import multiprocessing as _mp
+                from concurrent.futures import ProcessPoolExecutor, as_completed
+                try:
+                    _mp.set_start_method("spawn", force=False)
+                except RuntimeError:
+                    pass
 
-                        if (
-                            args.node_early_stop
-                            and args.node_early_stop_patience > 0
-                            and no_hit_streak >= args.node_early_stop_patience
-                        ):
-                            results["node_tests_early_stopped"] = True
-                            results["node_tests_hits"] = hits_found
-                            results["node_tests_run"] = tests_run
-                            results["node_tests_early_stop_params"] = {
-                                "p_threshold": args.node_early_stop_p,
-                                "patience": args.node_early_stop_patience,
-                            }
-                            print(
-                                f"[{args.orthogroup_id}] Early-stopped node tests after {tests_run} nodes with no hits (p < {args.node_early_stop_p}).",
-                                file=sys.stderr,
-                            )
+                # Worker initializer: sets context and JAX threads
+                # Use top-level worker functions to avoid pickling local closures
+
+                # Order by chosen parallel mode
+                if args.node_parallel_mode == "by_depth":
+                    depths = sorted(set(c.get("depth", 0) for c in candidates))
+                    groups = [[c for c in candidates if c.get("depth", 0) == d] for d in depths]
+                else:
+                    groups = [candidates]
+
+                tests_run = 0
+                hits_found = 0
+                no_hit_streak = 0
+                parent_means: dict[int, dict] = {}
+                total_nodes = sum(len(g) for g in groups)
+                # tqdm if interactive
+                pbar = None
+                try:
+                    from tqdm import tqdm as _tqdm  # type: ignore
+                    if sys.stderr.isatty() or sys.stdout.isatty():
+                        pbar = _tqdm(total=total_nodes, desc=f"{args.orthogroup_id} node tests", file=sys.stderr)
+                except Exception:
+                    pbar = None
+
+                with ProcessPoolExecutor(max_workers=int(args.node_parallel_workers),
+                                         initializer=_node_worker_init,
+                                         initargs=(
+                                             np.asarray(y_subset),
+                                             np.asarray(L_P_subset),
+                                             float(args.mvn_jitter),
+                                             float(args.svi_step_size),
+                                             int(args.node_svi_steps or args.svi_steps),
+                                             int(args.svi_min_steps),
+                                             bool(args.svi_early_stop),
+                                             int(args.svi_early_window),
+                                             float(args.svi_early_tol),
+                                             float(args.grad_clip_norm),
+                                             int(args.threads or 1),
+                                         )) as ex:
+                    for group in groups:
+                        if args.max_node_tests and tests_run >= args.max_node_tests:
                             break
+                        # Submit in batches
+                        bs = max(1, int(args.node_batch_size))
+                        for i in range(0, len(group), bs):
+                            if args.max_node_tests and tests_run >= args.max_node_tests:
+                                break
+                            batch = group[i:i+bs]
+                            futures = []
+                            for cand in batch:
+                                if args.max_node_tests and (tests_run + len(futures)) >= args.max_node_tests:
+                                    break
+                                mask = cand.get("mask")
+                                msum = int(np.sum(mask.astype(np.int32)))
+                                if msum <= 1 or msum >= (mask.size - 1):
+                                    continue
+                                init_locs = None
+                                if args.node_parallel_mode == "by_depth":
+                                    pid = cand.get("parent_id")
+                                    if pid is not None and pid in parent_means:
+                                        pm = parent_means[pid]
+                                        init_locs = {
+                                            "intercept": 0.0,
+                                            "beta_gene": float(np.clip(pm.get("beta_gene", 0.0), -5.0, 5.0)),
+                                            "phylo_var": max(1e-3, float(pm.get("phylo_var", 0.5))),
+                                        }
+                                if init_locs is None:
+                                    init_locs = _heuristic_init_from_mask(y_subset, mask)
+                                futures.append((cand, ex.submit(_node_worker_eval, np.asarray(mask, dtype=bool), init_locs, int(args.node_posterior_samples or args.posterior_samples))))
+
+                            for cand, fut in futures:
+                                res = fut.result()
+                                node_test_result = {"node_id": cand.get("node_id"), "n_in_clade": cand.get("n_in_clade")}
+                                if res.get("ok"):
+                                    node_test_result["clade_effect"] = res["beta_mean"]
+                                    node_test_result["clade_ci_low"], node_test_result["clade_ci_high"] = res["beta_ci"]
+                                    node_test_result["clade_odds_ratio"] = res["or_mean"]
+                                    node_test_result["clade_or_point"] = float(np.exp(res["beta_mean"]))
+                                    node_test_result["clade_or_ci_low"], node_test_result["clade_or_ci_high"] = res["or_ci"]
+                                    node_test_result["clade_phylo_var"] = res["phylo_var_mean"]
+                                    node_test_result["clade_post_pr_gt0"] = res["pr_gt0"]
+                                    node_test_result["clade_post_pr_lt0"] = 1.0 - res["pr_gt0"]
+                                    node_test_result["clade_bayes_two_sided"] = float(2 * min(res["pr_gt0"], 1.0 - res["pr_gt0"]))
+                                    node_test_result["clade_final_elbo"] = res["final_elbo"]
+                                    node_test_result["convergence"] = res["conv"]
+                                    parent_means[cand.get("node_id")] = {
+                                        "beta_gene": res["beta_mean"],
+                                        "phylo_var": res["phylo_var_mean"],
+                                    }
+                                else:
+                                    node_test_result["error"] = res.get("error", "unknown")
+
+                                results["node_tests"].append(node_test_result)
+                                tests_run += 1
+                                if pbar is not None:
+                                    pbar.update(1)
+                                elif args.progress_every and (tests_run % int(args.progress_every) == 0):
+                                    print(f"[{args.orthogroup_id}] Completed {tests_run}/{total_nodes} node tests", file=sys.stderr)
+
+                                # Early stop
+                                p_two_sided = node_test_result.get("clade_bayes_two_sided")
+                                if p_two_sided is not None and p_two_sided < args.node_early_stop_p:
+                                    hits_found += 1
+                                    no_hit_streak = 0
+                                else:
+                                    no_hit_streak += 1
+                                if (
+                                    args.node_early_stop
+                                    and args.node_early_stop_patience > 0
+                                    and no_hit_streak >= args.node_early_stop_patience
+                                ):
+                                    results["node_tests_early_stopped"] = True
+                                    results["node_tests_hits"] = hits_found
+                                    results["node_tests_run"] = tests_run
+                                    results["node_tests_early_stop_params"] = {
+                                        "p_threshold": args.node_early_stop_p,
+                                        "patience": args.node_early_stop_patience,
+                                    }
+                                    print(
+                                        f"[{args.orthogroup_id}] Early-stopped node tests after {tests_run} nodes with no hits (p < {args.node_early_stop_p}).",
+                                        file=sys.stderr,
+                                    )
+                                    break
+                        if results.get("node_tests_early_stopped"):
+                            break
+                # Close progress bar if used
+                try:
+                    if 'pbar' in locals() and pbar is not None:
+                        pbar.close()
+                except Exception:
+                    pass
 
     with open(output_file, "w") as fh:
         json.dump(results, fh, default=float)
