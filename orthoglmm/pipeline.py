@@ -351,7 +351,7 @@ def run_svi(
 
     posterior = Predictive(
         guide,
-        params=state.params,
+        params=svi.get_params(state),
         num_samples=posterior_samples,
         return_sites=return_sites,
     )(random.PRNGKey(1), *args)
