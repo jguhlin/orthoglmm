@@ -530,6 +530,24 @@ def main():
         help="Optional cap on number of node tests to run (0 means no cap).",
     )
     parser.add_argument(
+        "--node-early-stop",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Stop node testing early if no promising nodes are found within a patience window.",
+    )
+    parser.add_argument(
+        "--node-early-stop-p",
+        type=float,
+        default=0.05,
+        help="Bayesian two-sided p threshold to count a node as a 'hit' for early stopping.",
+    )
+    parser.add_argument(
+        "--node-early-stop-patience",
+        type=int,
+        default=50,
+        help="Number of consecutive node tests without a 'hit' before stopping early.",
+    )
+    parser.add_argument(
         "--output_file",
         type=str,
         default=None,
@@ -572,13 +590,26 @@ def main():
         # Best-effort; continue even if environment tweaking fails
         pass
 
-    species_list, P_reg, y_phenotype = load_data(
-        args.species_list,
-        args.cov_matrix,
-        args.phenotype_file,
-        args.phenotype_column,
-        drop_missing_phenotypes=args.drop_missing_phenotypes,
-    )
+    try:
+        species_list, P_reg, y_phenotype = load_data(
+            args.species_list,
+            args.cov_matrix,
+            args.phenotype_file,
+            args.phenotype_column,
+            drop_missing_phenotypes=args.drop_missing_phenotypes,
+        )
+    except Exception as e:
+        error_result = {
+            "orthogroup_id": args.orthogroup_id,
+            "error": f"Error loading input data: {e}",
+        }
+        print(
+            f"[{args.orthogroup_id}] Error loading input data: {e}",
+            file=sys.stderr,
+        )
+        with open(output_file, "w") as fh:
+            json.dump(error_result, fh, default=float)
+        sys.exit(1)
 
     gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
     try:
@@ -590,29 +621,52 @@ def main():
             "orthogroup_id": args.orthogroup_id,
             "error": f"Error loading gene tree: {e}",
         }
+        # Also report to stderr for visibility in logs
+        print(
+            f"[{args.orthogroup_id}] Error loading gene tree {gene_tree_file}: {e}",
+            file=sys.stderr,
+        )
         with open(output_file, "w") as fh:
             json.dump(error_result, fh, default=float)
-        sys.exit(0)
+        sys.exit(1)
 
-    x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
-    _ensure_finite("gene presence vector", x_presence)
-    _ensure_finite("gene copy number vector", x_copynumber)
-    x_duplications, x_losses = generate_reconciliation_predictors(
-        args.species_tree, gene_tree_file, species_list
-    )
-    if x_duplications is not None:
-        _ensure_finite("duplication counts", x_duplications)
-    if x_losses is not None:
-        _ensure_finite("loss counts", x_losses)
+    try:
+        x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
+        _ensure_finite("gene presence vector", x_presence)
+        _ensure_finite("gene copy number vector", x_copynumber)
+        x_duplications, x_losses = generate_reconciliation_predictors(
+            args.species_tree, gene_tree_file, species_list
+        )
+        if x_duplications is not None:
+            _ensure_finite("duplication counts", x_duplications)
+        if x_losses is not None:
+            _ensure_finite("loss counts", x_losses)
+    except Exception as e:
+        error_result = {
+            "orthogroup_id": args.orthogroup_id,
+            "error": f"Error generating predictors: {e}",
+        }
+        print(
+            f"[{args.orthogroup_id}] Error generating predictors: {e}",
+            file=sys.stderr,
+        )
+        with open(output_file, "w") as fh:
+            json.dump(error_result, fh, default=float)
+        sys.exit(1)
 
     if x_presence is None or jnp.sum(x_presence) == 0:
         error_result = {
             "orthogroup_id": args.orthogroup_id,
             "error": "No species with gene present in tree.",
         }
+        # Also report to stderr for visibility in logs
+        print(
+            f"[{args.orthogroup_id}] No species with gene present in tree.",
+            file=sys.stderr,
+        )
         with open(output_file, "w") as fh:
             json.dump(error_result, fh, default=float)
-        sys.exit(0)
+        sys.exit(1)
 
     results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
 
@@ -810,6 +864,8 @@ def main():
 
             node_count = 0
             tests_run = 0
+            hits_found = 0
+            no_hit_streak = 0
             for node in gene_tree.postorder_node_iter():
                 if not node.is_leaf():
                     node_count += 1
@@ -881,6 +937,32 @@ def main():
                             node_test_result["error"] = str(e)
                         results["node_tests"].append(node_test_result)
                         tests_run += 1
+
+                        # Early-stop bookkeeping
+                        p_two_sided = node_test_result.get("clade_bayes_two_sided")
+                        if p_two_sided is not None and p_two_sided < args.node_early_stop_p:
+                            hits_found += 1
+                            no_hit_streak = 0
+                        else:
+                            no_hit_streak += 1
+
+                        if (
+                            args.node_early_stop
+                            and args.node_early_stop_patience > 0
+                            and no_hit_streak >= args.node_early_stop_patience
+                        ):
+                            results["node_tests_early_stopped"] = True
+                            results["node_tests_hits"] = hits_found
+                            results["node_tests_run"] = tests_run
+                            results["node_tests_early_stop_params"] = {
+                                "p_threshold": args.node_early_stop_p,
+                                "patience": args.node_early_stop_patience,
+                            }
+                            print(
+                                f"[{args.orthogroup_id}] Early-stopped node tests after {tests_run} nodes with no hits (p < {args.node_early_stop_p}).",
+                                file=sys.stderr,
+                            )
+                            break
 
     with open(output_file, "w") as fh:
         json.dump(results, fh, default=float)
