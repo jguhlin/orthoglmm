@@ -5,7 +5,7 @@ Calculates the number of genes per species for a given orthogroup gene tree.
 import argparse
 import pandas as pd
 from collections import Counter
-from ete3 import PhyloTree
+import dendropy
 
 def count_genes_per_species(species_tree_file: str, gene_tree_file: str, output_file: str):
     """
@@ -17,21 +17,26 @@ def count_genes_per_species(species_tree_file: str, gene_tree_file: str, output_
         output_file: Path to save the output CSV file.
     """
     try:
-        species_tree = PhyloTree(species_tree_file)
-        species_in_species_tree = {name.strip() for name in species_tree.get_leaf_names()}
+        species_tree = dendropy.Tree.get(path=species_tree_file, schema="newick")
+        def leaf_label(leaf) -> str:
+            if leaf.taxon is not None and leaf.taxon.label is not None:
+                return leaf.taxon.label
+            return leaf.label or ""
+        species_in_species_tree = {leaf_label(leaf).strip() for leaf in species_tree.leaf_node_iter()}
     except Exception as e:
         print(f"Error loading species tree {species_tree_file}: {e}")
         return
 
     try:
-        gene_tree = PhyloTree(gene_tree_file, format=1)
+        gene_tree = dendropy.Tree.get(path=gene_tree_file, schema="newick")
     except Exception as e:
         print(f"Error loading gene tree {gene_tree_file}: {e}")
         return
 
     # --- Parsing and Counting ---
     species_counts = Counter()
-    for leaf_name in gene_tree.get_leaf_names():
+    for leaf in gene_tree.leaf_node_iter():
+        leaf_name = leaf_label(leaf)
         species_id = leaf_name.strip().split('|')[0]
         
         # Use the robust matching strategy

@@ -3,7 +3,7 @@ Diagnostic script to check for name consistency between a species tree and a gen
 """
 
 import argparse
-from ete3 import PhyloTree
+import dendropy
 
 def check_consistency(species_tree_file: str, gene_tree_file: str):
     """
@@ -14,22 +14,28 @@ def check_consistency(species_tree_file: str, gene_tree_file: str):
         gene_tree_file: Path to the gene tree file (Newick format).
     """
     try:
-        species_tree = PhyloTree(species_tree_file)
+        species_tree = dendropy.Tree.get(path=species_tree_file, schema="newick")
     except Exception as e:
         print(f"Error loading species tree {species_tree_file}: {e}")
         return
 
     try:
-        gene_tree = PhyloTree(gene_tree_file, format=1)
+        gene_tree = dendropy.Tree.get(path=gene_tree_file, schema="newick")
     except Exception as e:
         print(f"Error loading gene tree {gene_tree_file}: {e}")
         return
 
     # --- Parsing Logic ---
-    species_in_species_tree = {name.strip() for name in species_tree.get_leaf_names()}
+    def leaf_label(leaf) -> str:
+        if leaf.taxon is not None and leaf.taxon.label is not None:
+            return leaf.taxon.label
+        return leaf.label or ""
+
+    species_in_species_tree = {leaf_label(leaf).strip() for leaf in species_tree.leaf_node_iter()}
     
     parsed_gene_tree_species = set()
-    for leaf_name in gene_tree.get_leaf_names():
+    for leaf in gene_tree.leaf_node_iter():
+        leaf_name = leaf_label(leaf)
         species_id = leaf_name.strip().split('|')[0]
         
         # Use a robust matching strategy

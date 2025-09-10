@@ -12,6 +12,7 @@ from numpyro.infer import SVI, MCMC, NUTS, Predictive, Trace_ELBO
 from numpyro.infer.autoguide import AutoLowRankMultivariateNormal, AutoNormal
 from numpyro.optim import Adam
 from typing import Dict, Tuple, Optional
+import numpy as np
 
 
 def _preprocess(
@@ -133,15 +134,17 @@ def fit_null_model(
     )
 
     if method.upper() == "SVI":
-        elbo_trace = []
+        elbo_trace = np.empty(svi_steps, dtype=np.float32)
 
         svi = SVI(null_model, guide, Adam(1e-3), Trace_ELBO())
         svi_state = svi.init(rng_key, y_ctr, X_std, L)
-        update_fn = jax.jit(svi.update)
+        # Donate the state buffer to reduce peak memory during iterations
+        update_fn = jax.jit(svi.update, donate_argnums=(0,))
 
         for step in range(svi_steps):
             svi_state, loss = update_fn(svi_state, y_ctr, X_std, L)
-            elbo_trace.append(loss)
+            # Materialize scalar loss on host to avoid holding device buffers for all steps
+            elbo_trace[step] = float(loss)
 
         params = svi.get_params(svi_state)
         samples = Predictive(

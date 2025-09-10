@@ -10,7 +10,7 @@ import numpyro
 import numpyro.distributions as dist
 import numpy as np
 import pandas as pd
-from ete3 import Tree
+import dendropy
 from collections import Counter
 from numpyro.infer import SVI, Trace_ELBO, Predictive
 from numpyro.infer.autoguide import AutoNormal
@@ -109,6 +109,22 @@ def load_data(
     return species_list, P_reg, y_phenotype
 
 
+def _leaf_label(leaf) -> str:
+    # Prefer taxon label; fallback to node label
+    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
+        return leaf.taxon.label
+    return getattr(leaf, "label", None) or ""
+
+
+def _iter_leaves_under(node):
+    # Recursively yield leaves under a dendropy Node
+    if node.is_leaf():
+        yield node
+    else:
+        for child in node.child_node_iter():
+            yield from _iter_leaves_under(child)
+
+
 def get_species_for_node(node):
     """Helper to get cleaned species names from a node's leaves."""
     if not node:
@@ -121,12 +137,20 @@ def get_species_for_node(node):
             return f"{name_parts[0]}_{name_parts[1]}"
         return name_part
 
-    return [clean_leaf_name(leaf.name) for leaf in node.get_leaves()]
+    species = []
+    for leaf in _iter_leaves_under(node):
+        nm = _leaf_label(leaf)
+        species.append(clean_leaf_name(nm))
+    return species
 
 
 def generate_predictors_from_tree(gene_tree, species_list):
     """Generates presence/absence and copy number vectors from a gene tree."""
-    species_in_tree = get_species_for_node(gene_tree)
+    # gene_tree is a dendropy.Tree; get species at root
+    species_in_tree = []
+    for leaf in gene_tree.leaf_node_iter():
+        nm = _leaf_label(leaf)
+        species_in_tree.append(nm.split("|")[0])
     species_counts = Counter(species_in_tree)
     x_presence = jnp.array(
         [1 if sp in species_counts else 0 for sp in species_list], dtype=jnp.int32
@@ -219,39 +243,37 @@ def run_svi(
 # --- Model Definitions ---
 
 
-def gene_model_logistic(y_gene, x_pheno, P_reg, jitter: float = 1e-3):
+def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3):
     """Models gene presence (y_gene) as a function of a phenotype (x_pheno)."""
     n_species = y_gene.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
-    phylo_effects = numpyro.sample(
-        "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
-    )
+    # Non-centered parameterization avoiding per-step Cholesky.
+    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     mu = intercept + x_pheno * beta_pheno + phylo_effects
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_gene)
 
 
-def gene_model_poisson(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
+def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     """Models gene counts (y_counts) as a function of a phenotype (x_pheno)."""
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
-    phylo_effects = numpyro.sample(
-        "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
-    )
+    # Non-centered parameterization avoiding per-step Cholesky.
+    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     log_rate = intercept + x_pheno * beta_pheno + phylo_effects
     # Clamp the log-rate to avoid exp overflow and non-finite ELBO values
     rate = jnp.exp(jnp.clip(log_rate, -20.0, 20.0))
     numpyro.sample("y", dist.Poisson(rate), obs=y_counts)
 
 
-def gene_model_nb(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
+def gene_model_nb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     """Negative Binomial (Gamma-Poisson) PMM for counts with overdispersion.
 
     NB2 parameterization via Gamma-Poisson mixture: Var = mu + alpha * mu^2.
@@ -260,10 +282,10 @@ def gene_model_nb(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
-    phylo_effects = numpyro.sample(
-        "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
-    )
+    # Non-centered parameterization avoiding per-step Cholesky.
+    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     log_mu = intercept + x_pheno * beta_pheno + phylo_effects
     mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
     # Overdispersion alpha (>= 0). HalfCauchy prior provides heavy tails.
@@ -276,41 +298,35 @@ def gene_model_nb(y_counts, x_pheno, P_reg, jitter: float = 1e-3):
     numpyro.sample("y", dist.Poisson(theta), obs=y_counts)
 
 
-def phenotype_model_logistic(y_pheno, x_gene, P_reg, jitter: float = 1e-3):
+def phenotype_model_logistic(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     """Models a phenotype (y_pheno) as a function of a gene predictor (x_gene)."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 2.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    # Increase jitter to stabilize MVN covariance
-    phylo_cov = phylo_var * P_reg + jitter * jnp.eye(n_species, dtype=P_reg.dtype)
-    phylo_effects = numpyro.sample(
-        "phylo_effects", dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov)
-    )
+    # Non-centered parameterization avoiding per-step Cholesky.
+    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     mu = intercept + x_gene * beta_gene + phylo_effects
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
 
 
-def pmm_logistic_random_slope(y_pheno, x_gene, P_reg, jitter: float = 1e-3):
+def pmm_logistic_random_slope(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     """Bayesian PMM with phylogenetic random slopes for a binary outcome."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 2.0))
     phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfCauchy(1.0))
-    # Increase jitter to stabilize MVN covariance
-    phylo_cov_intercept = phylo_var_intercept * P_reg + jitter * jnp.eye(n_species)
-    phylo_effects_intercept = numpyro.sample(
-        "phylo_effects_intercept",
-        dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov_intercept),
-    )
+    # Non-centered parameterization for intercept effect.
+    eps1_i = numpyro.sample("eps1_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2_i = numpyro.sample("eps2_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects_intercept = jnp.sqrt(phylo_var_intercept + 1e-12) * (L_P @ eps1_i) + jnp.sqrt(jitter + 1e-12) * eps2_i
     phylo_var_slope = numpyro.sample("phylo_var_slope", dist.HalfCauchy(1.0))
-    # Increase jitter to stabilize MVN covariance
-    phylo_cov_slope = phylo_var_slope * P_reg + jitter * jnp.eye(n_species)
-    # Species-specific slope deviations with phylogenetic covariance
-    phylo_effects_slope = numpyro.sample(
-        "phylo_effects_slope",
-        dist.MultivariateNormal(jnp.zeros(n_species), phylo_cov_slope),
-    )
+    # Non-centered parameterization for slope effect.
+    eps1_s = numpyro.sample("eps1_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    eps2_s = numpyro.sample("eps2_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
+    phylo_effects_slope = jnp.sqrt(phylo_var_slope + 1e-12) * (L_P @ eps1_s) + jnp.sqrt(jitter + 1e-12) * eps2_s
     # Random-slope formulation: slope varies by species around global mean
     beta_gene_per_species = beta_gene_mean + phylo_effects_slope
     mu = intercept + x_gene * beta_gene_per_species + phylo_effects_intercept
@@ -543,7 +559,7 @@ def main():
 
     gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
     try:
-        gene_tree = Tree(gene_tree_file, format=1)
+        gene_tree = dendropy.Tree.get(path=gene_tree_file, schema="newick")
     except Exception as e:
         error_result = {
             "orthogroup_id": args.orthogroup_id,
@@ -575,13 +591,18 @@ def main():
 
     results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
 
+    # Precompute Cholesky once to avoid repeated in-model decompositions
+    n_species = len(species_list)
+    # Add a tiny jitter for numerical stability of the Cholesky itself
+    L_P = jnp.linalg.cholesky(P_reg + 1e-6 * jnp.eye(n_species, dtype=P_reg.dtype))
+
     # --- Enrichment Tests (gene ~ phenotype) ---
     try:
         posterior_pa, final_elbo_pa, conv_pa = run_svi(
             gene_model_logistic,
             x_presence,
             y_phenotype.astype(jnp.float32),
-            P_reg,
+            L_P,
             args.mvn_jitter,
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
@@ -608,7 +629,7 @@ def main():
             count_model,
             x_copynumber,
             y_phenotype.astype(jnp.float32),
-            P_reg,
+            L_P,
             args.mvn_jitter,
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
@@ -641,7 +662,7 @@ def main():
                 count_model,
                 x_duplications,
                 y_phenotype.astype(jnp.float32),
-                P_reg,
+                L_P,
                 args.mvn_jitter,
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
@@ -674,7 +695,7 @@ def main():
                 count_model,
                 x_losses,
                 y_phenotype.astype(jnp.float32),
-                P_reg,
+                L_P,
                 args.mvn_jitter,
                 num_steps=args.svi_steps,
                 step_size=args.svi_step_size,
@@ -758,11 +779,13 @@ def main():
         else:
             y_subset = y_phenotype[has_gene_indices]
             P_subset = P_reg[has_gene_indices][:, has_gene_indices]
+            m_species = P_subset.shape[0]
+            L_P_subset = jnp.linalg.cholesky(P_subset + 1e-6 * jnp.eye(m_species, dtype=P_subset.dtype))
             species_subset = species_list_np[has_gene_indices]
 
             node_count = 0
             tests_run = 0
-            for node in gene_tree.traverse():
+            for node in gene_tree.postorder_node_iter():
                 if not node.is_leaf():
                     node_count += 1
                     clade_species = get_species_for_node(node)
@@ -788,8 +811,8 @@ def main():
                                 phenotype_model_logistic,
                                 y_subset,
                                 clade_membership,
-                                P_subset,
-                                args.mvn_jitter,
+                            L_P_subset,
+                            args.mvn_jitter,
                                 num_steps=args.svi_steps,
                                 step_size=args.svi_step_size,
                                 posterior_samples=(
