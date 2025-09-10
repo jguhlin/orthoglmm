@@ -145,12 +145,35 @@ def get_species_for_node(node):
 
 
 def generate_predictors_from_tree(gene_tree, species_list):
-    """Generates presence/absence and copy number vectors from a gene tree."""
-    # gene_tree is a dendropy.Tree; get species at root
+    """Generates presence/absence and copy number vectors from a gene tree.
+
+    Normalizes leaf labels to Genus_species by:
+    - stripping anything after '|'
+    - taking only the first two underscore-separated parts
+    """
+    def _normalize_species_name(leaf_name: str) -> str:
+        # Strategy:
+        # - If a '|' is present, drop everything after it, then reduce to Genus_species.
+        #   (labels with '|' usually include a short code third token that isn't in species_list.)
+        # - If no '|', strip a trailing gene-id suffix like '_g12345.t1' but keep any
+        #   remaining tokens (e.g., '_braker_aa') because species_list may include them.
+        base = leaf_name.strip()
+        if "|" in base:
+            base = base.split("|")[0].strip()
+            parts = [p for p in base.split("_") if p]
+            if len(parts) >= 2:
+                return f"{parts[0]}_{parts[1]}"
+            return base
+        # No pipe: remove a trailing _gNNN[.tM] pattern if present
+        import re as _re
+        base = _re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
+        return base
+
     species_in_tree = []
     for leaf in gene_tree.leaf_node_iter():
         nm = _leaf_label(leaf)
-        species_in_tree.append(nm.split("|")[0])
+        species_in_tree.append(_normalize_species_name(nm))
+
     species_counts = Counter(species_in_tree)
     x_presence = jnp.array(
         [1 if sp in species_counts else 0 for sp in species_list], dtype=jnp.int32
@@ -559,7 +582,9 @@ def main():
 
     gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
     try:
-        gene_tree = dendropy.Tree.get(path=gene_tree_file, schema="newick")
+        gene_tree = dendropy.Tree.get(
+            path=gene_tree_file, schema="newick", preserve_underscores=True
+        )
     except Exception as e:
         error_result = {
             "orthogroup_id": args.orthogroup_id,
