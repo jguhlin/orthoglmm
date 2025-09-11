@@ -9,6 +9,8 @@ pixi run python orthoglmm/pipeline.py \
   --phenotype_file GC_master.csv \
   --phenotype_column Eusocial \
   --species_tree SpeciesTree.tre \
+  --master-seed 324726990 \
+  --node-min-balance 0.3 \
   --posterior-samples 2000 \
   --count-family nb \
   --svi-steps 1500 \

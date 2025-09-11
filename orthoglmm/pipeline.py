@@ -25,7 +25,7 @@ from numpyro.infer.autoguide import AutoNormal
 _NODE_WORKER_CTX: dict | None = None
 
 def _node_worker_init(y_arr, L_arr, mvn_jitter_val, step_size, svi_steps, svi_min_steps,
-                      svi_early_stop, svi_window, svi_tol, grad_clip, threads):
+                      svi_early_stop, svi_window, svi_tol, grad_clip, threads, base_seed: int | None = None):
     """Initializer for ProcessPool workers: configure JAX CPU threads and stash arrays."""
     import os as _os
     import jax as _jax
@@ -50,15 +50,23 @@ def _node_worker_init(y_arr, L_arr, mvn_jitter_val, step_size, svi_steps, svi_mi
         "svi_window": int(svi_window),
         "svi_tol": float(svi_tol),
         "grad_clip": float(grad_clip),
+        "base_seed": int(base_seed) if base_seed is not None else None,
     }
 
-def _node_worker_eval(mask_bool: np.ndarray, init_locs: dict | None, posterior_samples: int):
+def _node_worker_eval(node_id: int, mask_bool: np.ndarray, init_locs: dict | None, posterior_samples: int):
     """Evaluate one node test inside a worker process. Returns a small JSON-serializable dict."""
     global _NODE_WORKER_CTX
     if _NODE_WORKER_CTX is None:
         return {"ok": False, "error": "worker not initialized"}
     clade = jnp.array(mask_bool.astype(np.int32))
     try:
+        # Derive deterministic per-node seeds if requested
+        rng_init = random.PRNGKey(0)
+        rng_pred = random.PRNGKey(1)
+        if _NODE_WORKER_CTX.get("base_seed") is not None:
+            base = int(_NODE_WORKER_CTX["base_seed"]) ^ (node_id * 0x9E3779B1)
+            rng_init = random.PRNGKey(base & 0xFFFFFFFF)
+            rng_pred = random.PRNGKey((base ^ 0x85EBCA6B) & 0xFFFFFFFF)
         posterior_node, final_elbo_node, conv_node = run_svi(
             phenotype_model_logistic,
             _NODE_WORKER_CTX["y_subset"],
@@ -75,6 +83,8 @@ def _node_worker_eval(mask_bool: np.ndarray, init_locs: dict | None, posterior_s
             min_steps=_NODE_WORKER_CTX["svi_min_steps"],
             grad_clip_norm=_NODE_WORKER_CTX["grad_clip"],
             init_locs=init_locs,
+            rng_key_init=rng_init,
+            rng_key_predictive=rng_pred,
         )
         beta_mean = float(jnp.mean(posterior_node["beta_gene"]))
         phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
@@ -294,6 +304,8 @@ def run_svi(
     min_steps=200,
     init_locs: dict | None = None,
     grad_clip_norm: float = 1.0,
+    rng_key_init=None,
+    rng_key_predictive=None,
 ):
     """Run SVI with optional early stopping and return posterior and convergence info."""
     if init_locs:
@@ -313,8 +325,9 @@ def run_svi(
         optimizer = numpyro.optim.Adam(step_size=step_size)
     svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
 
-    rng = random.PRNGKey(0)
-    state = svi.init(rng, *args)
+    # Deterministic per-call RNGs
+    rng_init = rng_key_init if rng_key_init is not None else random.PRNGKey(0)
+    state = svi.init(rng_init, *args)
     losses = []
     stabilization_iter = None
     final_steps = num_steps
@@ -349,12 +362,13 @@ def run_svi(
         "steps_run": final_steps,
     }
 
+    rng_pred = rng_key_predictive if rng_key_predictive is not None else random.PRNGKey(1)
     posterior = Predictive(
         guide,
         params=svi.get_params(state),
         num_samples=posterior_samples,
         return_sites=return_sites,
-    )(random.PRNGKey(1), *args)
+    )(rng_pred, *args)
     return posterior, final_elbo, {
         **convergence_info,
         "final_loss": final_elbo,
@@ -641,6 +655,24 @@ def main():
         help="Number of posterior samples to draw from the variational guide.",
     )
     parser.add_argument(
+        "--master-seed",
+        type=int,
+        default=324726990,
+        help="Master seed used to derive deterministic per-orthogroup RNG keys.",
+    )
+    parser.add_argument(
+        "--run-canary-null",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="If true, run opt-in null checks (phenotype permutations) and store under 'canary_null'.",
+    )
+    parser.add_argument(
+        "--canary-repeats",
+        type=int,
+        default=1,
+        help="Number of phenotype permutations to run when --run-canary-null is enabled.",
+    )
+    parser.add_argument(
         "--node-posterior-samples",
         type=int,
         default=250,
@@ -725,6 +757,24 @@ def main():
         help="For second pass = laplace, minimum |z| to keep a node (0 = none).",
     )
     parser.add_argument(
+        "--node-vmap-screen",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Enable fast vectorized logistic ridge screening (vmap) across candidate nodes before SVI (default off).",
+    )
+    parser.add_argument(
+        "--node-vmap-topk",
+        type=int,
+        default=0,
+        help="After vmap screening, keep only top-K by |z| (0 = keep all).",
+    )
+    parser.add_argument(
+        "--node-vmap-min-abs-z",
+        type=float,
+        default=0.0,
+        help="After vmap screening, minimum |z| to keep a node (0 = no threshold).",
+    )
+    parser.add_argument(
         "--output_file",
         type=str,
         default=None,
@@ -801,6 +851,36 @@ def main():
         type=int,
         default=32,
         help="Submit node tests to the parallel pool in batches of this size (memory throttle).",
+    )
+    parser.add_argument(
+        "--node-min-balance",
+        type=float,
+        default=0.3,
+        help="Minimum class balance for clade membership (min(n_in, n_out)/N) to accept a node (0-0.5).",
+    )
+    parser.add_argument(
+        "--node-require-both-classes",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="If true, require both phenotype classes (0 and 1) on each side (in/out) of the clade; defaults to false to allow perfectly aligned splits.",
+    )
+    parser.add_argument(
+        "--node-min-pos-per-side",
+        type=int,
+        default=1,
+        help="Minimum number of phenotype=1 in each side (in/out) when --node-require-both-classes is enabled.",
+    )
+    parser.add_argument(
+        "--node-canary-permutes",
+        type=int,
+        default=0,
+        help="For node tests, number of phenotype permutations to run on a small random subset of nodes to estimate a null p-value pool (0=disable).",
+    )
+    parser.add_argument(
+        "--node-canary-sample",
+        type=int,
+        default=50,
+        help="Max number of candidate nodes to sample per OG for node canary permutations.",
     )
     parser.add_argument(
         "--progress-every",
@@ -905,7 +985,7 @@ def main():
             json.dump(error_result, fh, default=float)
         sys.exit(1)
 
-    if x_presence is None or jnp.sum(x_presence) == 0:
+    if x_presence is None or int(jnp.sum(x_presence)) == 0:
         error_result = {
             "orthogroup_id": args.orthogroup_id,
             "error": "No species with gene present in tree.",
@@ -920,6 +1000,16 @@ def main():
         sys.exit(1)
 
     results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
+
+    # Derive deterministic per-OG RNG seeds
+    def _mix_seed(base: int, salt: int) -> int:
+        v = (base ^ (salt * 0x9E3779B1)) & 0xFFFFFFFF
+        return int(v)
+    og_hash = abs(hash(str(args.orthogroup_id))) & 0xFFFFFFFF
+    master = int(args.master_seed) & 0xFFFFFFFF
+    seed_base = _mix_seed(master, og_hash)
+    rng_init_main = random.PRNGKey(seed_base)
+    rng_pred_main = random.PRNGKey(_mix_seed(seed_base, 0x85EBCA6B))
 
     # Precompute Cholesky once to avoid repeated in-model decompositions
     n_species = len(species_list)
@@ -943,6 +1033,8 @@ def main():
             min_steps=args.svi_min_steps,
             grad_clip_norm=args.grad_clip_norm,
             return_sites=["beta_pheno", "phylo_var"],
+            rng_key_init=rng_init_main,
+            rng_key_predictive=rng_pred_main,
         )
         _add_logistic_result(
             results,
@@ -955,6 +1047,9 @@ def main():
             conv=conv_pa,
         )
     except Exception as e:
+        import traceback as _tb
+        print(f"[{args.orthogroup_id}] PA enrichment error: {e}", file=sys.stderr)
+        _tb.print_exc(file=sys.stderr)
         results["pa_enrichment_error"] = str(e)
 
     try:
@@ -975,6 +1070,8 @@ def main():
             min_steps=args.svi_min_steps,
             grad_clip_norm=args.grad_clip_norm,
             return_sites=count_sites,
+            rng_key_init=random.PRNGKey(_mix_seed(seed_base, 2)),
+            rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 3)),
         )
         _add_poisson_result(
             results,
@@ -992,9 +1089,43 @@ def main():
             family_label=("nb" if args.count_family == "nb" else "poisson"),
         )
     except Exception as e:
+        import traceback as _tb
+        print(f"[{args.orthogroup_id}] CN enrichment error: {e}", file=sys.stderr)
+        _tb.print_exc(file=sys.stderr)
         results["cn_enrichment_error"] = str(e)
 
-    if x_duplications is not None and jnp.sum(x_duplications) > 0:
+    # Add simple ranking metrics across main tests
+    import math as _math
+    def _rank_block(block: dict | None, family: str) -> dict | None:
+        if not isinstance(block, dict):
+            return None
+        p = block.get("bayes_two_sided")
+        eff = block.get("effect_logit") if family == "logistic" else block.get("effect_log_rate")
+        try:
+            if p is None:
+                return None
+            p = float(p)
+            score = float(-_math.log10(max(p, 1e-300)))
+            return {
+                "two_sided": p,
+                "neglog10_p": score,
+                "effect": float(eff) if eff is not None else None,
+            }
+        except Exception:
+            return None
+
+    pres_rank = _rank_block(results.get("gene_presence_enrichment"), "logistic")
+    copy_rank = _rank_block(results.get("gene_copynumber_enrichment"), results.get("gene_copynumber_enrichment", {}).get("family", "poisson"))
+    best_rank = None
+    for r in [pres_rank, copy_rank]:
+        if r is None:
+            continue
+        if best_rank is None or (r.get("neglog10_p", -1.0) > best_rank.get("neglog10_p", -1.0)):
+            best_rank = r
+    if pres_rank or copy_rank:
+        results["ranking"] = {"presence": pres_rank, "copynumber": copy_rank, "best": best_rank}
+
+    if x_duplications is not None and int(jnp.sum(x_duplications)) > 0:
         try:
             count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
             count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
@@ -1013,6 +1144,8 @@ def main():
                 min_steps=args.svi_min_steps,
                 grad_clip_norm=args.grad_clip_norm,
                 return_sites=count_sites,
+                rng_key_init=random.PRNGKey(_mix_seed(seed_base, 4)),
+                rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 5)),
             )
             _add_poisson_result(
                 results,
@@ -1032,7 +1165,7 @@ def main():
         except Exception as e:
             results["dup_enrichment_error"] = str(e)
 
-    if x_losses is not None and jnp.sum(x_losses) > 0:
+    if x_losses is not None and int(jnp.sum(x_losses)) > 0:
         try:
             count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
             count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
@@ -1051,6 +1184,8 @@ def main():
                 min_steps=args.svi_min_steps,
                 grad_clip_norm=args.grad_clip_norm,
                 return_sites=count_sites,
+                rng_key_init=random.PRNGKey(_mix_seed(seed_base, 6)),
+                rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 7)),
             )
             _add_poisson_result(
                 results,
@@ -1091,6 +1226,8 @@ def main():
                 "phylo_var_slope",
                 "phylo_var_intercept",
             ],
+            rng_key_init=random.PRNGKey(_mix_seed(seed_base, 8)),
+            rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 9)),
         )
         # Back-compat flat keys
         results["pa_rs_effect"] = float(jnp.mean(posterior_rs["beta_gene_mean"]))
@@ -1120,7 +1257,103 @@ def main():
             "convergence": conv_rs,
         }
     except Exception as e:
+        import traceback as _tb
+        print(f"[{args.orthogroup_id}] Random-slope error: {e}", file=sys.stderr)
+        _tb.print_exc(file=sys.stderr)
         results["pa_rs_error"] = str(e)
+
+    # Effect-type annotations for quick interpretation
+    def _label_from_block(block: dict | None, scale: str) -> str | None:
+        if not isinstance(block, dict):
+            return None
+        if scale == "logit":
+            eff = block.get("effect_logit")
+            ci = block.get("ci_logit") or [None, None]
+        else:
+            eff = block.get("effect_log_rate")
+            ci = block.get("ci_log_rate") or [None, None]
+        try:
+            lo, hi = float(ci[0]), float(ci[1])
+            if lo > 0:
+                return "strong_positive"
+            if hi < 0:
+                return "strong_negative"
+            if eff is not None and abs(float(eff)) >= 0.5:
+                return "weak_trend"
+            return "uncertain"
+        except Exception:
+            return None
+
+    labels = {}
+    labels["presence"] = _label_from_block(results.get("gene_presence_enrichment"), "logit")
+    labels["copynumber"] = _label_from_block(results.get("gene_copynumber_enrichment"), "log")
+    labels["random_slope"] = _label_from_block(results.get("phenotype_vs_gene_random_slope"), "logit")
+    results["labels"] = labels
+
+    # --- Canary null tests (opt-in via --run-canary-null) ---
+    if getattr(args, "run_canary_null", False) and int(args.canary_repeats) > 0:
+        try:
+            rng_np = np.random.default_rng(seed_base)
+            results["canary_null"] = {"repeats": int(args.canary_repeats), "presence": [], "copynumber": []}
+            for rep in range(int(args.canary_repeats)):
+                perm = rng_np.permutation(len(y_phenotype))
+                y_perm = y_phenotype[perm]
+
+                # Presence ~ permuted phenotype
+                try:
+                    post_p, _, conv_p = run_svi(
+                        gene_model_logistic,
+                        x_presence,
+                        y_perm.astype(jnp.float32),
+                        L_P,
+                        args.mvn_jitter,
+                        num_steps=max(500, int(args.svi_steps // 2)),
+                        step_size=args.svi_step_size,
+                        posterior_samples=max(1000, int(args.posterior_samples // 2)),
+                        enable_early_stop=args.svi_early_stop,
+                        window=args.svi_early_window,
+                        tol=args.svi_early_tol,
+                        min_steps=args.svi_min_steps,
+                        grad_clip_norm=args.grad_clip_norm,
+                        return_sites=["beta_pheno", "phylo_var"],
+                        rng_key_init=random.PRNGKey(_mix_seed(seed_base, 100 + rep)),
+                        rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 200 + rep)),
+                    )
+                    tmp_res = {}
+                    _add_logistic_result(tmp_res, "null_pa", "null_presence", "Gene presence ~ permuted phenotype", post_p, "beta_pheno", "phylo_var", conv_p)
+                    results["canary_null"]["presence"].append(tmp_res["null_presence"])
+                except Exception:
+                    results["canary_null"]["presence"].append({"error": "perm presence fit failed"})
+
+                # Copy number ~ permuted phenotype
+                try:
+                    count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
+                    sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
+                    post_c, _, conv_c = run_svi(
+                        count_model,
+                        x_copynumber,
+                        y_perm.astype(jnp.float32),
+                        L_P,
+                        args.mvn_jitter,
+                        num_steps=max(500, int(args.svi_steps // 2)),
+                        step_size=args.svi_step_size,
+                        posterior_samples=max(1000, int(args.posterior_samples // 2)),
+                        enable_early_stop=args.svi_early_stop,
+                        window=args.svi_early_window,
+                        tol=args.svi_early_tol,
+                        min_steps=args.svi_min_steps,
+                        grad_clip_norm=args.grad_clip_norm,
+                        return_sites=sites,
+                        rng_key_init=random.PRNGKey(_mix_seed(seed_base, 300 + rep)),
+                        rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 400 + rep)),
+                    )
+                    tmp_res2 = {}
+                    _add_poisson_result(tmp_res2, "null_cn", "null_copynumber", "Gene copy number ~ permuted phenotype", post_c, "beta_pheno", "phylo_var", conv_c, family_label=("nb" if args.count_family == "nb" else "poisson"))
+                    results["canary_null"]["copynumber"].append(tmp_res2["null_copynumber"])
+                except Exception:
+                    results["canary_null"]["copynumber"].append({"error": "perm copy fit failed"})
+        except Exception as e:
+            results["canary_null_error"] = str(e)
 
     if args.run_node_tests:
         results["node_tests"] = []
@@ -1165,15 +1398,26 @@ def main():
 
             # Build candidate node list with optional prefilter scores
             node_count = 0
+            total_nodes_seen = 0
             candidates = []
             for node in node_iter:
                 node_count += 1
+                total_nodes_seen += 1
                 clade_species = get_species_for_node(node)
                 n_in_clade = len(clade_species)
                 if (
                     n_in_clade >= args.min_clade_size
                     and n_in_clade < len(species_subset) - args.min_clade_size
                 ):
+                    # Enforce basic balance to avoid degenerate tests
+                    n_total = int(len(species_subset))
+                    n_out = n_total - n_in_clade
+                    if n_total <= 0:
+                        continue
+                    min_side = min(n_in_clade, n_out)
+                    min_balance = max(0.0, min(0.5, float(getattr(args, "node_min_balance", 0.1))))
+                    if (min_side / n_total) < min_balance:
+                        continue
                     if args.node_prefilter:
                         mask = np.array([sp in clade_species for sp in species_subset], dtype=bool)
                         n1 = int(mask.sum())
@@ -1215,6 +1459,13 @@ def main():
 
             if args.verbose:
                 print(f"[{args.orthogroup_id}] Node candidates after prefilter: {len(candidates)}", file=sys.stderr)
+
+            # Initialize OG-level node summary
+            results.setdefault("node_summary", {})
+            results["node_summary"].update({
+                "total_nodes_seen": int(total_nodes_seen),
+                "candidates_after_balance": int(len(candidates)),
+            })
 
             # Optional second-pass Laplace screening (logistic w/ ridge, no PMM) to refine candidates
             if getattr(args, "node_second_pass", None) == "laplace" and len(candidates) > 0:
@@ -1277,6 +1528,80 @@ def main():
                 if "mask" not in c:
                     c["mask"] = np.array([sp in c["clade_species"] for sp in species_subset], dtype=bool)
 
+            # Vectorized logistic ridge screening (vmap) for speed, if enabled
+            if getattr(args, "node_vmap_screen", False) and len(candidates) > 0:
+                try:
+                    masks_mat = np.stack([c["mask"].astype(np.float32) for c in candidates], axis=0)  # (M, n)
+                    yf = np.asarray(y_subset, dtype=np.float32)  # (n,)
+                    lam = 1.0
+                    steps = 20
+
+                    def _screen_batch(masks_mat, yf, lam, steps):
+                        # Newton updates for batched 2-parameter logistic ridge
+                        M, n = masks_mat.shape
+                        beta0 = jnp.zeros((M,), dtype=jnp.float32)
+                        beta1 = jnp.zeros((M,), dtype=jnp.float32)
+                        x = masks_mat
+                        y = jnp.broadcast_to(yf, (M, n))
+
+                        def body_fn(_i, state):
+                            b0, b1 = state
+                            eta = jnp.clip(b0[:, None] + b1[:, None] * x, -20.0, 20.0)
+                            p = 1.0 / (1.0 + jnp.exp(-eta))
+                            W = p * (1.0 - p)
+                            # Sums per mask
+                            s_w = jnp.sum(W, axis=1)
+                            s_wx = jnp.sum(W * x, axis=1)
+                            s_wxx = jnp.sum(W * x * x, axis=1)
+                            # Hessian components with ridge on slope
+                            H00 = s_w
+                            H01 = s_wx
+                            H11 = s_wxx + lam
+                            # Gradient with ridge penalty on slope
+                            r = (y - p)
+                            g0 = jnp.sum(r, axis=1)
+                            g1 = jnp.sum(r * x, axis=1) - lam * b1
+                            # Solve 2x2
+                            det = H00 * H11 - H01 * H01 + 1e-12
+                            invH00 = H11 / det
+                            invH01 = -H01 / det
+                            invH11 = H00 / det
+                            step0 = invH00 * g0 + invH01 * g1
+                            step1 = invH01 * g0 + invH11 * g1
+                            return (b0 + step0, b1 + step1)
+
+                        b0, b1 = jax.lax.fori_loop(0, steps, body_fn, (beta0, beta1))
+                        # Compute SE for slope from inv Hessian
+                        eta = jnp.clip(b0[:, None] + b1[:, None] * x, -20.0, 20.0)
+                        p = 1.0 / (1.0 + jnp.exp(-eta))
+                        W = p * (1.0 - p)
+                        s_w = jnp.sum(W, axis=1)
+                        s_wx = jnp.sum(W * x, axis=1)
+                        s_wxx = jnp.sum(W * x * x, axis=1)
+                        H00 = s_w
+                        H01 = s_wx
+                        H11 = s_wxx + lam
+                        det = H00 * H11 - H01 * H01 + 1e-12
+                        invH11 = H00 / det
+                        se1 = jnp.sqrt(jnp.maximum(invH11, 1e-12))
+                        z = b1 / se1
+                        return z
+
+                    z_batched = _screen_batch(jnp.asarray(masks_mat), jnp.asarray(yf), lam, steps)
+                    z_abs = np.asarray(np.abs(z_batched))
+                    for c, zval in zip(candidates, z_abs):
+                        c["vmap_abs_z"] = float(zval)
+                    # Apply thresholds
+                    minz = float(getattr(args, "node_vmap_min_abs_z", 0.0) or 0.0)
+                    if minz > 0.0:
+                        candidates = [c for c in candidates if c.get("vmap_abs_z", 0.0) >= minz]
+                    topk = int(getattr(args, "node_vmap_topk", 0) or 0)
+                    if topk > 0 and len(candidates) > topk:
+                        candidates.sort(key=lambda c: c.get("vmap_abs_z", 0.0), reverse=True)
+                        candidates = candidates[:topk]
+                    results["node_summary"]["after_vmap_screen"] = int(len(candidates))
+                except Exception:
+                    pass
             # Map parent relationships for warm-starts (if parent is also a candidate)
             obj_to_id = {c["node_obj"]: c["node_id"] for c in candidates}
             for c in candidates:
@@ -1344,6 +1669,16 @@ def main():
                     msum = int(jnp.sum(clade_membership))
                     if msum <= 1 or msum >= (clade_membership.size - 1):
                         continue
+                    if getattr(args, "node_require_both_classes", True):
+                        y_in = np.asarray(y_subset)[mask]
+                        y_out = np.asarray(y_subset)[~mask]
+                        pos_in = int(np.sum(y_in == 1))
+                        neg_in = int(np.sum(y_in == 0))
+                        pos_out = int(np.sum(y_out == 1))
+                        neg_out = int(np.sum(y_out == 0))
+                        min_pos = max(0, int(args.node_min_pos_per_side))
+                        if pos_in < min_pos or pos_out < min_pos or neg_in < 1 or neg_out < 1:
+                            continue
                     node_test_result = {"node_id": cand.get("node_id"), "n_in_clade": n_in_clade}
                     try:
                         node_steps = int(args.node_svi_steps or args.svi_steps)
@@ -1359,6 +1694,8 @@ def main():
                             }
                         else:
                             init_locs = _heuristic_init_from_mask(y_subset, mask)
+                        # Deterministic per-node RNGs in sequential mode
+                        _node_seed = int(seed_base ^ (int(cand.get("node_id")) * 0x9E3779B1)) & 0xFFFFFFFF
                         posterior_node, final_elbo_node, conv_node = run_svi(
                             phenotype_model_logistic,
                             y_subset,
@@ -1375,6 +1712,8 @@ def main():
                             min_steps=args.svi_min_steps,
                             grad_clip_norm=args.grad_clip_norm,
                             init_locs=init_locs,
+                            rng_key_init=random.PRNGKey(_node_seed),
+                            rng_key_predictive=random.PRNGKey(_node_seed ^ 0x85EBCA6B),
                         )
                         node_test_result["clade_effect"] = float(jnp.mean(posterior_node["beta_gene"]))
                         (node_test_result["clade_ci_low"], node_test_result["clade_ci_high"]) = jnp.percentile(
@@ -1425,6 +1764,8 @@ def main():
                                     tol=args.svi_early_tol,
                                     min_steps=args.svi_min_steps,
                                     grad_clip_norm=args.grad_clip_norm,
+                                    rng_key_init=random.PRNGKey((_node_seed ^ 0x27D4EB2D) & 0xFFFFFFFF),
+                                    rng_key_predictive=random.PRNGKey((_node_seed ^ 0x165667B1) & 0xFFFFFFFF),
                                 )
                             except Exception as e2:
                                 node_test_result["error"] = f"primary: {msg}; retry: {e2}"
@@ -1460,6 +1801,23 @@ def main():
                             file=sys.stderr,
                         )
                         break
+                # Finalize OG-level node summary (serial path)
+                try:
+                    results.setdefault("node_summary", {})
+                    results["node_summary"].update({
+                        "tested": int(tests_run),
+                        "hits_p_lt": float(args.node_early_stop_p),
+                        "hits": int(hits_found),
+                        "early_stopped": bool(results.get("node_tests_early_stopped", False)),
+                    })
+                    ps = [nd.get("clade_bayes_two_sided") for nd in (results.get("node_tests") or []) if isinstance(nd, dict) and nd.get("clade_bayes_two_sided") is not None]
+                    if ps:
+                        arr = np.asarray(ps, dtype=float)
+                        results["node_summary"]["min_two_sided"] = float(np.nanmin(arr))
+                        results["node_summary"]["median_two_sided"] = float(np.nanmedian(arr))
+                except Exception:
+                    pass
+
             else:
                 # Parallel execution via ProcessPoolExecutor
                 import multiprocessing as _mp
@@ -1507,6 +1865,7 @@ def main():
                                              float(args.svi_early_tol),
                                              float(args.grad_clip_norm),
                                              int(args.threads or 1),
+                                             int(seed_base),
                                          )) as ex:
                     for group in groups:
                         if args.max_node_tests and tests_run >= args.max_node_tests:
@@ -1525,6 +1884,16 @@ def main():
                                 msum = int(np.sum(mask.astype(np.int32)))
                                 if msum <= 1 or msum >= (mask.size - 1):
                                     continue
+                                if getattr(args, "node_require_both_classes", True):
+                                    y_in = np.asarray(y_subset)[mask]
+                                    y_out = np.asarray(y_subset)[~mask]
+                                    pos_in = int(np.sum(y_in == 1))
+                                    neg_in = int(np.sum(y_in == 0))
+                                    pos_out = int(np.sum(y_out == 1))
+                                    neg_out = int(np.sum(y_out == 0))
+                                    min_pos = max(0, int(args.node_min_pos_per_side))
+                                    if pos_in < min_pos or pos_out < min_pos or neg_in < 1 or neg_out < 1:
+                                        continue
                                 init_locs = None
                                 if args.node_parallel_mode == "by_depth":
                                     pid = cand.get("parent_id")
@@ -1537,7 +1906,16 @@ def main():
                                         }
                                 if init_locs is None:
                                     init_locs = _heuristic_init_from_mask(y_subset, mask)
-                                futures.append((cand, ex.submit(_node_worker_eval, np.asarray(mask, dtype=bool), init_locs, int(args.node_posterior_samples or args.posterior_samples))))
+                                futures.append((
+                                    cand,
+                                    ex.submit(
+                                        _node_worker_eval,
+                                        int(cand.get("node_id")),
+                                        np.asarray(mask, dtype=bool),
+                                        init_locs,
+                                        int(args.node_posterior_samples or args.posterior_samples),
+                                    ),
+                                ))
 
                             for cand, fut in futures:
                                 res = fut.result()
@@ -1601,8 +1979,101 @@ def main():
                 except Exception:
                     pass
 
-    with open(output_file, "w") as fh:
+            # Optional: node-level canary permutations on a small random subset
+            try:
+                if int(getattr(args, "node_canary_permutes", 0)) > 0 and len(candidates) > 0:
+                    rng_np = np.random.default_rng(seed_base ^ 0xDEADBEEF)
+                    sample_size = min(int(args.node_canary_sample), len(candidates))
+                    sel = rng_np.choice(len(candidates), size=sample_size, replace=False)
+                    sel_masks = [candidates[i]["mask"] for i in sel]
+                    canary_pvals: list[float] = []
+                    repeats = int(args.node_canary_permutes)
+                    node_steps = max(200, int((args.node_svi_steps or args.svi_steps) // 2))
+                    node_samples = max(200, int((args.node_posterior_samples or args.posterior_samples) // 2))
+                    for rep in range(repeats):
+                        perm = rng_np.permutation(len(y_subset))
+                        y_perm = y_subset[perm]
+                        for j, mask in enumerate(sel_masks):
+                            clade_membership = jnp.array(mask.astype(np.int32))
+                            try:
+                                posterior_node, _, _ = run_svi(
+                                    phenotype_model_logistic,
+                                    y_perm,
+                                    clade_membership,
+                                    L_P_subset,
+                                    args.mvn_jitter,
+                                    num_steps=node_steps,
+                                    step_size=args.svi_step_size,
+                                    posterior_samples=node_samples,
+                                    return_sites=["beta_gene"],
+                                    enable_early_stop=args.svi_early_stop,
+                                    window=args.svi_early_window,
+                                    tol=args.svi_early_tol,
+                                    min_steps=args.svi_min_steps,
+                                    grad_clip_norm=args.grad_clip_norm,
+                                    rng_key_init=random.PRNGKey(_mix_seed(seed_base, 10000 + rep * 131 + j)),
+                                    rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 20000 + rep * 137 + j)),
+                                )
+                                pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+                                canary_pvals.append(float(2 * min(pr_gt0, 1.0 - pr_gt0)))
+                            except Exception:
+                                continue
+                    if canary_pvals:
+                        results["node_canary_null"] = {"pvals": canary_pvals, "repeats": repeats, "sampled_nodes": sample_size}
+            except Exception:
+                pass
+
+    # Attach environment and input fingerprints, then write atomically
+    try:
+        import numpyro as _npyr
+        import jax as _jax
+        import jaxlib as _jaxlib
+        import numpy as _np
+        import pandas as _pd
+        import platform as _plat
+    except Exception:
+        _npyr = _jax = _jaxlib = _np = _pd = _plat = None
+
+    results["environment"] = {
+        "python": sys.version.split()[0],
+        "platform": (_plat.platform() if _plat else None),
+        "numpyro": getattr(_npyr, "__version__", None),
+        "jax": getattr(_jax, "__version__", None),
+        "jaxlib": getattr(_jaxlib, "__version__", None),
+        "numpy": getattr(_np, "__version__", None),
+        "pandas": getattr(_pd, "__version__", None),
+    }
+
+    try:
+        import hashlib as _hashlib
+        fp_payload = {
+            "species_list": species_list,
+            "y_phenotype": list(map(int, list(np.asarray(y_phenotype).tolist()))),
+            "x_presence_sum": int(jnp.sum(x_presence)),
+            "x_copynumber_sum": int(jnp.sum(x_copynumber)),
+            "n_species": len(species_list),
+            "species_list_file": args.species_list,
+            "cov_matrix_file": args.cov_matrix,
+            "phenotype_file": args.phenotype_file,
+            "phenotype_column": args.phenotype_column,
+            "gene_tree_file": gene_tree_file,
+        }
+        fp_json = json.dumps(fp_payload, sort_keys=True).encode("utf-8")
+        results["input_fingerprint"] = {
+            "sha256": _hashlib.sha256(fp_json).hexdigest(),
+            "summary": {
+                "n_species": fp_payload["n_species"],
+                "presence_sum": fp_payload["x_presence_sum"],
+                "copynumber_sum": fp_payload["x_copynumber_sum"],
+            },
+        }
+    except Exception:
+        pass
+
+    tmp_path = output_file + ".part"
+    with open(tmp_path, "w") as fh:
         json.dump(results, fh, default=float)
+    os.replace(tmp_path, output_file)
 
 
 if __name__ == "__main__":

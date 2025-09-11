@@ -61,6 +61,15 @@ def summarize_main_tests(rec: dict) -> list[dict]:
                 row["ratio_point"] = d.get(point_key, np.nan)
             if var_key:
                 row["phylo_var_mean"] = d.get(var_key)
+            # Ranking and provenance if present
+            if isinstance(rec.get("ranking"), dict):
+                rk = rec["ranking"]
+                if key == "gene_presence_enrichment" and isinstance(rk.get("presence"), dict):
+                    row["rank_two_sided"] = rk["presence"].get("two_sided")
+                    row["rank_neglog10p"] = rk["presence"].get("neglog10_p")
+                if key == "gene_copynumber_enrichment" and isinstance(rk.get("copynumber"), dict):
+                    row["rank_two_sided"] = rk["copynumber"].get("two_sided")
+                    row["rank_neglog10p"] = rk["copynumber"].get("neglog10_p")
             out.append(row)
         else:
             # Try flat keys
@@ -124,6 +133,15 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     zabs = df["z"].abs().astype(float)
     erf_vec = np.vectorize(math.erf)
     df["pval"] = 2 * (1 - 0.5 * (1 + erf_vec(zabs / math.sqrt(2))))
+
+    # Wakefield ABF for main tests where prior sd=2.0 (matches pipeline priors on slopes)
+    try:
+        W = 2.0 ** 2
+        V = se ** 2
+        r = V / (V + W)
+        df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (df["z"] ** 2 * (1 - r))
+    except Exception:
+        pass
     # Benjamini-Hochberg FDR per test type
     for test_name, sub in df.groupby("test"):
         idx = sub.index
@@ -136,6 +154,21 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         fdr = np.empty_like(adj)
         fdr[order] = np.clip(adj, 0, 1)
         df.loc[idx, "fdr"] = fdr
+
+    # Helper: simple Storey q-values (pi0 via lambda=0.5) per group
+    def _storey_qvals(pvals: np.ndarray, lam: float = 0.5) -> np.ndarray:
+        p = np.asarray(pvals, dtype=float)
+        m = p.size
+        if m == 0:
+            return p
+        pi0 = min(1.0, max(0.0, float(np.mean(p > lam) / (1.0 - lam))))
+        order = np.argsort(p)
+        ranked = p[order]
+        q = pi0 * ranked * m / (np.arange(1, m + 1))
+        q = np.minimum.accumulate(q[::-1])[::-1]
+        out = np.empty_like(q)
+        out[order] = np.clip(q, 0, 1)
+        return out
 
     # Bayesian tail probability FDR (if available)
     if "bayes_p" in df.columns:
@@ -153,6 +186,26 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
             fdrb = np.empty_like(adj)
             fdrb[order] = np.clip(adj, 0, 1)
             df.loc[idx, "fdr_bayes"] = fdrb
+            # Storey q-values on bayes_p
+            df.loc[idx, "q_bayes_storey"] = _storey_qvals(pvals)
+
+    # If we have rank_two_sided, also compute BH-FDR on that
+    if "rank_two_sided" in df.columns:
+        for test_name, sub in df.groupby("test"):
+            idx = sub.index
+            pvals = sub["rank_two_sided"].values
+            if np.all(np.isnan(pvals)):
+                continue
+            pvals = np.where(np.isnan(pvals), 1.0, pvals)
+            order = np.argsort(pvals)
+            ranked = pvals[order]
+            n = len(ranked)
+            adj = ranked * n / (np.arange(1, n + 1))
+            adj = np.minimum.accumulate(adj[::-1])[::-1]
+            fdrb = np.empty_like(adj)
+            fdrb[order] = np.clip(adj, 0, 1)
+            df.loc[idx, "fdr_rank"] = fdrb
+            df.loc[idx, "q_rank_storey"] = _storey_qvals(pvals)
     return df
 
 
@@ -192,13 +245,140 @@ def main():
 
     main_df = pd.DataFrame(main_rows)
     if not main_df.empty:
+        # Add empirical p-values from per-OG canary permutations when available
+        try:
+            canary_map = {}
+            for r in recs:
+                og = r.get("orthogroup_id")
+                cn = r.get("canary_null") or {}
+                if not og or not cn:
+                    continue
+                # Build lists of two-sided p from permutations for presence/copy
+                pres = [d.get("bayes_two_sided") for d in (cn.get("presence") or []) if isinstance(d, dict)]
+                copy = [d.get("bayes_two_sided") for d in (cn.get("copynumber") or []) if isinstance(d, dict)]
+                canary_map[og] = {"presence": [p for p in pres if p is not None], "copynumber": [p for p in copy if p is not None]}
+            def emp_p(row):
+                og = row.get("orthogroup_id")
+                key = row.get("test")
+                pobs = row.get("bayes_p")
+                if og not in canary_map or pobs is None or np.isnan(pobs):
+                    return np.nan
+                if key == "gene_presence_enrichment":
+                    perms = canary_map[og]["presence"]
+                elif key == "gene_copynumber_enrichment":
+                    perms = canary_map[og]["copynumber"]
+                else:
+                    return np.nan
+                if not perms:
+                    return np.nan
+                # Empirical p: fraction of permuted p <= observed (plus 1 smoothing)
+                c = sum(1 for v in perms if v <= pobs)
+                return (1 + c) / (1 + len(perms))
+            main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
+        except Exception:
+            pass
+
         main_df = add_inference_stats(main_df)
+        # Main-test priority score: neglog10(p_empirical or bayes_p) + 0.5*abf + 0.1*|effect|
+        try:
+            neglog_emp = -np.log10(np.clip(main_df.get("p_empirical", pd.Series(np.nan, index=main_df.index)).astype(float), 1e-300, 1))
+            neglog_bayes = -np.log10(np.clip(main_df.get("bayes_p", pd.Series(np.nan, index=main_df.index)).astype(float), 1e-300, 1))
+            neglog = neglog_emp.where(neglog_emp.notna(), neglog_bayes)
+            abf = main_df.get("abf_log10", pd.Series(np.zeros(len(main_df)), index=main_df.index))
+            eff_abs = np.abs(main_df["effect"].astype(float))
+            main_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
+        except Exception:
+            pass
         main_df.to_csv(args.summary_csv, index=False)
     else:
         print("No main tests found.")
 
     if node_rows:
-        pd.DataFrame(node_rows).to_csv(args.nodes_csv, index=False)
+        nodes_df = pd.DataFrame(node_rows)
+        # Add BH and Storey FDR on clade_bayes_p across all node tests
+        try:
+            if "clade_bayes_p" in nodes_df.columns:
+                p = nodes_df["clade_bayes_p"].astype(float).fillna(1.0).values
+                n = len(p)
+                order = np.argsort(p)
+                ranked = p[order]
+                adj = ranked * n / (np.arange(1, n + 1))
+                adj = np.minimum.accumulate(adj[::-1])[::-1]
+                fdr = np.empty_like(adj)
+                fdr[order] = np.clip(adj, 0, 1)
+                nodes_df["fdr_bh"] = fdr
+                # Storey q-values with lambda=0.5
+                lam = 0.5
+                pi0 = min(1.0, max(0.0, float(np.mean(p > lam) / (1.0 - lam))))
+                q = pi0 * ranked * n / (np.arange(1, n + 1))
+                q = np.minimum.accumulate(q[::-1])[::-1]
+                qv = np.empty_like(q)
+                qv[order] = np.clip(q, 0, 1)
+                nodes_df["q_storey"] = qv
+
+            # Approximate SE/z for nodes from CIs; ABF via Wakefield formula
+            try:
+                se_node = (nodes_df["clade_ci_high"] - nodes_df["clade_ci_low"]) / (2 * 1.96)
+                z_node = nodes_df["clade_effect"] / se_node.replace(0, np.nan)
+                nodes_df["z_wald"] = z_node
+                # Wakefield ABF with prior sd = 2.0 (matches pipeline prior on slopes)
+                W = 2.0 ** 2
+                V = se_node ** 2
+                r = V / (V + W)
+                # log10 ABF = 0.5*log10(r) + 0.5*log10(e) * (z^2 * (1-r))
+                nodes_df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_node ** 2 * (1 - r))
+            except Exception:
+                pass
+
+            # Empirical node p-values using pooled node_canary_null pvals
+            try:
+                pooled_null: list[float] = []
+                for r in recs:
+                    nc = r.get("node_canary_null") or {}
+                    pv = nc.get("pvals") or []
+                    for v in pv:
+                        try:
+                            pooled_null.append(float(v))
+                        except Exception:
+                            pass
+                if pooled_null:
+                    pooled_null = [x for x in pooled_null if np.isfinite(x)]
+                    if len(pooled_null) > 0 and "clade_bayes_p" in nodes_df.columns:
+                        def emp_p_node(pobs: float) -> float:
+                            if pobs is None or not np.isfinite(pobs):
+                                return np.nan
+                            c = sum(1 for v in pooled_null if v <= pobs)
+                            return (1 + c) / (1 + len(pooled_null))
+                        nodes_df["clade_p_empirical"] = nodes_df["clade_bayes_p"].apply(emp_p_node)
+                        # BH and Storey on empirical p
+                        p_emp = nodes_df["clade_p_empirical"].astype(float).fillna(1.0).values
+                        order = np.argsort(p_emp)
+                        ranked = p_emp[order]
+                        m = len(ranked)
+                        adj = ranked * m / (np.arange(1, m + 1))
+                        adj = np.minimum.accumulate(adj[::-1])[::-1]
+                        fdr_emp = np.empty_like(adj)
+                        fdr_emp[order] = np.clip(adj, 0, 1)
+                        nodes_df["emp_fdr_bh"] = fdr_emp
+                        lam = 0.5
+                        pi0 = min(1.0, max(0.0, float(np.mean(p_emp > lam) / (1.0 - lam))))
+                        q = pi0 * ranked * m / (np.arange(1, m + 1))
+                        q = np.minimum.accumulate(q[::-1])[::-1]
+                        qv = np.empty_like(q)
+                        qv[order] = np.clip(q, 0, 1)
+                        nodes_df["emp_q_storey"] = qv
+                        # Priority score for nodes: neglog10(p_empirical or bayes), + 0.5*abf, + 0.1*|effect|
+                        neglog_emp = -np.log10(np.clip(nodes_df["clade_p_empirical"].astype(float), 1e-300, 1))
+                        neglog_bayes = -np.log10(np.clip(nodes_df["clade_bayes_p"].astype(float), 1e-300, 1))
+                        neglog = np.where(np.isfinite(neglog_emp), neglog_emp, neglog_bayes)
+                        abf = nodes_df.get("abf_log10", pd.Series(np.zeros(len(nodes_df))))
+                        eff_abs = np.abs(nodes_df["clade_effect"].astype(float))
+                        nodes_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
+            except Exception:
+                pass
+        except Exception:
+            pass
+        nodes_df.to_csv(args.nodes_csv, index=False)
 
     if not main_df.empty:
         lambda_df = lambda_gc(main_df)
