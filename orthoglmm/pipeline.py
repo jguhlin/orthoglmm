@@ -383,7 +383,8 @@ def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3):
     """Models gene presence (y_gene) as a function of a phenotype (x_pheno)."""
     n_species = y_gene.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
+    # Slightly stronger shrinkage on slope to curb spurious large effects
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -397,7 +398,7 @@ def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     """Models gene counts (y_counts) as a function of a phenotype (x_pheno)."""
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -416,7 +417,7 @@ def gene_model_nb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     """
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 2.0))
+    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -438,7 +439,7 @@ def phenotype_model_logistic(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     """Models a phenotype (y_pheno) as a function of a gene predictor (x_gene)."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 2.0))
+    beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 1.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -452,7 +453,7 @@ def pmm_logistic_random_slope(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     """Bayesian PMM with phylogenetic random slopes for a binary outcome."""
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 2.0))
+    beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 1.0))
     phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfCauchy(1.0))
     # Non-centered parameterization for intercept effect.
     eps1_i = numpyro.sample("eps1_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
