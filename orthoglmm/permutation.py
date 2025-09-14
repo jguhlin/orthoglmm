@@ -90,7 +90,7 @@ def derive_clade_blocks(
     blocks_idx: List[List[int]] = []
     for b in blocks:
         idxs: List[int] = []
-        for leaf in b.leaf_node_iter():
+        for leaf in b.leaf_iter():
             nm = _normalize_species_label(_leaf_label(leaf))
             if nm in name_to_idx:
                 idxs.append(int(name_to_idx[nm]))
@@ -122,4 +122,3 @@ def permute_within_blocks(y: np.ndarray | jnp.ndarray, blocks: Sequence[Sequence
         perm = rng.permutation(len(idx))
         y_np[idx] = y_np[idx[perm]]
     return y_np
-

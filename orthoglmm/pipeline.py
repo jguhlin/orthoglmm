@@ -466,9 +466,9 @@ def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     pi = jax.nn.sigmoid(intercept_zi + beta_zi * x_pheno)
 
     if y_counts is None:
-        # Generative branch: sample z and NB, then materialize y
+        # Generative branch: sample z and NB2(mu, alpha), then materialize y
         z = numpyro.sample("z", dist.Bernoulli(probs=pi))
-        y_nb = numpyro.sample("y_nb", dist.NegativeBinomial(total_count=r, probs=probs))
+        y_nb = numpyro.sample("y_nb", dist.NegativeBinomial2(mu=mu, alpha=alpha))
         y = jnp.where(z == 1, 0, y_nb)
         numpyro.deterministic("y", y)
     else:
