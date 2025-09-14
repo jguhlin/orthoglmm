@@ -279,6 +279,16 @@ def main():
             pass
 
         main_df = add_inference_stats(main_df)
+        # Gate calling: require Bayesian two-sided < 0.05 and empirical perm p < 0.1
+        try:
+            bayes_ok = (main_df.get("bayes_p").astype(float) < 0.05)
+        except Exception:
+            bayes_ok = pd.Series(False, index=main_df.index)
+        try:
+            emp_ok = (main_df.get("p_empirical").astype(float) < 0.1)
+        except Exception:
+            emp_ok = pd.Series(False, index=main_df.index)
+        main_df["call_gate_strict"] = (bayes_ok & emp_ok)
         # Main-test priority score: neglog10(p_empirical or bayes_p) + 0.5*abf + 0.1*|effect|
         try:
             neglog_emp = -np.log10(np.clip(main_df.get("p_empirical", pd.Series(np.nan, index=main_df.index)).astype(float), 1e-300, 1))
