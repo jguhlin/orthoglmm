@@ -456,25 +456,24 @@ def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     log_mu = intercept + x_pheno * beta_pheno + phylo_effects
     mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
-    # Overdispersion
+    # Overdispersion (NB2): alpha (>=0) and concentration k = 1/alpha
     alpha = numpyro.sample("overdisp_alpha", dist.HalfCauchy(1.0))
-    r = 1.0 / (alpha + 1e-8)
-    probs = r / (r + mu)
+    k_conc = 1.0 / (alpha + 1e-8)
     # Zero-inflation component (no RE for stability)
     intercept_zi = numpyro.sample("intercept_zi", dist.Normal(0, 5.0))
     beta_zi = numpyro.sample("beta_zi", dist.Normal(0, 1.0))
     pi = jax.nn.sigmoid(intercept_zi + beta_zi * x_pheno)
 
     if y_counts is None:
-        # Generative branch: sample z and NB2(mu, alpha), then materialize y
+        # Generative branch: sample z and NB2(mean=mu, concentration=k), then materialize y
         z = numpyro.sample("z", dist.Bernoulli(probs=pi))
-        y_nb = numpyro.sample("y_nb", dist.NegativeBinomial2(mu=mu, alpha=alpha))
+        y_nb = numpyro.sample("y_nb", dist.NegativeBinomial2(mean=mu, concentration=k_conc))
         y = jnp.where(z == 1, 0, y_nb)
         numpyro.deterministic("y", y)
     else:
         # Observed branch: compute mixture log-likelihood directly
         y = y_counts
-        nb = dist.NegativeBinomial(total_count=r, probs=probs)
+        nb = dist.NegativeBinomial2(mean=mu, concentration=k_conc)
         nb_lp = nb.log_prob(y)
         # log p(y=0) = log( pi + (1-pi)*p_nb(0) ) ; log p(y>0) = log(1-pi) + log p_nb(y)
         is_zero = (y == 0)
