@@ -3,12 +3,16 @@ set -euo pipefail
 
 # Bulk runner.
 #
-# Usage options:
+# Usage options (1000‑OG calibration ready):
 #   1) Directory scan (recommended):
 #        bash phoebe_run.sh /path/to/trees [species_list] [cov_matrix] [phenotype.tsv] [phenotype_col] [species_tree]
-#      This scans for all files matching *_tree.txt and runs each orthogroup.
+#      Scans for all files matching *_tree.txt and runs each orthogroup.
 #   2) Legacy list + dir:
 #        bash phoebe_run.sh og_list.txt /path/to/trees [species_list] [cov_matrix] [phenotype.tsv] [phenotype_col] [species_tree]
+#
+# Defaults for calibration:
+#   - Permutations: parametric phenotype null (--perm-scheme param) with 100 repeats
+#   - Count model: ZINB; node tests disabled for speed
 
 # Parse arguments
 if [[ $# -ge 1 && -d "${1}" ]]; then
@@ -57,7 +61,7 @@ if [[ -n "${OG_LIST_FILE}" ]]; then
       --svi-steps 2000 \
       --svi-early-stop --svi-early-window 50 --svi-early-tol 1e-3 --svi-min-steps 200 \
       --count-family zinb \
-      --run-canary-null --canary-repeats 50 --perm-scheme clade --perm-target-blocks 16 --perm-block-sweep 8,16,32 \
+      --run-canary-null --canary-repeats 100 --perm-scheme param \
       --threads 2 \
       --output_file "results/${OG}.json"
   done < "$OG_LIST_FILE"
@@ -89,7 +93,7 @@ else
       --svi-steps 2000 \
       --svi-early-stop --svi-early-window 50 --svi-early-tol 1e-3 --svi-min-steps 200 \
       --count-family zinb \
-      --run-canary-null --canary-repeats 50 --perm-scheme clade --perm-target-blocks 16 --perm-block-sweep 8,16,32 \
+      --run-canary-null --canary-repeats 100 --perm-scheme param \
       --threads 2 \
       --output_file "results/${OG}.json"
   done
