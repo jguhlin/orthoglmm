@@ -11,7 +11,7 @@ set -euo pipefail
 #        bash phoebe_run.sh og_list.txt /path/to/trees [species_list] [cov_matrix] [phenotype.tsv] [phenotype_col] [species_tree]
 #
 # Defaults for calibration:
-#   - Permutations: parametric phenotype null (--perm-scheme param) with 100 repeats
+#   - Permutations: parametric phenotype null (--perm-scheme param) with 200 repeats
 #   - Count model: ZINB; node tests disabled for speed
 
 # Parse arguments
@@ -30,6 +30,52 @@ PHENO_FILE=${1:-GC_master.csv}; shift || true
 PHENO_COL=${1:-Eusocial}; shift || true
 SPECIES_TREE=${1:-SpeciesTree.tre}; shift || true
 
+CANARY_REPEATS=${CANARY_REPEATS:-200}
+PERM_SCHEME=${PERM_SCHEME:-param}
+PERM_TARGET_BLOCKS=${PERM_TARGET_BLOCKS:-32}
+PERM_BLOCK_SWEEP=${PERM_BLOCK_SWEEP:-""}
+THREADS=${THREADS:-2}
+
+run_one() {
+  local og="$1" tree_dir="$2"
+  shift 2 || true
+  local extra_opts=("$@")
+
+  cmd=(
+    pixi run python orthoglmm/pipeline.py
+    --orthogroup_id "$og"
+    --gene_tree_dir "$tree_dir"
+    --species_list "$SPECIES_LIST"
+    --cov_matrix "$COV_MATRIX"
+    --phenotype_file "$PHENO_FILE"
+    --phenotype_column "$PHENO_COL"
+    --species_tree "$SPECIES_TREE"
+    --master-seed 324726990
+    --no-run-node-tests
+    --posterior-samples 2000
+    --svi-steps 2000
+    --svi-early-stop
+    --svi-early-window 50
+    --svi-early-tol 1e-3
+    --svi-min-steps 200
+    --count-family zinb
+    --run-canary-null
+    --canary-repeats "$CANARY_REPEATS"
+    --perm-scheme "$PERM_SCHEME"
+    --threads "$THREADS"
+    --output_file "results/${og}.json"
+  )
+
+  if [[ "$PERM_SCHEME" == "clade" ]]; then
+    cmd+=(--perm-target-blocks "$PERM_TARGET_BLOCKS")
+    [[ -n "$PERM_BLOCK_SWEEP" ]] && cmd+=(--perm-block-sweep "$PERM_BLOCK_SWEEP")
+  fi
+
+  cmd+=("${extra_opts[@]}")
+
+  "${cmd[@]}"
+}
+
 mkdir -p results
 
 if [[ -n "${OG_LIST_FILE}" ]]; then
@@ -47,23 +93,7 @@ if [[ -n "${OG_LIST_FILE}" ]]; then
       continue
     fi
     echo "[run] $OG" >&2
-    pixi run python orthoglmm/pipeline.py \
-      --orthogroup_id "$OG" \
-      --gene_tree_dir "$GENE_TREE_DIR" \
-      --species_list "$SPECIES_LIST" \
-      --cov_matrix "$COV_MATRIX" \
-      --phenotype_file "$PHENO_FILE" \
-      --phenotype_column "$PHENO_COL" \
-      --species_tree "$SPECIES_TREE" \
-      --master-seed 324726990 \
-      --no-run-node-tests \
-      --posterior-samples 2000 \
-      --svi-steps 2000 \
-      --svi-early-stop --svi-early-window 50 --svi-early-tol 1e-3 --svi-min-steps 200 \
-      --count-family zinb \
-      --run-canary-null --canary-repeats 100 --perm-scheme param \
-      --threads 2 \
-      --output_file "results/${OG}.json"
+    run_one "$OG" "$GENE_TREE_DIR"
   done < "$OG_LIST_FILE"
 else
   # Scan directory for *_tree.txt and run each OG
@@ -79,23 +109,7 @@ else
   for TREE_PATH in "${TREE_FILES[@]}"; do
     OG=$(basename "$TREE_PATH" | sed 's/_tree.txt$//')
     echo "[run] $OG" >&2
-    pixi run python orthoglmm/pipeline.py \
-      --orthogroup_id "$OG" \
-      --gene_tree_dir "$GENE_TREE_DIR" \
-      --species_list "$SPECIES_LIST" \
-      --cov_matrix "$COV_MATRIX" \
-      --phenotype_file "$PHENO_FILE" \
-      --phenotype_column "$PHENO_COL" \
-      --species_tree "$SPECIES_TREE" \
-      --master-seed 324726990 \
-      --no-run-node-tests \
-      --posterior-samples 2000 \
-      --svi-steps 2000 \
-      --svi-early-stop --svi-early-window 50 --svi-early-tol 1e-3 --svi-min-steps 200 \
-      --count-family zinb \
-      --run-canary-null --canary-repeats 100 --perm-scheme param \
-      --threads 2 \
-      --output_file "results/${OG}.json"
+    run_one "$OG" "$GENE_TREE_DIR"
   done
   shopt -u nullglob
 fi
