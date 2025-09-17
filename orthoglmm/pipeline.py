@@ -94,7 +94,7 @@ def _node_worker_eval(node_id: int, mask_bool: np.ndarray, init_locs: dict | Non
         or_samples = jnp.exp(posterior_node["beta_gene"]) 
         or_mean = float(jnp.mean(or_samples))
         or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
-        pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+        pr_gt0, pr_lt0 = _smoothed_tail_probs(posterior_node["beta_gene"])
         return {
             "ok": True,
             "beta_mean": beta_mean,
@@ -103,6 +103,7 @@ def _node_worker_eval(node_id: int, mask_bool: np.ndarray, init_locs: dict | Non
             "or_mean": or_mean,
             "or_ci": (float(or_low), float(or_high)),
             "pr_gt0": pr_gt0,
+            "pr_lt0": pr_lt0,
             "conv": conv_node,
             "final_elbo": float(conv_node.get("final_loss", 0.0)),
         }
@@ -119,6 +120,28 @@ def _ensure_finite(name, array):
     arr = jnp.asarray(array)
     if not bool(jnp.isfinite(arr).all()):
         raise ValueError(f"{name} contains NaN or infinite values")
+
+
+def _smoothed_tail_probs(samples):
+    arr = jnp.asarray(samples)
+    n = int(arr.size)
+    if n <= 0:
+        return 0.5, 0.5
+    gt = float(jnp.sum(arr > 0))
+    lt = float(jnp.sum(arr < 0))
+    eq = float(n - gt - lt)
+    denom = float(n + 1.0)
+    pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
+    pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
+    eps = 1e-6
+    pr_gt0 = float(np.clip(pr_gt0, eps, 1.0 - eps))
+    pr_lt0 = float(np.clip(pr_lt0, eps, 1.0 - eps))
+    total = pr_gt0 + pr_lt0
+    if total <= 0.0:
+        return 0.5, 0.5
+    pr_gt0 /= total
+    pr_lt0 /= total
+    return pr_gt0, pr_lt0
 
 # Allow this script to be executed directly or as a module
 if __package__ is None or __package__ == "":
@@ -545,8 +568,7 @@ def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key
     or_mean = float(jnp.mean(or_samples))
     or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
     phylo_var_mean = float(jnp.mean(posterior[phylo_var_key]))
-    pr_gt0 = float(jnp.mean(beta > 0))
-    pr_lt0 = 1.0 - pr_gt0
+    pr_gt0, pr_lt0 = _smoothed_tail_probs(beta)
     bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
 
     # Backwards-compatible flat keys
@@ -589,8 +611,7 @@ def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key,
             overdisp_mean = float(jnp.mean(posterior["overdisp_alpha"]))
         except Exception:
             overdisp_mean = None
-    pr_gt0 = float(jnp.mean(beta > 0))
-    pr_lt0 = 1.0 - pr_gt0
+    pr_gt0, pr_lt0 = _smoothed_tail_probs(beta)
     bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
 
     results[f"{old_prefix}_effect"] = mean
@@ -1991,10 +2012,10 @@ def main():
                         node_test_result["clade_or_ci_high"] = float(or_high)
                         phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
                         node_test_result["clade_phylo_var"] = phylo_var_mean
-                        pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
+                        pr_gt0, pr_lt0 = _smoothed_tail_probs(posterior_node["beta_gene"])
                         node_test_result["clade_post_pr_gt0"] = pr_gt0
-                        node_test_result["clade_post_pr_lt0"] = 1.0 - pr_gt0
-                        node_test_result["clade_bayes_two_sided"] = float(2 * min(pr_gt0, 1.0 - pr_gt0))
+                        node_test_result["clade_post_pr_lt0"] = pr_lt0
+                        node_test_result["clade_bayes_two_sided"] = float(2 * min(pr_gt0, pr_lt0))
                         node_test_result["clade_final_elbo"] = final_elbo_node
                         node_test_result["convergence"] = conv_node
                         parent_means[cand.get("node_id")] = {
@@ -2190,9 +2211,11 @@ def main():
                                     node_test_result["clade_or_point"] = float(np.exp(res["beta_mean"]))
                                     node_test_result["clade_or_ci_low"], node_test_result["clade_or_ci_high"] = res["or_ci"]
                                     node_test_result["clade_phylo_var"] = res["phylo_var_mean"]
-                                    node_test_result["clade_post_pr_gt0"] = res["pr_gt0"]
-                                    node_test_result["clade_post_pr_lt0"] = 1.0 - res["pr_gt0"]
-                                    node_test_result["clade_bayes_two_sided"] = float(2 * min(res["pr_gt0"], 1.0 - res["pr_gt0"]))
+                                    pr_gt0 = float(res.get("pr_gt0")) if "pr_gt0" in res else 0.5
+                                    pr_lt0 = float(res.get("pr_lt0")) if "pr_lt0" in res else 1.0 - pr_gt0
+                                    node_test_result["clade_post_pr_gt0"] = pr_gt0
+                                    node_test_result["clade_post_pr_lt0"] = pr_lt0
+                                    node_test_result["clade_bayes_two_sided"] = float(2 * min(pr_gt0, pr_lt0))
                                     node_test_result["clade_final_elbo"] = res["final_elbo"]
                                     node_test_result["convergence"] = res["conv"]
                                     parent_means[cand.get("node_id")] = {
@@ -2277,8 +2300,8 @@ def main():
                                     rng_key_init=random.PRNGKey(_mix_seed(seed_base, 10000 + rep * 131 + j)),
                                     rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 20000 + rep * 137 + j)),
                                 )
-                                pr_gt0 = float(jnp.mean(posterior_node["beta_gene"] > 0))
-                                canary_pvals.append(float(2 * min(pr_gt0, 1.0 - pr_gt0)))
+                                pr_gt0, pr_lt0 = _smoothed_tail_probs(posterior_node["beta_gene"])
+                                canary_pvals.append(float(2 * min(pr_gt0, pr_lt0)))
                             except Exception:
                                 continue
                     if canary_pvals:
