@@ -21,15 +21,15 @@ def load_phylogenetic_tree(tree_path: str) -> dendropy.Tree:
     return tree
 
 
-def build_cophenetic_matrix(tree: dendropy.Tree) -> np.ndarray:
+def build_patristic_distance_matrix(tree: dendropy.Tree) -> np.ndarray:
     """
-    Build a cophenetic matrix of MRCA-distances from a phylogenetic tree.
+    Build a patristic distance matrix from a phylogenetic tree.
 
     Args:
         tree: The phylogenetic tree
 
     Returns:
-        np.ndarray: The cophenetic matrix
+        np.ndarray: The patristic distance matrix
     """
     species = [leaf.taxon for leaf in tree.leaf_node_iter()]
     n = len(species)
@@ -45,7 +45,10 @@ def build_cophenetic_matrix(tree: dendropy.Tree) -> np.ndarray:
 
 def convert_distances_to_covariances(D: np.ndarray) -> np.ndarray:
     """
-    Convert distances to covariances under Brownian Motion model.
+    Convert distances to covariances under a Brownian Motion model.
+
+    This assumes that the maximum distance T corresponds to the root of the tree.
+    The covariance is then proportional to the shared time.
 
     Args:
         D: Distance matrix
@@ -54,8 +57,10 @@ def convert_distances_to_covariances(D: np.ndarray) -> np.ndarray:
         np.ndarray: Covariance matrix
     """
     T = D.max()
+    if T == 0:
+        return np.eye(D.shape[0])  # Avoid division by zero for empty/single-node trees
     G = T - D
-    G /= np.diag(G)[:, None]  # Standardize to have diagonal = 1
+    G /= T  # Standardize to a correlation matrix
     return G
 
 

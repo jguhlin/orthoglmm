@@ -30,10 +30,6 @@ PHENO_FILE=${1:-GC_master.csv}; shift || true
 PHENO_COL=${1:-Eusocial}; shift || true
 SPECIES_TREE=${1:-SpeciesTree.tre}; shift || true
 
-CANARY_REPEATS=${CANARY_REPEATS:-200}
-PERM_SCHEME=${PERM_SCHEME:-param}
-PERM_TARGET_BLOCKS=${PERM_TARGET_BLOCKS:-32}
-PERM_BLOCK_SWEEP=${PERM_BLOCK_SWEEP:-""}
 THREADS=${THREADS:-2}
 
 run_one() {
@@ -59,17 +55,9 @@ run_one() {
     --svi-early-tol 1e-3
     --svi-min-steps 200
     --count-family zinb
-    --run-canary-null
-    --canary-repeats "$CANARY_REPEATS"
-    --perm-scheme "$PERM_SCHEME"
     --threads "$THREADS"
     --output_file "results/${og}.json"
   )
-
-  if [[ "$PERM_SCHEME" == "clade" ]]; then
-    cmd+=(--perm-target-blocks "$PERM_TARGET_BLOCKS")
-    [[ -n "$PERM_BLOCK_SWEEP" ]] && cmd+=(--perm-block-sweep "$PERM_BLOCK_SWEEP")
-  fi
 
   cmd+=("${extra_opts[@]}")
 

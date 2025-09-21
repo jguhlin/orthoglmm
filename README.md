@@ -135,6 +135,7 @@ from orthoglmm.lmm import test_one_orthogroup
 # Load phylogenetic tree
 tree_path = "SpeciesTree.tre"
 tree = load_phylogenetic_tree(tree_path)
+species = [taxon.label for taxon in tree.taxon_namespace]
 
 # Build cophenetic matrix
 D = build_cophenetic_matrix(tree)
@@ -154,6 +155,7 @@ y = jnp.random.normal(size=n)
 null_fit = fit_null_model(
     y=jnp.array(y),
     P=P,
+    species=np.array(species),
     X_cov=X_cov,
     outcome="gaussian",
     method="SVI"
