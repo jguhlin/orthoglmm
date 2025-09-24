@@ -16,8 +16,9 @@ import pandas as pd
 import dendropy
 from collections import Counter
 from numpyro.infer import SVI, Trace_ELBO, Predictive
+from numpyro.infer.autoguide import AutoNormal, AutoLowRankMultivariateNormal, AutoGuideList
+from numpyro import handlers
 from numpyro.infer.initialization import init_to_value
-from numpyro.infer.autoguide import AutoNormal
 from orthoglmm.permutation import derive_clade_blocks, permute_within_blocks
 
 # -----------------------------------------------------------------------------
@@ -34,10 +35,14 @@ def _node_worker_init(y_arr, L_arr, mvn_jitter_val, step_size, svi_steps, svi_mi
     import jax.numpy as _jnp
     try:
         _os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
-        _os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false")
+        # Enable Eigen multithreading in XLA CPU backend and set explicit thread budget
+        t = int(threads) if threads and int(threads) > 0 else 1
+        prev = _os.environ.get("XLA_FLAGS", "").strip()
+        eigen_flags = "--xla_cpu_multi_thread_eigen=true"
+        _os.environ["XLA_FLAGS"] = (prev + (" " if prev else "") + eigen_flags).strip()
+        _os.environ.setdefault("OMP_NUM_THREADS", str(t))
+        _os.environ.setdefault("JAX_NUM_THREADS", str(t))
         _jax.config.update("jax_platform_name", "cpu")
-        if threads and int(threads) > 0:
-            _jax.config.update("jax_cpu_multi_thread_per_process", int(threads))
     except Exception:
         pass
     global _NODE_WORKER_CTX
@@ -331,12 +336,53 @@ def run_svi(
     grad_clip_norm: float = 1.0,
     rng_key_init=None,
     rng_key_predictive=None,
+    vi_guide: str = "meanfield",
+    model_family: str = "",
+    likelihood_power: float = 1.0,
+    elbo_name: str = "trace",
+    elbo_alpha: float = 0.5,
 ):
-    """Run SVI with optional early stopping and return posterior and convergence info."""
-    if init_locs:
-        guide = AutoNormal(model, init_loc_fn=init_to_value(values=init_locs))
-    else:
-        guide = AutoNormal(model)
+    """Run SVI with optional early stopping and return posterior and convergence info.
+
+    vi_guide: 'meanfield' or 'lowrank:k' (k=int) to control guide structure.
+    model_family: label like 'logistic','poisson','nb','zinb' (informational only).
+    likelihood_power: scale factor in (0,1] for observed likelihood terms.
+    elbo_name: 'trace' or 'renyi' (if available), elbo_alpha for Renyi.
+    """
+
+    def _is_global(site):
+        nm = site.get("name", "")
+        return nm in {"intercept", "beta_pheno", "phylo_var", "overdisp_alpha", "intercept_zi", "beta_zi"}
+
+    def _build_guide(guide_spec: str, mdl):
+        base_meanfield = AutoNormal(mdl, init_loc_fn=init_to_value(values=init_locs)) if init_locs else AutoNormal(mdl)
+        if isinstance(guide_spec, str) and guide_spec.startswith("lowrank:"):
+            try:
+                k = int(str(guide_spec).split(":", 1)[1])
+            except Exception:
+                k = 8
+            global_names = ["intercept", "beta_pheno", "phylo_var", "overdisp_alpha", "intercept_zi", "beta_zi"]
+            global_model = handlers.block(mdl, expose=global_names)
+            local_model = handlers.block(mdl, hide=global_names)
+            gl = AutoLowRankMultivariateNormal(global_model, rank=max(1, int(k)))
+            lf = AutoNormal(local_model, init_loc_fn=init_to_value(values=init_locs)) if init_locs else AutoNormal(local_model)
+            ag = AutoGuideList(mdl)
+            ag.append(gl)
+            ag.append(lf)
+            return ag
+        return base_meanfield
+
+    scaled_model = handlers.scale(scale=float(likelihood_power))(model) if float(likelihood_power) != 1.0 else model
+    guide = _build_guide(vi_guide, scaled_model)
+
+    # ELBO selection
+    loss_obj = Trace_ELBO()
+    if elbo_name == "renyi":
+        try:
+            from numpyro.infer import RenyiELBO  # type: ignore
+            loss_obj = RenyiELBO(alpha=float(elbo_alpha))
+        except Exception:
+            loss_obj = Trace_ELBO()
     # Prefer optax with gradient clipping when available; fall back to Adam
     try:
         import optax  # type: ignore
@@ -348,50 +394,61 @@ def run_svi(
         optimizer = _optax_wrap(_opt)
     except Exception:
         optimizer = numpyro.optim.Adam(step_size=step_size)
-    svi = SVI(model, guide, optimizer, loss=Trace_ELBO())
+    svi = SVI(scaled_model, guide, optimizer, loss=loss_obj)
 
     # Deterministic per-call RNGs
     rng_init = rng_key_init if rng_key_init is not None else random.PRNGKey(0)
-    state = svi.init(rng_init, *args)
-    losses = []
-    stabilization_iter = None
-    final_steps = num_steps
-    for i in range(num_steps):
-        state, loss = svi.update(state, *args)
-        loss_f = float(loss)
-        losses.append(loss_f)
-        # Early stop check
-        if enable_early_stop and (i + 1) >= max(min_steps, window):
-            improvement = losses[-window] - losses[-1]
-            if improvement < tol:
-                stabilization_iter = i + 1
-                final_steps = i + 1
-                break
-
-    losses_np = np.array(losses, dtype=float)
-    if not np.isfinite(losses_np).all():
-        raise ValueError(
-            "Non-finite values encountered in ELBO trajectory; check data and priors for numerical issues."
-        )
-    final_elbo = float(losses_np[-1])
-    stalled = False
-    if len(losses_np) >= window:
-        stalled = (losses_np[-window] - losses_np[-1]) < tol
-        if stalled and stabilization_iter is None:
-            stabilization_iter = len(losses_np)
-
-    convergence_info = {
-        "elbo_trajectory": losses_np.tolist(),
-        "stabilization_iter": stabilization_iter,
-        "stalled": stalled,
-        "steps_run": final_steps,
-    }
+    if not enable_early_stop:
+        # Fully compiled SVI loop for speed (no Python step loop)
+        run_res = svi.run(rng_init, int(num_steps), *args, progress_bar=False)
+        params = run_res.params
+        losses_np = np.asarray(run_res.losses, dtype=float)
+        final_elbo = float(losses_np[-1]) if len(losses_np) else float("nan")
+        convergence_info = {
+            "elbo_trajectory": losses_np.tolist(),
+            "stabilization_iter": None,
+            "stalled": False,
+            "steps_run": int(num_steps),
+        }
+    else:
+        # Python loop with early stopping
+        state = svi.init(rng_init, *args)
+        losses = []
+        stabilization_iter = None
+        final_steps = int(num_steps)
+        for i in range(int(num_steps)):
+            state, loss = svi.update(state, *args)
+            loss_f = float(loss)
+            losses.append(loss_f)
+            if (i + 1) >= max(int(min_steps), int(window)):
+                improvement = losses[-int(window)] - losses[-1]
+                if improvement < float(tol):
+                    stabilization_iter = i + 1
+                    final_steps = i + 1
+                    break
+        losses_np = np.array(losses, dtype=float)
+        if not np.isfinite(losses_np).all():
+            raise ValueError(
+                "Non-finite values encountered in ELBO trajectory; check data and priors for numerical issues."
+            )
+        final_elbo = float(losses_np[-1])
+        stalled = False
+        if len(losses_np) >= int(window):
+            stalled = (losses_np[-int(window)] - losses_np[-1]) < float(tol)
+            if stalled and stabilization_iter is None:
+                stabilization_iter = len(losses_np)
+        convergence_info = {
+            "elbo_trajectory": losses_np.tolist(),
+            "stabilization_iter": stabilization_iter,
+            "stalled": stalled,
+            "steps_run": final_steps,
+        }
 
     rng_pred = rng_key_predictive if rng_key_predictive is not None else random.PRNGKey(1)
     posterior = Predictive(
         guide,
-        params=svi.get_params(state),
-        num_samples=posterior_samples,
+        params=(params if not enable_early_stop else svi.get_params(state)),
+        num_samples=int(posterior_samples),
         return_sites=return_sites,
     )(rng_pred, *args)
     return posterior, final_elbo, {
@@ -404,12 +461,25 @@ def run_svi(
 # --- Model Definitions ---
 
 
-def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3):
+def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
     """Models gene presence (y_gene) as a function of a phenotype (x_pheno)."""
     n_species = y_gene.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    # Slightly stronger shrinkage on slope to curb spurious large effects
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
+    # Flexible prior on the slope
+    if beta_cfg and beta_cfg.get("type") == "gaussian":
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
+    elif beta_cfg and beta_cfg.get("type") == "hs":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
+    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
+        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
+    else:
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
     phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -419,12 +489,26 @@ def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3):
     numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_gene)
 
 
-def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3):
+def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
     """Models gene counts (y_counts) as a function of a phenotype (x_pheno)."""
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    if beta_cfg and beta_cfg.get("type") == "gaussian":
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
+    elif beta_cfg and beta_cfg.get("type") == "hs":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
+    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
+        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
+    else:
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
+    # Use HalfNormal for more stable tails vs HalfCauchy
+    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -435,32 +519,41 @@ def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     numpyro.sample("y", dist.Poisson(rate), obs=y_counts)
 
 
-def gene_model_nb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
+def gene_model_nb(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
     """Negative Binomial (Gamma-Poisson) PMM for counts with overdispersion.
 
     NB2 parameterization via Gamma-Poisson mixture: Var = mu + alpha * mu^2.
     """
     n_species = y_counts.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    if beta_cfg and beta_cfg.get("type") == "gaussian":
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
+    elif beta_cfg and beta_cfg.get("type") == "hs":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
+    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
+        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
+    else:
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
     phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     log_mu = intercept + x_pheno * beta_pheno + phylo_effects
     mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
-    # Overdispersion alpha (>= 0). HalfCauchy prior provides heavy tails.
-    alpha = numpyro.sample("overdisp_alpha", dist.HalfCauchy(1.0))
-    # Gamma-Poisson mixture: theta ~ Gamma(k, r), y ~ Poisson(theta)
-    # NB2 mapping: k = 1/alpha, r = 1/(alpha * mu)
-    k = 1.0 / (alpha + 1e-8)
-    r = 1.0 / (alpha * mu + 1e-8)
-    theta = numpyro.sample("theta", dist.Gamma(concentration=k, rate=r))
-    numpyro.sample("y", dist.Poisson(theta), obs=y_counts)
+    # Overdispersion via concentration k ~ Gamma for stability; expose alpha=1/k as deterministic
+    k_conc = numpyro.sample("overdisp_concentration", dist.Gamma(2.0, 1.0))
+    numpyro.deterministic("overdisp_alpha", 1.0 / (k_conc + 1e-8))
+    numpyro.sample("y", dist.NegativeBinomial2(mean=mu, concentration=k_conc), obs=y_counts)
 
 
-def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
+def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
     """Zero-Inflated Negative Binomial with phylogenetic random effects on the count mean.
 
     - Count component: NB2 with mean mu = exp(intercept + beta*x + phylo_effects) and overdispersion alpha.
@@ -472,19 +565,33 @@ def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
     n = y_counts.shape[0] if y_counts is not None else x_pheno.shape[0]
     # Count mean with phylogenetic random effects
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    if beta_cfg and beta_cfg.get("type") == "gaussian":
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
+    elif beta_cfg and beta_cfg.get("type") == "hs":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
+    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
+        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
+        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
+        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
+        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
+    else:
+        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n]).to_event(1))
     eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n]).to_event(1))
     phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
     log_mu = intercept + x_pheno * beta_pheno + phylo_effects
     mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
-    # Overdispersion (NB2): alpha (>=0) and concentration k = 1/alpha
-    alpha = numpyro.sample("overdisp_alpha", dist.HalfCauchy(1.0))
-    k_conc = 1.0 / (alpha + 1e-8)
+    # Overdispersion via concentration k ~ Gamma for stability; expose alpha deterministically
+    k_conc = numpyro.sample("overdisp_concentration", dist.Gamma(2.0, 1.0))
+    numpyro.deterministic("overdisp_alpha", 1.0 / (k_conc + 1e-8))
     # Zero-inflation component (no RE for stability)
-    intercept_zi = numpyro.sample("intercept_zi", dist.Normal(0, 5.0))
-    beta_zi = numpyro.sample("beta_zi", dist.Normal(0, 1.0))
+    # Shrink ZI slope under null to reduce false inflation
+    intercept_zi = numpyro.sample("intercept_zi", dist.Normal(0, 3.0))
+    beta_zi = numpyro.sample("beta_zi", dist.Normal(0, 0.5))
     pi = jax.nn.sigmoid(intercept_zi + beta_zi * x_pheno)
 
     if y_counts is None:
@@ -498,10 +605,11 @@ def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3):
         y = y_counts
         nb = dist.NegativeBinomial2(mean=mu, concentration=k_conc)
         nb_lp = nb.log_prob(y)
-        # log p(y=0) = log( pi + (1-pi)*p_nb(0) ) ; log p(y>0) = log(1-pi) + log p_nb(y)
+        # Stable mixture log-likelihood via logaddexp
         is_zero = (y == 0)
-        log_p_zero = jnp.log(pi + (1.0 - pi) * jnp.exp(nb.log_prob(jnp.zeros_like(y))))
-        log_p_pos = jnp.log1p(-pi) + nb_lp
+        log1m_pi = jnp.log1p(-pi)
+        log_p_zero = jnp.logaddexp(jnp.log(pi), log1m_pi + nb.log_prob(jnp.zeros_like(y)))
+        log_p_pos = log1m_pi + nb_lp
         loglik = jnp.where(is_zero, log_p_zero, log_p_pos)
         numpyro.factor("y_loglik", jnp.sum(loglik))
 
@@ -511,7 +619,7 @@ def phenotype_model_logistic(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
     # Non-centered parameterization avoiding per-step Cholesky.
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -527,7 +635,7 @@ def phenotype_model_logistic_null(y_pheno, L_P, jitter: float = 1e-3):
     """
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
+    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
     eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
     phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
@@ -540,12 +648,12 @@ def pmm_logistic_random_slope(y_pheno, x_gene, L_P, jitter: float = 1e-3):
     n_species = y_pheno.shape[0]
     intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
     beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 1.0))
-    phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfCauchy(1.0))
+    phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfNormal(1.0))
     # Non-centered parameterization for intercept effect.
     eps1_i = numpyro.sample("eps1_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2_i = numpyro.sample("eps2_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
     phylo_effects_intercept = jnp.sqrt(phylo_var_intercept + 1e-12) * (L_P @ eps1_i) + jnp.sqrt(jitter + 1e-12) * eps2_i
-    phylo_var_slope = numpyro.sample("phylo_var_slope", dist.HalfCauchy(1.0))
+    phylo_var_slope = numpyro.sample("phylo_var_slope", dist.HalfNormal(1.0))
     # Non-centered parameterization for slope effect.
     eps1_s = numpyro.sample("eps1_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
     eps2_s = numpyro.sample("eps2_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
@@ -562,6 +670,7 @@ def pmm_logistic_random_slope(y_pheno, x_gene, L_P, jitter: float = 1e-3):
 def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv):
     beta = posterior[beta_key]
     mean = float(jnp.mean(beta))
+    sd = float(jnp.std(beta))
     ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
     or_point = float(jnp.exp(mean))
     or_samples = jnp.exp(beta)
@@ -584,6 +693,7 @@ def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key
         "description": desc,
         "family": "logistic",
         "effect_logit": mean,
+        "beta_sd": sd,
         "ci_logit": [float(ci_low), float(ci_high)],
         "odds_ratio": or_mean,
         "odds_ratio_point": or_point,
@@ -593,12 +703,16 @@ def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key
         "post_pr_lt0": pr_lt0,
         "bayes_two_sided": bayes_two_sided,
         "convergence": conv,
+        # Canary-friendly continuous statistics
+        "stat_abs_beta": abs(mean),
+        "stat_z_beta": (abs(mean) / max(sd, 1e-8)),
     }
 
 
 def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv, family_label: str = "poisson"):
     beta = posterior[beta_key]
     mean = float(jnp.mean(beta))
+    sd = float(jnp.std(beta))
     ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
     rr_point = float(jnp.exp(mean))
     rr_samples = jnp.exp(beta)
@@ -625,6 +739,7 @@ def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key,
         "description": desc,
         "family": family_label,
         "effect_log_rate": mean,
+        "beta_sd": sd,
         "ci_log_rate": [float(ci_low), float(ci_high)],
         "rate_ratio": rr_mean,
         "rate_ratio_point": rr_point,
@@ -635,7 +750,38 @@ def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key,
         "post_pr_lt0": pr_lt0,
         "bayes_two_sided": bayes_two_sided,
         "convergence": conv,
+        # Canary-friendly continuous statistics
+        "stat_abs_beta": abs(mean),
+        "stat_z_beta": (abs(mean) / max(sd, 1e-8)),
     }
+
+def _refine_beta_variance(model, model_args_tuple, vi_means: dict, beta_name: str = "beta_pheno", likelihood_power: float = 1.0) -> float:
+    """Approximate stdev(beta) via Laplace on the scalar beta, conditioning other sites at VI means.
+
+    Returns standard deviation estimate (>=0) or NaN on failure.
+    """
+    try:
+        cond = dict(vi_means)
+        scaled_model = handlers.scale(scale=float(likelihood_power))(model) if float(likelihood_power) != 1.0 else model
+
+        def neg_log_post_beta(b):
+            cond[beta_name] = jnp.asarray(b)
+            tr = handlers.trace(handlers.condition(scaled_model, data=cond)).get_trace(*model_args_tuple)
+            lp = 0.0
+            for site in tr.values():
+                if site.get("type") == "sample":
+                    lp = lp + jnp.sum(site.get("log_prob", 0.0))
+            return -lp
+
+        b0 = float(vi_means.get(beta_name, 0.0))
+        h = jax.hessian(lambda bb: neg_log_post_beta(bb))(jnp.asarray(b0))
+        h_val = float(h)
+        if not np.isfinite(h_val) or h_val <= 0:
+            return float("nan")
+        var = 1.0 / (h_val + 1e-4)
+        return float(np.sqrt(var))
+    except Exception:
+        return float("nan")
 
 
 def main():
@@ -687,10 +833,39 @@ def main():
     )
     parser.add_argument(
         "--count-family",
-        choices=["poisson", "nb", "zinb"],
-        default="nb",
-        help="Likelihood for count models: Poisson, Negative Binomial (NB2), or Zero-Inflated NB (ZINB).",
+        choices=["poisson", "nb", "zinb", "auto"],
+        default="auto",
+        help=(
+            "Likelihood for count models: Poisson, Negative Binomial (NB2), Zero-Inflated NB (ZINB), "
+            "or 'auto' to choose per-OG via a lightweight cascade."
+        ),
     )
+    parser.add_argument(
+        "--auto-od-thresh",
+        type=float,
+        default=1.5,
+        help="Overdispersion ratio threshold (s^2 / mu) to stay Poisson (<= threshold).",
+    )
+    parser.add_argument(
+        "--auto-zi-excess",
+        type=float,
+        default=0.10,
+        help="Minimum excess zero fraction (obs - NB_mom) to escalate NB -> ZINB.",
+    )
+    parser.add_argument(
+        "--auto-zi-min-zeros",
+        type=int,
+        default=10,
+        help="Minimum number of observed zeros required to consider ZINB escalation.",
+    )
+    parser.add_argument("--vi-guide-presence", default="lowrank:8", help="Variational guide for presence model: 'meanfield' or 'lowrank:k'.")
+    parser.add_argument("--vi-guide-counts", default="lowrank:8", help="Variational guide for counts model: 'meanfield' or 'lowrank:k'.")
+    parser.add_argument("--beta-prior", choices=["gaussian", "hs", "hs-reg"], default="gaussian", help="Prior for beta_pheno (effect of phenotype).")
+    parser.add_argument("--beta-prior-sd", type=float, default=0.5, help="Std dev for Gaussian beta prior.")
+    parser.add_argument("--likelihood-power", type=float, default=0.9, help="Scale factor for observed likelihood terms (0<w<=1). Default 0.9.")
+    parser.add_argument("--elbo", choices=["trace", "renyi"], default="trace", help="ELBO objective for SVI.")
+    parser.add_argument("--elbo-alpha", type=float, default=0.5, help="Alpha for Renyi ELBO (if selected).")
+    parser.add_argument("--laplace-refine", action=argparse.BooleanOptionalAction, default=True, help="Refine beta variance via Laplace after SVI.")
     parser.add_argument(
         "--svi-steps", type=int, default=4000, help="Number of SVI optimization steps."
     )
@@ -932,6 +1107,12 @@ def main():
         help="Set JAX_LOG_COMPILES=1 to log any recompiles for diagnostics.",
     )
     parser.add_argument(
+        "--ppc-samples",
+        type=int,
+        default=200,
+        help="Posterior predictive draws for PPC summaries (0=disable). Lower to reduce memory.",
+    )
+    parser.add_argument(
         "--xla-allocator",
         type=str,
         default=None,
@@ -948,6 +1129,15 @@ def main():
         default=False,
         action=argparse.BooleanOptionalAction,
         help="Print progress updates for candidate selection and node testing.",
+    )
+    parser.add_argument(
+        "--calibration-file",
+        type=str,
+        default=None,
+        help=(
+            "Path to a JSON calibrator that maps z_beta to calibrated p-values via isotonic regression. "
+            "If provided, adds 'p_calibrated_isotonic' to presence/copynumber blocks."
+        ),
     )
     parser.add_argument(
         "--node-parallel-workers",
@@ -1022,14 +1212,14 @@ def main():
         # Optionally disable JIT to avoid large XLA codegen on big models.
         if args.disable_jit:
             jax.config.update("jax_disable_jit", True)
-        # Optionally cap threads to avoid large parallel workspaces during compile.
+        # CPU threading: enable XLA/Eigen multithreading and set thread budget explicitly.
         if args.threads is not None and args.threads > 0:
-            os.environ.setdefault("OMP_NUM_THREADS", str(args.threads))
-            os.environ.setdefault("JAX_NUM_THREADS", str(args.threads))
-            # Reduce Eigen multithreading and set intra-op threads for XLA CPU
+            t = int(args.threads)
+            os.environ.setdefault("OMP_NUM_THREADS", str(t))
+            os.environ.setdefault("JAX_NUM_THREADS", str(t))
             prev = os.environ.get("XLA_FLAGS", "").strip()
-            extra = f"--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads={args.threads}"
-            os.environ["XLA_FLAGS"] = (prev + (" " if prev else "") + extra).strip()
+            eigen_flags = "--xla_cpu_multi_thread_eigen=true"
+            os.environ["XLA_FLAGS"] = (prev + (" " if prev else "") + eigen_flags).strip()
         # Avoid large preallocations by the XLA Python client (mostly relevant on GPU but harmless on CPU)
         os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     except Exception:
@@ -1116,6 +1306,138 @@ def main():
 
     results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
 
+    # Optional: load isotonic calibration mapping for z_beta -> p
+    _iso_presence = None
+    _iso_copynum = None
+    try:
+        if getattr(args, "calibration_file", None):
+            import json as _json
+            with open(args.calibration_file, "r") as _fh:
+                _cal = _json.load(_fh)
+            if isinstance(_cal, dict) and _cal.get("stat") == "z_beta":
+                if isinstance(_cal.get("presence"), dict):
+                    _iso_presence = (
+                        list(map(float, _cal["presence"].get("z", []))),
+                        list(map(float, _cal["presence"].get("p", []))),
+                    )
+                if isinstance(_cal.get("copynumber"), dict):
+                    _iso_copynum = (
+                        list(map(float, _cal["copynumber"].get("z", []))),
+                        list(map(float, _cal["copynumber"].get("p", []))),
+                    )
+                results["calibration"] = {
+                    "file": str(args.calibration_file),
+                    "stat": "z_beta",
+                    "presence_steps": (len(_iso_presence[0]) if _iso_presence else 0),
+                    "copynumber_steps": (len(_iso_copynum[0]) if _iso_copynum else 0),
+                }
+    except Exception:
+        pass
+
+    def _iso_eval(z: float, mapping: tuple[list[float], list[float]] | None) -> float | None:
+        if mapping is None or z is None or not (z == z):  # NaN check
+            return None
+        xs, ys = mapping
+        if not xs or not ys:
+            return None
+        # Step function: find rightmost x <= z
+        lo, hi = 0, len(xs) - 1
+        if z <= xs[0]:
+            return float(ys[0])
+        if z >= xs[-1]:
+            return float(ys[-1])
+        # binary search
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if xs[mid] <= z:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        idx = max(0, hi)
+        return float(ys[idx])
+
+    # ----------------------------------------------------------------------------
+    # Automatic count-family selection (Poisson vs NB, optional ZINB escalation)
+    # ----------------------------------------------------------------------------
+    def _auto_select_count_family(x_counts: jnp.ndarray) -> tuple[str, dict]:
+        try:
+            x_np = np.asarray(x_counts, dtype=float)
+            n = int(x_np.size)
+            mu = float(np.mean(x_np)) if n > 0 else 0.0
+            var = float(np.var(x_np)) if n > 0 else 0.0
+            zeros = int(np.sum(x_np == 0))
+            p0_obs = (zeros / n) if n > 0 else 0.0
+            # Poisson zero probability
+            p0_pois = float(np.exp(-mu)) if mu < 50 else 0.0  # guard overflow
+            # NB2 method-of-moments: var = mu + alpha * mu^2  => alpha = max(0, (var - mu) / mu^2)
+            if mu <= 1e-12:
+                alpha_hat = 0.0
+            else:
+                alpha_hat = max(0.0, (var - mu) / max(mu * mu, 1e-12))
+            # Convert to concentration k = 1/alpha; handle alpha=0 (Poisson limit)
+            if alpha_hat <= 1e-12:
+                k_hat = float("inf")
+                p0_nb = p0_pois
+            else:
+                k_hat = 1.0 / alpha_hat
+                # p0_NB = (k/(k+mu))^k = exp(k * (log k - log(k+mu)))
+                p0_nb = float(np.exp(k_hat * (np.log(k_hat) - np.log(k_hat + mu))))
+                p0_nb = float(np.clip(p0_nb, 0.0, 1.0))
+
+            od_ratio = (var / mu) if mu > 0 else float("inf")
+
+            # Rule 1: Poisson if near-Poisson dispersion and zeros match Poisson within +0.05
+            if (od_ratio <= float(getattr(args, "auto_od_thresh", 1.5))) and (p0_obs <= p0_pois + 0.05):
+                chosen = "poisson"
+            else:
+                chosen = "nb"
+
+            # Optional Rule 2: escalate NB -> ZINB if clear zero-excess
+            if chosen == "nb":
+                zi_excess = p0_obs - p0_nb
+                if (zeros >= int(getattr(args, "auto_zi_min_zeros", 10))) and (
+                    zi_excess >= float(getattr(args, "auto_zi_excess", 0.10))
+                ):
+                    chosen = "zinb"
+
+            diag = {
+                "mu": mu,
+                "var": var,
+                "p0_obs": p0_obs,
+                "p0_pois": p0_pois,
+                "p0_nb_mom": p0_nb,
+                "od_ratio": od_ratio,
+                "zeros": zeros,
+                "alpha_hat": alpha_hat,
+                "k_hat": (None if not np.isfinite(k_hat) else k_hat),
+                "rules": {
+                    "od_thresh": float(getattr(args, "auto_od_thresh", 1.5)),
+                    "zi_excess": float(getattr(args, "auto_zi_excess", 0.10)),
+                    "zi_min_zeros": int(getattr(args, "auto_zi_min_zeros", 10)),
+                },
+            }
+            return chosen, diag
+        except Exception as _e:
+            # Fail-safe: prefer NB for robustness
+            return "nb", {"error": str(_e)}
+
+    # Determine effective count family for this OG
+    count_family_eff = args.count_family
+    count_select_diag = None
+    if args.count_family == "auto":
+        cf, diag = _auto_select_count_family(x_copynumber)
+        count_family_eff = cf
+        count_select_diag = diag
+        if getattr(args, "verbose", False):
+            print(f"[{args.orthogroup_id}] auto count-family -> {cf} (mu={diag.get('mu'):.3f}, var={diag.get('var'):.3f}, p0={diag.get('p0_obs'):.3f})")
+        results["count_model_selection"] = {
+            "strategy": "auto",
+            "selected": count_family_eff,
+            **({k: v for k, v in diag.items()} if isinstance(diag, dict) else {}),
+        }
+    else:
+        results["count_model_selection"] = {"strategy": "fixed", "selected": count_family_eff}
+
     # Derive deterministic per-OG RNG seeds
     def _mix_seed(base: int, salt: int) -> int:
         v = (base ^ (salt * 0x9E3779B1)) & 0xFFFFFFFF
@@ -1152,6 +1474,7 @@ def main():
             y_phenotype.astype(jnp.float32),
             L_P,
             args.mvn_jitter,
+            {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
@@ -1160,9 +1483,14 @@ def main():
             tol=args.svi_early_tol,
             min_steps=args.svi_min_steps,
             grad_clip_norm=args.grad_clip_norm,
-            return_sites=["intercept", "beta_pheno", "phylo_var", "eps1", "eps2"],
+            return_sites=["intercept", "beta_pheno", "phylo_var"],
             rng_key_init=rng_init_main,
             rng_key_predictive=rng_pred_main,
+            vi_guide=args.vi_guide_presence,
+            model_family="logistic",
+            likelihood_power=args.likelihood_power,
+            elbo_name=args.elbo,
+            elbo_alpha=args.elbo_alpha,
         )
         _add_logistic_result(
             results,
@@ -1174,6 +1502,40 @@ def main():
             phylo_var_key="phylo_var",
             conv=conv_pa,
         )
+        # Apply isotonic calibration on z_beta if mapping provided
+        try:
+            z0 = results.get("gene_presence_enrichment", {}).get("stat_z_beta")
+            if z0 is not None:
+                p_iso = _iso_eval(float(z0), _iso_presence)
+                if p_iso is not None:
+                    results["gene_presence_enrichment"]["p_calibrated_isotonic"] = float(p_iso)
+        except Exception:
+            pass
+        if args.laplace_refine:
+            try:
+                vi_means_pa = {}
+                for k in ["intercept", "beta_pheno", "phylo_var", "eps1", "eps2"]:
+                    if k in posterior_pa:
+                        vi_means_pa[k] = jnp.mean(posterior_pa[k], axis=0)
+                sd_ref = _refine_beta_variance(
+                    gene_model_logistic,
+                    (x_presence, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter, {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)}),
+                    vi_means_pa,
+                    beta_name="beta_pheno",
+                    likelihood_power=args.likelihood_power,
+                )
+                mu = float(jnp.mean(posterior_pa["beta_pheno"]))
+                if np.isfinite(sd_ref) and sd_ref > 0:
+                    results["gene_presence_enrichment"]["beta_sd_refined"] = float(sd_ref)
+                    results["gene_presence_enrichment"]["z_beta_refined"] = float(mu / sd_ref)
+                    try:
+                        p_iso2 = _iso_eval(float(mu / sd_ref), _iso_presence)
+                        if p_iso2 is not None:
+                            results["gene_presence_enrichment"]["p_calibrated_isotonic_refined"] = float(p_iso2)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     except Exception as e:
         import traceback as _tb
         print(f"[{args.orthogroup_id}] PA enrichment error: {e}", file=sys.stderr)
@@ -1182,55 +1544,48 @@ def main():
     else:
         # Posterior predictive checks for presence model
         try:
-            pred_pa = Predictive(
-                gene_model_logistic,
-                params=posterior_pa,
-                num_samples=500,
-                return_sites=["y"],
-            )(random.PRNGKey(_mix_seed(seed_base, 0xA1)), None, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter)
-            yrep = jnp.asarray(pred_pa["y"]).astype(jnp.float32)  # (S, n)
-            # Observed statistic is mean of observed y_gene (x_presence)
-            obs_mean = float(jnp.mean(x_presence))
-            rep_means = jnp.mean(yrep, axis=1)
-            p_ge = float(jnp.mean(rep_means >= obs_mean))
-            p_le = 1.0 - p_ge
-            ppc_two = float(2 * min(p_ge, p_le))
-            rep_lo, rep_hi = jnp.percentile(rep_means, jnp.array([2.5, 97.5]))
-            results["ppc_presence"] = {
-                "stat": "mean(y)",
-                "obs": obs_mean,
-                "rep_mean": float(jnp.mean(rep_means)),
-                "rep_ci": [float(rep_lo), float(rep_hi)],
-                "p_two_sided": ppc_two,
-            }
+            if int(getattr(args, "ppc_samples", 0)) > 0:
+                pred_pa = Predictive(
+                    gene_model_logistic,
+                    params=posterior_pa,
+                    num_samples=int(args.ppc_samples),
+                    return_sites=["y"],
+                )(random.PRNGKey(_mix_seed(seed_base, 0xA1)), None, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter)
+                yrep = jnp.asarray(pred_pa["y"]).astype(jnp.float32)  # (S, n)
+                # Observed statistic is mean of observed y_gene (x_presence)
+                obs_mean = float(jnp.mean(x_presence))
+                rep_means = jnp.mean(yrep, axis=1)
+                p_ge = float(jnp.mean(rep_means >= obs_mean))
+                p_le = 1.0 - p_ge
+                ppc_two = float(2 * min(p_ge, p_le))
+                rep_lo, rep_hi = jnp.percentile(rep_means, jnp.array([2.5, 97.5]))
+                results["ppc_presence"] = {
+                    "stat": "mean(y)",
+                    "obs": obs_mean,
+                    "rep_mean": float(jnp.mean(rep_means)),
+                    "rep_ci": [float(rep_lo), float(rep_hi)],
+                    "p_two_sided": ppc_two,
+                }
         except Exception:
             pass
 
     try:
-        if args.count_family == "poisson":
+        if count_family_eff == "poisson":
             count_model = gene_model_poisson
-            count_sites = ["intercept", "beta_pheno", "phylo_var", "eps1", "eps2"]
-        elif args.count_family == "nb":
+            count_sites = ["intercept", "beta_pheno", "phylo_var"]
+        elif count_family_eff == "nb":
             count_model = gene_model_nb
-            count_sites = ["intercept", "beta_pheno", "phylo_var", "eps1", "eps2", "overdisp_alpha"]
+            count_sites = ["intercept", "beta_pheno", "phylo_var", "overdisp_alpha"]
         else:  # zinb
             count_model = gene_model_zinb
-            count_sites = [
-                "intercept",
-                "beta_pheno",
-                "phylo_var",
-                "eps1",
-                "eps2",
-                "overdisp_alpha",
-                "intercept_zi",
-                "beta_zi",
-            ]
+            count_sites = ["intercept", "beta_pheno", "phylo_var", "overdisp_alpha"]
         posterior_cn, final_elbo_cn, conv_cn = run_svi(
             count_model,
             x_copynumber,
             y_phenotype.astype(jnp.float32),
             L_P,
             args.mvn_jitter,
+            {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
             posterior_samples=args.posterior_samples,
@@ -1242,22 +1597,62 @@ def main():
             return_sites=count_sites,
             rng_key_init=random.PRNGKey(_mix_seed(seed_base, 2)),
             rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 3)),
+            vi_guide=args.vi_guide_counts,
+            model_family=count_family_eff,
+            likelihood_power=args.likelihood_power,
+            elbo_name=args.elbo,
+            elbo_alpha=args.elbo_alpha,
         )
         _add_poisson_result(
             results,
             old_prefix="cn_enrichment",
             new_key="gene_copynumber_enrichment",
             desc=(
-                "Gene copy number ~ phenotype (phylogenetic NB PMM)"
-                if args.count_family == "nb"
-                else "Gene copy number ~ phenotype (phylogenetic Poisson PMM)"
+                "Gene copy number ~ phenotype (phylogenetic ZINB PMM)" if count_family_eff == "zinb" else (
+                    "Gene copy number ~ phenotype (phylogenetic NB PMM)" if count_family_eff == "nb" else
+                    "Gene copy number ~ phenotype (phylogenetic Poisson PMM)"
+                )
             ),
             posterior=posterior_cn,
             beta_key="beta_pheno",
             phylo_var_key="phylo_var",
             conv=conv_cn,
-            family_label=("zinb" if args.count_family == "zinb" else ("nb" if args.count_family == "nb" else "poisson")),
+            family_label=("zinb" if count_family_eff == "zinb" else ("nb" if count_family_eff == "nb" else "poisson")),
         )
+        # Apply isotonic calibration on z_beta for copy-number if mapping provided
+        try:
+            zc = results.get("gene_copynumber_enrichment", {}).get("stat_z_beta")
+            if zc is not None:
+                p_iso_c = _iso_eval(float(zc), _iso_copynum)
+                if p_iso_c is not None:
+                    results["gene_copynumber_enrichment"]["p_calibrated_isotonic"] = float(p_iso_c)
+        except Exception:
+            pass
+        if args.laplace_refine:
+            try:
+                vi_means_cn = {}
+                for k in count_sites:
+                    if k in posterior_cn:
+                        vi_means_cn[k] = jnp.mean(posterior_cn[k], axis=0)
+                sd_ref_c = _refine_beta_variance(
+                    count_model,
+                    (x_copynumber, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter, {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)}),
+                    vi_means_cn,
+                    beta_name="beta_pheno",
+                    likelihood_power=args.likelihood_power,
+                )
+                mu_c = float(jnp.mean(posterior_cn["beta_pheno"]))
+                if np.isfinite(sd_ref_c) and sd_ref_c > 0:
+                    results["gene_copynumber_enrichment"]["beta_sd_refined"] = float(sd_ref_c)
+                    results["gene_copynumber_enrichment"]["z_beta_refined"] = float(mu_c / sd_ref_c)
+                    try:
+                        p_iso_c2 = _iso_eval(float(mu_c / sd_ref_c), _iso_copynum)
+                        if p_iso_c2 is not None:
+                            results["gene_copynumber_enrichment"]["p_calibrated_isotonic_refined"] = float(p_iso_c2)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     except Exception as e:
         import traceback as _tb
         print(f"[{args.orthogroup_id}] CN enrichment error: {e}", file=sys.stderr)
@@ -1266,27 +1661,28 @@ def main():
     else:
         # Posterior predictive checks for copy-number model: mean and variance PPC
         try:
-            pred_cn = Predictive(
-                count_model,
-                params=posterior_cn,
-                num_samples=500,
-                return_sites=["y"],
-            )(random.PRNGKey(_mix_seed(seed_base, 0xB2)), None, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter)
-            yrep = jnp.asarray(pred_cn["y"]).astype(jnp.float32)  # (S, n)
-            obs_mean = float(jnp.mean(x_copynumber))
-            obs_var = float(jnp.var(x_copynumber))
-            rep_means = jnp.mean(yrep, axis=1)
-            rep_vars = jnp.var(yrep, axis=1)
-            p_ge_mean = float(jnp.mean(rep_means >= obs_mean))
-            p_ge_var = float(jnp.mean(rep_vars >= obs_var))
-            ppc_two_mean = float(2 * min(p_ge_mean, 1.0 - p_ge_mean))
-            ppc_two_var = float(2 * min(p_ge_var, 1.0 - p_ge_var))
-            lo_m, hi_m = jnp.percentile(rep_means, jnp.array([2.5, 97.5]))
-            lo_v, hi_v = jnp.percentile(rep_vars, jnp.array([2.5, 97.5]))
-            results["ppc_copynumber"] = {
-                "stat_mean": {"obs": obs_mean, "rep_mean": float(jnp.mean(rep_means)), "rep_ci": [float(lo_m), float(hi_m)], "p_two_sided": ppc_two_mean},
-                "stat_var": {"obs": obs_var, "rep_mean": float(jnp.mean(rep_vars)), "rep_ci": [float(lo_v), float(hi_v)], "p_two_sided": ppc_two_var},
-            }
+            if int(getattr(args, "ppc_samples", 0)) > 0:
+                pred_cn = Predictive(
+                    count_model,
+                    params=posterior_cn,
+                    num_samples=int(args.ppc_samples),
+                    return_sites=["y"],
+                )(random.PRNGKey(_mix_seed(seed_base, 0xB2)), None, y_phenotype.astype(jnp.float32), L_P, args.mvn_jitter)
+                yrep = jnp.asarray(pred_cn["y"]).astype(jnp.float32)  # (S, n)
+                obs_mean = float(jnp.mean(x_copynumber))
+                obs_var = float(jnp.var(x_copynumber))
+                rep_means = jnp.mean(yrep, axis=1)
+                rep_vars = jnp.var(yrep, axis=1)
+                p_ge_mean = float(jnp.mean(rep_means >= obs_mean))
+                p_ge_var = float(jnp.mean(rep_vars >= obs_var))
+                ppc_two_mean = float(2 * min(p_ge_mean, 1.0 - p_ge_mean))
+                ppc_two_var = float(2 * min(p_ge_var, 1.0 - p_ge_var))
+                lo_m, hi_m = jnp.percentile(rep_means, jnp.array([2.5, 97.5]))
+                lo_v, hi_v = jnp.percentile(rep_vars, jnp.array([2.5, 97.5]))
+                results["ppc_copynumber"] = {
+                    "stat_mean": {"obs": obs_mean, "rep_mean": float(jnp.mean(rep_means)), "rep_ci": [float(lo_m), float(hi_m)], "p_two_sided": ppc_two_mean},
+                    "stat_var": {"obs": obs_var, "rep_mean": float(jnp.mean(rep_vars)), "rep_ci": [float(lo_v), float(hi_v)], "p_two_sided": ppc_two_var},
+                }
         except Exception:
             pass
 
@@ -1323,8 +1719,10 @@ def main():
 
     if x_duplications is not None and int(jnp.sum(x_duplications)) > 0:
         try:
-            count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
-            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
+            # For reconciliation-derived counts, mirror the selected family where sensible.
+            cf_recon = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
+            count_model = gene_model_nb if cf_recon == "nb" else gene_model_poisson
+            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if cf_recon == "nb" else [])
             posterior_dup, final_elbo_dup, conv_dup = run_svi(
                 count_model,
                 x_duplications,
@@ -1349,22 +1747,23 @@ def main():
                 new_key="gene_duplication_enrichment",
                 desc=(
                     "Gene duplication counts ~ phenotype (phylogenetic NB PMM)"
-                    if args.count_family == "nb"
+                    if cf_recon == "nb"
                     else "Gene duplication counts ~ phenotype (phylogenetic Poisson PMM)"
                 ),
                 posterior=posterior_dup,
                 beta_key="beta_pheno",
                 phylo_var_key="phylo_var",
                 conv=conv_dup,
-                family_label=("nb" if args.count_family == "nb" else "poisson"),
+                family_label=("nb" if cf_recon == "nb" else "poisson"),
             )
         except Exception as e:
             results["dup_enrichment_error"] = str(e)
 
     if x_losses is not None and int(jnp.sum(x_losses)) > 0:
         try:
-            count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
-            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
+            cf_recon = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
+            count_model = gene_model_nb if cf_recon == "nb" else gene_model_poisson
+            count_sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if cf_recon == "nb" else [])
             posterior_loss, final_elbo_loss, conv_loss = run_svi(
                 count_model,
                 x_losses,
@@ -1389,14 +1788,14 @@ def main():
                 new_key="gene_loss_enrichment",
                 desc=(
                     "Gene loss counts ~ phenotype (phylogenetic NB PMM)"
-                    if args.count_family == "nb"
+                    if cf_recon == "nb"
                     else "Gene loss counts ~ phenotype (phylogenetic Poisson PMM)"
                 ),
                 posterior=posterior_loss,
                 beta_key="beta_pheno",
                 phylo_var_key="phylo_var",
                 conv=conv_loss,
-                family_label=("nb" if args.count_family == "nb" else "poisson"),
+                family_label=("nb" if cf_recon == "nb" else "poisson"),
             )
         except Exception as e:
             results["loss_enrichment_error"] = str(e)
@@ -1407,7 +1806,7 @@ def main():
             pmm_logistic_random_slope,
             y_phenotype,
             x_presence,
-            P_reg,
+            L_P,
             args.mvn_jitter,
             num_steps=args.svi_steps,
             step_size=args.svi_step_size,
@@ -1526,7 +1925,7 @@ def main():
                         step_size=args.svi_step_size,
                         posterior_samples=max(1000, int(args.posterior_samples // 2)),
                         return_sites=["intercept", "phylo_var", "eps1", "eps2"],
-                        enable_early_stop=args.svi_early_stop,
+                        enable_early_stop=False,
                         window=args.svi_early_window,
                         tol=args.svi_early_tol,
                         min_steps=max(200, int(args.svi_min_steps // 2)),
@@ -1534,6 +1933,22 @@ def main():
                         rng_key_init=random.PRNGKey(_mix_seed(seed_base, 37001)),
                         rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 37003)),
                     )
+                    # Subsample posterior to a small pool of phenotype draws to cap memory
+                    try:
+                        # Infer available posterior sample size from one site
+                        any_key = next(iter(posterior_null.keys()))
+                        s_avail = int(posterior_null[any_key].shape[0])
+                    except Exception:
+                        s_avail = int(max(1, int(args.canary_repeats)))
+                    s_pool = int(min(max(16, int(args.canary_repeats)), s_avail))
+                    # Take the first s_pool posterior samples (deterministic, stable caching)
+                    posterior_sub = {k: v[:s_pool] for k, v in posterior_null.items()}
+                    pred_all = Predictive(
+                        phenotype_model_logistic_null,
+                        posterior_samples=posterior_sub,
+                        return_sites=["y"],
+                    )(random.PRNGKey(_mix_seed(seed_base, 47000)), y_phenotype, L_P, args.mvn_jitter)
+                    _param_y_pool = jnp.array(pred_all["y"])  # shape (s_pool, n)
                 except Exception as _e:
                     warnings.warn(f"[canary] Phenotype parametric null fit failed ({_e}); falling back to iid.")
                     perm_scheme = "iid"
@@ -1543,6 +1958,7 @@ def main():
                 results["canary_null"]["presence_by_blocks"] = {str(k): [] for k in block_map.keys()}
                 results["canary_null"]["copynumber_by_blocks"] = {str(k): [] for k in block_map.keys()}
 
+            import gc as _gc
             for rep in range(int(args.canary_repeats)):
                 # Draw a phenotype replicate according to the selected scheme
                 if perm_scheme == "iid":
@@ -1559,13 +1975,13 @@ def main():
                         y_perm = jnp.array(permute_within_blocks(y_phenotype, clade_blocks, rng_np))
                         _curr_blocks = int(args.perm_target_blocks)
                 elif perm_scheme == "param" and posterior_null is not None:
-                    pred = Predictive(
-                        phenotype_model_logistic_null,
-                        posterior_samples=posterior_null,
-                        return_sites=["y"],
-                    )(random.PRNGKey(_mix_seed(seed_base, 48000 + rep)), y_phenotype, L_P, args.mvn_jitter)
-                    # pred['y'] has shape (S, n); take one draw to form a phenotype vector
-                    y_perm = jnp.array(pred["y"][0])
+                    # Take one pre-generated draw to form a phenotype vector
+                    try:
+                        y_perm = jnp.array(_param_y_pool[rep % _param_y_pool.shape[0]])
+                    except Exception:
+                        # Fallback to iid if batch pool unavailable
+                        perm = rng_np.permutation(len(y_phenotype))
+                        y_perm = y_phenotype[perm]
                 else:
                     perm = rng_np.permutation(len(y_phenotype))
                     y_perm = y_phenotype[perm]
@@ -1578,21 +1994,35 @@ def main():
                         y_perm.astype(jnp.float32),
                         L_P,
                         args.mvn_jitter,
-                        num_steps=max(500, int(args.svi_steps // 2)),
+                        {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
+                        num_steps=max(400, int(args.svi_steps // 2)),
                         step_size=args.svi_step_size,
-                        posterior_samples=max(1000, int(args.posterior_samples // 2)),
-                        enable_early_stop=args.svi_early_stop,
+                        posterior_samples=max(200, int(args.posterior_samples // 2)),
+                        enable_early_stop=False,
                         window=args.svi_early_window,
                         tol=args.svi_early_tol,
                         min_steps=args.svi_min_steps,
                         grad_clip_norm=args.grad_clip_norm,
-                        return_sites=["beta_pheno", "phylo_var"],
+                        return_sites=["beta_pheno"],
                         rng_key_init=random.PRNGKey(_mix_seed(seed_base, 100 + rep)),
                         rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 200 + rep)),
+                        vi_guide=args.vi_guide_presence,
+                        model_family="logistic",
+                        likelihood_power=args.likelihood_power,
+                        elbo_name=args.elbo,
+                        elbo_alpha=args.elbo_alpha,
                     )
-                    tmp_res = {}
-                    _add_logistic_result(tmp_res, "null_pa", "null_presence", "Gene presence ~ permuted phenotype", post_p, "beta_pheno", "phylo_var", conv_p)
-                    res_block = tmp_res["null_presence"]
+                    b = jnp.asarray(post_p["beta_pheno"]).reshape(-1)
+                    mean_b = float(jnp.mean(b)); sd_b = float(jnp.std(b))
+                    gt = float(jnp.sum(b > 0)); lt = float(jnp.sum(b < 0)); eq = float(b.size - gt - lt)
+                    denom = float(b.size + 1.0)
+                    pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
+                    pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
+                    res_block = {
+                        "bayes_two_sided": float(2 * min(pr_gt0, pr_lt0)),
+                        "stat_abs_beta": abs(mean_b),
+                        "stat_z_beta": (abs(mean_b) / max(sd_b, 1e-8)),
+                    }
                     results["canary_null"]["presence"].append(res_block)
                     if perm_scheme == "clade" and 'block_map' in locals() and block_map:
                         try:
@@ -1601,21 +2031,28 @@ def main():
                             pass
                 except Exception:
                     results["canary_null"]["presence"].append({"error": "perm presence fit failed"})
+                finally:
+                    try:
+                        del post_p
+                    except Exception:
+                        pass
 
                 # Copy number ~ permuted phenotype
                 try:
-                    count_model = gene_model_nb if args.count_family == "nb" else gene_model_poisson
-                    sites = ["beta_pheno", "phylo_var"] + (["overdisp_alpha"] if args.count_family == "nb" else [])
+                    cf_canary = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
+                    count_model = gene_model_nb if cf_canary == "nb" else gene_model_poisson
+                    sites = ["beta_pheno"] + (["overdisp_alpha"] if cf_canary == "nb" else [])
                     post_c, _, conv_c = run_svi(
                         count_model,
                         x_copynumber,
                         y_perm.astype(jnp.float32),
                         L_P,
                         args.mvn_jitter,
-                        num_steps=max(500, int(args.svi_steps // 2)),
+                        {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
+                        num_steps=max(400, int(args.svi_steps // 2)),
                         step_size=args.svi_step_size,
-                        posterior_samples=max(1000, int(args.posterior_samples // 2)),
-                        enable_early_stop=args.svi_early_stop,
+                        posterior_samples=max(200, int(args.posterior_samples // 2)),
+                        enable_early_stop=False,
                         window=args.svi_early_window,
                         tol=args.svi_early_tol,
                         min_steps=args.svi_min_steps,
@@ -1623,11 +2060,23 @@ def main():
                         return_sites=sites,
                         rng_key_init=random.PRNGKey(_mix_seed(seed_base, 300 + rep)),
                         rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 400 + rep)),
+                        vi_guide=args.vi_guide_counts,
+                        model_family=cf_canary,
+                        likelihood_power=args.likelihood_power,
+                        elbo_name=args.elbo,
+                        elbo_alpha=args.elbo_alpha,
                     )
-                    tmp_res2 = {}
-                    fam_label = ("zinb" if args.count_family == "zinb" else ("nb" if args.count_family == "nb" else "poisson"))
-                    _add_poisson_result(tmp_res2, "null_cn", "null_copynumber", "Gene copy number ~ permuted phenotype", post_c, "beta_pheno", "phylo_var", conv_c, family_label=fam_label)
-                    res_block2 = tmp_res2["null_copynumber"]
+                    bc = jnp.asarray(post_c["beta_pheno"]).reshape(-1)
+                    mean_bc = float(jnp.mean(bc)); sd_bc = float(jnp.std(bc))
+                    gt = float(jnp.sum(bc > 0)); lt = float(jnp.sum(bc < 0)); eq = float(bc.size - gt - lt)
+                    denom = float(bc.size + 1.0)
+                    pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
+                    pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
+                    res_block2 = {
+                        "bayes_two_sided": float(2 * min(pr_gt0, pr_lt0)),
+                        "stat_abs_beta": abs(mean_bc),
+                        "stat_z_beta": (abs(mean_bc) / max(sd_bc, 1e-8)),
+                    }
                     results["canary_null"]["copynumber"].append(res_block2)
                     if perm_scheme == "clade" and 'block_map' in locals() and block_map:
                         try:
@@ -1636,8 +2085,56 @@ def main():
                             pass
                 except Exception:
                     results["canary_null"]["copynumber"].append({"error": "perm copy fit failed"})
+                finally:
+                    try:
+                        del post_c
+                    except Exception:
+                        pass
+                # Periodically clear JAX executable caches to release host memory
+                if (rep + 1) % 10 == 0:
+                    try:
+                        jax.clear_caches()
+                    except Exception:
+                        pass
+                    _gc.collect()
         except Exception as e:
             results["canary_null_error"] = str(e)
+
+        # Calibrate Bayesian tail probabilities using the canary pool (empirical CDF)
+        try:
+            def _empirical_p(obs, pool):
+                try:
+                    obs_f = float(obs)
+                except Exception:
+                    return float("nan")
+                vals = []
+                for d in pool or []:
+                    if isinstance(d, dict) and ("bayes_two_sided" in d):
+                        v = d.get("bayes_two_sided")
+                        if v is not None and np.isfinite(v):
+                            vals.append(float(v))
+                if not vals or not np.isfinite(obs_f):
+                    return float("nan")
+                lt = sum(1 for v in vals if v < obs_f)
+                eq = sum(1 for v in vals if v == obs_f)
+                return (1.0 + lt + 0.5 * eq) / (1.0 + len(vals))
+
+            if "gene_presence_enrichment" in results and "canary_null" in results:
+                obs = results["gene_presence_enrichment"].get("bayes_two_sided")
+                cal = _empirical_p(obs, results["canary_null"].get("presence", []))
+                results["gene_presence_enrichment"]["bayes_two_sided_calibrated"] = cal
+            if "gene_copynumber_enrichment" in results and "canary_null" in results:
+                obs = results["gene_copynumber_enrichment"].get("bayes_two_sided")
+                cal = _empirical_p(obs, results["canary_null"].get("copynumber", []))
+                results["gene_copynumber_enrichment"]["bayes_two_sided_calibrated"] = cal
+        except Exception:
+            pass
+
+    # Proactively clear JAX caches to release host memory after heavy work
+    try:
+        jax.clear_caches()
+    except Exception:
+        pass
 
     if args.run_node_tests:
         results["node_tests"] = []

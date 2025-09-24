@@ -10,9 +10,13 @@ set -euo pipefail
 #   2) Legacy list + dir:
 #        bash phoebe_run.sh og_list.txt /path/to/trees [species_list] [cov_matrix] [phenotype.tsv] [phenotype_col] [species_tree]
 #
-# Defaults for calibration:
-#   - Permutations: parametric phenotype null (--perm-scheme param) with 200 repeats
-#   - Count model: ZINB; node tests disabled for speed
+# Best‑practice defaults for production screens (CPU/JAX):
+#   - Count model: auto cascade (Poisson vs NB, ZINB only if needed)
+#   - Canaries: off (use prebuilt calibrator_zbeta.json if available)
+#   - VI guides: presence=lowrank:2, counts=meanfield
+#   - SVI budget: 600–800 steps, early stop on
+#   - Posterior samples: 600–800
+#   - PPC: off (can be enabled for QC on a subset)
 
 # Parse arguments
 if [[ $# -ge 1 && -d "${1}" ]]; then
@@ -25,12 +29,20 @@ else
 fi
 
 SPECIES_LIST=${1:-species_names_new.txt}; shift || true
-COV_MATRIX=${1:-covariance_matrix_new_regularized.txt}; shift || true
+COV_MATRIX=${1:-correlation_matrix.txt}; shift || true
 PHENO_FILE=${1:-GC_master.csv}; shift || true
 PHENO_COL=${1:-Eusocial}; shift || true
 SPECIES_TREE=${1:-SpeciesTree.tre}; shift || true
 
 THREADS=${THREADS:-2}
+
+# Safer JAX/XLA CPU defaults for memory/threading
+export JAX_PLATFORM_NAME=${JAX_PLATFORM_NAME:-cpu}
+export XLA_PYTHON_CLIENT_PREALLOCATE=${XLA_PYTHON_CLIENT_PREALLOCATE:-false}
+export XLA_PYTHON_CLIENT_MEM_FRACTION=${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.5}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-$THREADS}
+export JAX_NUM_THREADS=${JAX_NUM_THREADS:-$THREADS}
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_cpu_multi_thread_eigen=true"
 
 run_one() {
   local og="$1" tree_dir="$2"
@@ -48,16 +60,28 @@ run_one() {
     --species_tree "$SPECIES_TREE"
     --master-seed 324726990
     --no-run-node-tests
-    --posterior-samples 2000
-    --svi-steps 2000
+    --count-family auto
+    --posterior-samples 800
+    --svi-steps 800
     --svi-early-stop
     --svi-early-window 50
     --svi-early-tol 1e-3
     --svi-min-steps 200
-    --count-family zinb
+    --vi-guide-presence lowrank:2
+    --vi-guide-counts meanfield
+    --beta-prior gaussian
+    --beta-prior-sd 0.5
+    --likelihood-power 1.0
+    --ppc-samples 0
+    --no-run-canary-null
     --threads "$THREADS"
     --output_file "results/${og}.json"
   )
+
+  # If a calibrator exists, use it
+  if [[ -f calibrator_zbeta.json ]]; then
+    cmd+=(--calibration-file calibrator_zbeta.json)
+  fi
 
   cmd+=("${extra_opts[@]}")
 

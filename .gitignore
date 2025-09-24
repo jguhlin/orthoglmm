@@ -199,6 +199,12 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
+# Project outputs (do not version control)
+# Null-suite artifacts and calibrator files
+null_suite/
+null_suite_results/
+calibrator_zbeta.json
+
 # Streamlit
 .streamlit/secrets.toml
 *.xlsx

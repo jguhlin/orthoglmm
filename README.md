@@ -218,6 +218,8 @@ pixi run python orthoglmm/pipeline.py \
   --phenotype_file GC_master.csv \
   --phenotype_column Eusocial \
   --species_tree SpeciesTree.tre \
+  --vi-guide-presence lowrank:8 --vi-guide-counts lowrank:8 \
+  --beta-prior gaussian --beta-prior-sd 0.5 --likelihood-power 0.9 \
   --svi-steps 4000 \
   --svi-step-size 0.001 \
   --mvn-jitter 1e-3 \
