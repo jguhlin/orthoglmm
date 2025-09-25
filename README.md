@@ -205,7 +205,7 @@ pixi run python phylo_gwas_cli.py \
 
 ## Orthogroup Analysis Runner (pipeline.py)
 
-Use `orthoglmm/pipeline.py` to analyze a single orthogroup with robust defaults and explicit control over inference stability.
+Use `orthoglmm/pipeline.py` to analyze a single orthogroup with robust defaults and explicit control over inference stability. Presets help simplify common runs.
 
 Example:
 
@@ -225,6 +225,49 @@ pixi run python orthoglmm/pipeline.py \
   --mvn-jitter 1e-3 \
   --posterior-samples 5000
 ```
+
+### Presets
+You can bundle sensible settings using `--preset`:
+
+- `fast-screen`: presence-only, fewer SVI steps/samples, no node tests or canaries.
+- `robust-main`: high-quality main tests (presence + counts), skip node tests.
+- `full-discovery`: default behavior; runs everything configured by flags.
+- `debug`: minimal steps/samples, verbose logging, light PPC.
+
+Example fast screen:
+
+```
+pixi run python orthoglmm/pipeline.py \
+  --preset fast-screen \
+  --orthogroup_id OG0002328 \
+  --gene_tree_dir . \
+  --species_list species_names.txt \
+  --cov_matrix covariance_matrix.txt \
+  --phenotype_file GC_master.csv \
+  --phenotype_column Eusocial
+```
+
+### Unified Tools
+Run ancillary analyses via a single entry point:
+
+```
+# Evaluate uniformity of null-suite p-values
+pixi run python -m orthoglmm.tools evaluate-null --summary null_suite_results/null_suite_summary.csv
+
+# Build isotonic z_beta -> p calibrator
+pixi run python -m orthoglmm.tools build-calibrator --null-dir null_suite --out calibrator_zbeta.json
+
+# Summarize a single OG JSON
+pixi run python -m orthoglmm.tools summarize-og OG0002328.json --markdown
+```
+
+If installed as a package, you can also call the console script:
+
+```
+orthoglmm-tools --help
+```
+
+See `METHODOLOGY.md` for a cohesive narrative of the modeling and calibration choices.
 
 Robust tuning flags:
 - `--svi-steps`: number of SVI iterations (default 4000)

@@ -23,7 +23,8 @@ requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["orthoglmm", "orthoglmm.phylo_relatedness", "orthoglmm.null_model", "orthoglmm.lmm"]
+# Auto-discover Python packages (no stale explicit list).
+packages = { find = { include = ["orthoglmm", "orthoglmm.*"] } }
 
 [tool.pixi.workspace]
 channels = ["conda-forge", "bioconda"]
@@ -52,3 +53,6 @@ dev = [
     "pyarrow>=20.0.0",
     "tqdm>=4.67.1",
 ]
+
+[project.scripts]
+orthoglmm-tools = "orthoglmm.tools:main"

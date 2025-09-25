@@ -93,22 +93,28 @@ def _node_worker_eval(node_id: int, mask_bool: np.ndarray, init_locs: dict | Non
             rng_key_init=rng_init,
             rng_key_predictive=rng_pred,
         )
-        beta_mean = float(jnp.mean(posterior_node["beta_gene"]))
+        beta_samples = jnp.asarray(posterior_node["beta_gene"]).reshape(-1)
+        beta_mean = float(jnp.mean(beta_samples))
+        beta_sd = float(jnp.std(beta_samples))
         phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
-        ci_low, ci_high = jnp.percentile(posterior_node["beta_gene"], jnp.array([2.5, 97.5]))
-        or_samples = jnp.exp(posterior_node["beta_gene"]) 
+        ci_low, ci_high = jnp.percentile(beta_samples, jnp.array([2.5, 97.5]))
+        or_samples = jnp.exp(beta_samples)
         or_mean = float(jnp.mean(or_samples))
         or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
-        pr_gt0, pr_lt0 = _smoothed_tail_probs(posterior_node["beta_gene"])
+        pr_gt0, pr_lt0 = _smoothed_tail_probs(beta_samples)
+        z_beta = float(abs(beta_mean) / max(beta_sd, 1e-8))
         return {
             "ok": True,
             "beta_mean": beta_mean,
+            "beta_sd": beta_sd,
             "beta_ci": (float(ci_low), float(ci_high)),
             "phylo_var_mean": phylo_var_mean,
             "or_mean": or_mean,
             "or_ci": (float(or_low), float(or_high)),
             "pr_gt0": pr_gt0,
             "pr_lt0": pr_lt0,
+            "stat_abs_beta": abs(beta_mean),
+            "stat_z_beta": z_beta,
             "conv": conv_node,
             "final_elbo": float(conv_node.get("final_loss", 0.0)),
         }
@@ -789,6 +795,16 @@ def main():
         description="Run phylogenetic analysis for a single orthogroup."
     )
     parser.add_argument(
+        "--preset",
+        choices=["fast-screen", "robust-main", "full-discovery", "debug"],
+        default=None,
+        help=(
+            "Convenience presets: fast-screen (presence only, fewer steps), "
+            "robust-main (high-quality main tests, no node tests), full-discovery (default behavior), "
+            "debug (small steps/samples, verbose, minimal PPC)."
+        ),
+    )
+    parser.add_argument(
         "--orthogroup_id", required=True, help="ID of the orthogroup to process."
     )
     parser.add_argument(
@@ -839,6 +855,12 @@ def main():
             "Likelihood for count models: Poisson, Negative Binomial (NB2), Zero-Inflated NB (ZINB), "
             "or 'auto' to choose per-OG via a lightweight cascade."
         ),
+    )
+    parser.add_argument(
+        "--run-count-models",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Enable copy-number (and reconciliation-based duplication/loss) count models.",
     )
     parser.add_argument(
         "--auto-od-thresh",
@@ -1195,6 +1217,48 @@ def main():
     )
     args = parser.parse_args()
 
+    # Apply presets (only for flags the user did not set explicitly)
+    def _argv_has(*names: str) -> bool:
+        toks = set(sys.argv[1:])
+        return any(n in toks for n in names)
+
+    def _maybe_set(name: str, value, *flag_names: str):
+        if flag_names and _argv_has(*flag_names):
+            return
+        setattr(args, name, value)
+
+    if args.preset:
+        if args.preset == "fast-screen":
+            _maybe_set("run_node_tests", False, "--run-node-tests", "--no-run-node-tests")
+            _maybe_set("run_count_models", False, "--run-count-models", "--no-run-count-models")
+            _maybe_set("svi_steps", 800, "--svi-steps")
+            _maybe_set("svi_min_steps", 100, "--svi-min-steps")
+            _maybe_set("posterior_samples", 500, "--posterior-samples")
+            _maybe_set("laplace_refine", False, "--laplace-refine", "--no-laplace-refine")
+            _maybe_set("vi_guide_presence", "meanfield", "--vi-guide-presence")
+            _maybe_set("ppc_samples", 0, "--ppc-samples")
+            _maybe_set("run_canary_null", False, "--run-canary-null", "--no-run-canary-null")
+        elif args.preset == "robust-main":
+            _maybe_set("run_node_tests", False, "--run-node-tests", "--no-run-node-tests")
+            _maybe_set("run_count_models", True, "--run-count-models", "--no-run-count-models")
+            _maybe_set("svi_steps", 6000, "--svi-steps")
+            _maybe_set("svi_min_steps", 400, "--svi-min-steps")
+            _maybe_set("posterior_samples", 4000, "--posterior-samples")
+            _maybe_set("laplace_refine", True, "--laplace-refine", "--no-laplace-refine")
+        elif args.preset == "full-discovery":
+            pass  # keep defaults
+        elif args.preset == "debug":
+            _maybe_set("run_node_tests", False, "--run-node-tests", "--no-run-node-tests")
+            _maybe_set("svi_steps", 200, "--svi-steps")
+            _maybe_set("svi_min_steps", 50, "--svi-min-steps")
+            _maybe_set("posterior_samples", 200, "--posterior-samples")
+            _maybe_set("node_posterior_samples", 100, "--node-posterior-samples")
+            _maybe_set("node_svi_steps", 100, "--node-svi-steps")
+            _maybe_set("ppc_samples", 10, "--ppc-samples")
+            _maybe_set("verbose", True, "--verbose", "--no-verbose")
+            _maybe_set("jax_log_compiles", True, "--jax-log-compiles", "--no-jax-log-compiles")
+            _maybe_set("disable_jit", True, "--disable-jit", "--no-disable-jit")
+
     output_file = args.output_file or f"{args.orthogroup_id}.json"
 
     # Apply low-memory runtime options BEFORE any JAX work happens.
@@ -1421,22 +1485,25 @@ def main():
             # Fail-safe: prefer NB for robustness
             return "nb", {"error": str(_e)}
 
-    # Determine effective count family for this OG
+    # Determine effective count family for this OG (or mark as skipped)
     count_family_eff = args.count_family
     count_select_diag = None
-    if args.count_family == "auto":
-        cf, diag = _auto_select_count_family(x_copynumber)
-        count_family_eff = cf
-        count_select_diag = diag
-        if getattr(args, "verbose", False):
-            print(f"[{args.orthogroup_id}] auto count-family -> {cf} (mu={diag.get('mu'):.3f}, var={diag.get('var'):.3f}, p0={diag.get('p0_obs'):.3f})")
-        results["count_model_selection"] = {
-            "strategy": "auto",
-            "selected": count_family_eff,
-            **({k: v for k, v in diag.items()} if isinstance(diag, dict) else {}),
-        }
+    if not getattr(args, "run_count_models", True):
+        results["count_model_selection"] = {"strategy": "skipped", "selected": None, "reason": "run-count-models disabled"}
     else:
-        results["count_model_selection"] = {"strategy": "fixed", "selected": count_family_eff}
+        if args.count_family == "auto":
+            cf, diag = _auto_select_count_family(x_copynumber)
+            count_family_eff = cf
+            count_select_diag = diag
+            if getattr(args, "verbose", False):
+                print(f"[{args.orthogroup_id}] auto count-family -> {cf} (mu={diag.get('mu'):.3f}, var={diag.get('var'):.3f}, p0={diag.get('p0_obs'):.3f})")
+            results["count_model_selection"] = {
+                "strategy": "auto",
+                "selected": count_family_eff,
+                **({k: v for k, v in diag.items()} if isinstance(diag, dict) else {}),
+            }
+        else:
+            results["count_model_selection"] = {"strategy": "fixed", "selected": count_family_eff}
 
     # Derive deterministic per-OG RNG seeds
     def _mix_seed(base: int, salt: int) -> int:
@@ -1570,6 +1637,8 @@ def main():
             pass
 
     try:
+        if not getattr(args, "run_count_models", True):
+            raise RuntimeError("SKIP_COUNTS")
         if count_family_eff == "poisson":
             count_model = gene_model_poisson
             count_sites = ["intercept", "beta_pheno", "phylo_var"]
@@ -1654,10 +1723,13 @@ def main():
             except Exception:
                 pass
     except Exception as e:
-        import traceback as _tb
-        print(f"[{args.orthogroup_id}] CN enrichment error: {e}", file=sys.stderr)
-        _tb.print_exc(file=sys.stderr)
-        results["cn_enrichment_error"] = str(e)
+        if str(e) == "SKIP_COUNTS":
+            results["cn_enrichment_error"] = "skipped (run-count-models disabled)"
+        else:
+            import traceback as _tb
+            print(f"[{args.orthogroup_id}] CN enrichment error: {e}", file=sys.stderr)
+            _tb.print_exc(file=sys.stderr)
+            results["cn_enrichment_error"] = str(e)
     else:
         # Posterior predictive checks for copy-number model: mean and variance PPC
         try:
@@ -1717,7 +1789,7 @@ def main():
     if pres_rank or copy_rank:
         results["ranking"] = {"presence": pres_rank, "copynumber": copy_rank, "best": best_rank}
 
-    if x_duplications is not None and int(jnp.sum(x_duplications)) > 0:
+    if getattr(args, "run_count_models", True) and x_duplications is not None and int(jnp.sum(x_duplications)) > 0:
         try:
             # For reconciliation-derived counts, mirror the selected family where sensible.
             cf_recon = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
@@ -1759,7 +1831,7 @@ def main():
         except Exception as e:
             results["dup_enrichment_error"] = str(e)
 
-    if x_losses is not None and int(jnp.sum(x_losses)) > 0:
+    if getattr(args, "run_count_models", True) and x_losses is not None and int(jnp.sum(x_losses)) > 0:
         try:
             cf_recon = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
             count_model = gene_model_nb if cf_recon == "nb" else gene_model_poisson
@@ -1956,7 +2028,8 @@ def main():
             # Prepare per-block buckets for sensitivity analysis
             if perm_scheme == "clade" and 'block_map' in locals() and block_map:
                 results["canary_null"]["presence_by_blocks"] = {str(k): [] for k in block_map.keys()}
-                results["canary_null"]["copynumber_by_blocks"] = {str(k): [] for k in block_map.keys()}
+                if getattr(args, "run_count_models", True):
+                    results["canary_null"]["copynumber_by_blocks"] = {str(k): [] for k in block_map.keys()}
 
             import gc as _gc
             for rep in range(int(args.canary_repeats)):
@@ -2038,58 +2111,59 @@ def main():
                         pass
 
                 # Copy number ~ permuted phenotype
-                try:
-                    cf_canary = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
-                    count_model = gene_model_nb if cf_canary == "nb" else gene_model_poisson
-                    sites = ["beta_pheno"] + (["overdisp_alpha"] if cf_canary == "nb" else [])
-                    post_c, _, conv_c = run_svi(
-                        count_model,
-                        x_copynumber,
-                        y_perm.astype(jnp.float32),
-                        L_P,
-                        args.mvn_jitter,
-                        {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
-                        num_steps=max(400, int(args.svi_steps // 2)),
-                        step_size=args.svi_step_size,
-                        posterior_samples=max(200, int(args.posterior_samples // 2)),
-                        enable_early_stop=False,
-                        window=args.svi_early_window,
-                        tol=args.svi_early_tol,
-                        min_steps=args.svi_min_steps,
-                        grad_clip_norm=args.grad_clip_norm,
-                        return_sites=sites,
-                        rng_key_init=random.PRNGKey(_mix_seed(seed_base, 300 + rep)),
-                        rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 400 + rep)),
-                        vi_guide=args.vi_guide_counts,
-                        model_family=cf_canary,
-                        likelihood_power=args.likelihood_power,
-                        elbo_name=args.elbo,
-                        elbo_alpha=args.elbo_alpha,
-                    )
-                    bc = jnp.asarray(post_c["beta_pheno"]).reshape(-1)
-                    mean_bc = float(jnp.mean(bc)); sd_bc = float(jnp.std(bc))
-                    gt = float(jnp.sum(bc > 0)); lt = float(jnp.sum(bc < 0)); eq = float(bc.size - gt - lt)
-                    denom = float(bc.size + 1.0)
-                    pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
-                    pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
-                    res_block2 = {
-                        "bayes_two_sided": float(2 * min(pr_gt0, pr_lt0)),
-                        "stat_abs_beta": abs(mean_bc),
-                        "stat_z_beta": (abs(mean_bc) / max(sd_bc, 1e-8)),
-                    }
-                    results["canary_null"]["copynumber"].append(res_block2)
-                    if perm_scheme == "clade" and 'block_map' in locals() and block_map:
+                if getattr(args, "run_count_models", True):
+                    try:
+                        cf_canary = count_family_eff if count_family_eff in ("poisson", "nb") else "nb"
+                        count_model = gene_model_nb if cf_canary == "nb" else gene_model_poisson
+                        sites = ["beta_pheno"] + (["overdisp_alpha"] if cf_canary == "nb" else [])
+                        post_c, _, conv_c = run_svi(
+                            count_model,
+                            x_copynumber,
+                            y_perm.astype(jnp.float32),
+                            L_P,
+                            args.mvn_jitter,
+                            {"type": ("gaussian" if args.beta_prior == "gaussian" else args.beta_prior), "sd": float(args.beta_prior_sd)},
+                            num_steps=max(400, int(args.svi_steps // 2)),
+                            step_size=args.svi_step_size,
+                            posterior_samples=max(200, int(args.posterior_samples // 2)),
+                            enable_early_stop=False,
+                            window=args.svi_early_window,
+                            tol=args.svi_early_tol,
+                            min_steps=args.svi_min_steps,
+                            grad_clip_norm=args.grad_clip_norm,
+                            return_sites=sites,
+                            rng_key_init=random.PRNGKey(_mix_seed(seed_base, 300 + rep)),
+                            rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 400 + rep)),
+                            vi_guide=args.vi_guide_counts,
+                            model_family=cf_canary,
+                            likelihood_power=args.likelihood_power,
+                            elbo_name=args.elbo,
+                            elbo_alpha=args.elbo_alpha,
+                        )
+                        bc = jnp.asarray(post_c["beta_pheno"]).reshape(-1)
+                        mean_bc = float(jnp.mean(bc)); sd_bc = float(jnp.std(bc))
+                        gt = float(jnp.sum(bc > 0)); lt = float(jnp.sum(bc < 0)); eq = float(bc.size - gt - lt)
+                        denom = float(bc.size + 1.0)
+                        pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
+                        pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
+                        res_block2 = {
+                            "bayes_two_sided": float(2 * min(pr_gt0, pr_lt0)),
+                            "stat_abs_beta": abs(mean_bc),
+                            "stat_z_beta": (abs(mean_bc) / max(sd_bc, 1e-8)),
+                        }
+                        results["canary_null"]["copynumber"].append(res_block2)
+                        if perm_scheme == "clade" and 'block_map' in locals() and block_map:
+                            try:
+                                results["canary_null"]["copynumber_by_blocks"][str(_curr_blocks)].append(res_block2)
+                            except Exception:
+                                pass
+                    except Exception:
+                        results["canary_null"]["copynumber"].append({"error": "perm copy fit failed"})
+                    finally:
                         try:
-                            results["canary_null"]["copynumber_by_blocks"][str(_curr_blocks)].append(res_block2)
+                            del post_c
                         except Exception:
                             pass
-                except Exception:
-                    results["canary_null"]["copynumber"].append({"error": "perm copy fit failed"})
-                finally:
-                    try:
-                        del post_c
-                    except Exception:
-                        pass
                 # Periodically clear JAX executable caches to release host memory
                 if (rep + 1) % 10 == 0:
                     try:
@@ -2708,6 +2782,10 @@ def main():
                                     node_test_result["clade_or_point"] = float(np.exp(res["beta_mean"]))
                                     node_test_result["clade_or_ci_low"], node_test_result["clade_or_ci_high"] = res["or_ci"]
                                     node_test_result["clade_phylo_var"] = res["phylo_var_mean"]
+                                    if "beta_sd" in res:
+                                        node_test_result["clade_beta_sd"] = float(res["beta_sd"])
+                                    if "stat_z_beta" in res:
+                                        node_test_result["clade_z_beta"] = float(res["stat_z_beta"])
                                     pr_gt0 = float(res.get("pr_gt0")) if "pr_gt0" in res else 0.5
                                     pr_lt0 = float(res.get("pr_lt0")) if "pr_lt0" in res else 1.0 - pr_gt0
                                     node_test_result["clade_post_pr_gt0"] = pr_gt0
@@ -2770,6 +2848,7 @@ def main():
                     sel = rng_np.choice(len(candidates), size=sample_size, replace=False)
                     sel_masks = [candidates[i]["mask"] for i in sel]
                     canary_pvals: list[float] = []
+                    canary_zbeta: list[float] = []
                     repeats = int(args.node_canary_permutes)
                     node_steps = max(200, int((args.node_svi_steps or args.svi_steps) // 2))
                     node_samples = max(200, int((args.node_posterior_samples or args.posterior_samples) // 2))
@@ -2797,12 +2876,21 @@ def main():
                                     rng_key_init=random.PRNGKey(_mix_seed(seed_base, 10000 + rep * 131 + j)),
                                     rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 20000 + rep * 137 + j)),
                                 )
-                                pr_gt0, pr_lt0 = _smoothed_tail_probs(posterior_node["beta_gene"])
+                                b = jnp.asarray(posterior_node["beta_gene"]).reshape(-1)
+                                pr_gt0, pr_lt0 = _smoothed_tail_probs(b)
                                 canary_pvals.append(float(2 * min(pr_gt0, pr_lt0)))
+                                try:
+                                    m = float(jnp.mean(b)); s = float(jnp.std(b))
+                                    canary_zbeta.append(float(abs(m) / max(s, 1e-8)))
+                                except Exception:
+                                    pass
                             except Exception:
                                 continue
                     if canary_pvals:
-                        results["node_canary_null"] = {"pvals": canary_pvals, "repeats": repeats, "sampled_nodes": sample_size}
+                        payload = {"pvals": canary_pvals, "repeats": repeats, "sampled_nodes": sample_size}
+                        if canary_zbeta:
+                            payload["zbeta"] = canary_zbeta
+                        results["node_canary_null"] = payload
             except Exception:
                 pass
 

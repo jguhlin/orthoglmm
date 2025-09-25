@@ -222,6 +222,22 @@ def lambda_gc(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _iso_eval(z: float, mapping: tuple[list[float], list[float]] | None) -> float | None:
+    if mapping is None:
+        return None
+    xs, ys = mapping
+    if not xs:
+        return None
+    # Step function: p at last x <= z
+    p = ys[0]
+    for xi, yi in zip(xs, ys):
+        if z >= xi:
+            p = yi
+        else:
+            break
+    return float(p)
+
+
 def main():
     p = argparse.ArgumentParser(description="Concatenate orthoglmm JSON results into tidy CSVs",
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -229,6 +245,7 @@ def main():
     p.add_argument("--summary_csv", default="summary_main_tests.csv", help="Output CSV for main tests")
     p.add_argument("--nodes_csv", default="summary_node_tests.csv", help="Output CSV for node tests")
     p.add_argument("--metrics_csv", default="summary_metrics.csv", help="Output CSV for QC metrics (lambda GC)")
+    p.add_argument("--node_calibrator", default=None, help="Optional JSON calibrator with a 'node' z->p mapping")
     args = p.parse_args()
 
     files = [Path(x) for x in glob.glob(args.results_glob)]
@@ -326,7 +343,7 @@ def main():
                 qv[order] = np.clip(q, 0, 1)
                 nodes_df["q_storey"] = qv
 
-            # Approximate SE/z for nodes from CIs; ABF via Wakefield formula
+            # Approximate SE/z for nodes from CIs (fallback when clade_z_beta missing); ABF via Wakefield formula
             try:
                 se_node = (nodes_df["clade_ci_high"] - nodes_df["clade_ci_low"]) / (2 * 1.96)
                 z_node = nodes_df["clade_effect"] / se_node.replace(0, np.nan)
@@ -337,6 +354,42 @@ def main():
                 r = V / (V + W)
                 # log10 ABF = 0.5*log10(r) + 0.5*log10(e) * (z^2 * (1-r))
                 nodes_df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_node ** 2 * (1 - r))
+            except Exception:
+                pass
+
+            # Apply isotonic node calibrator if provided
+            try:
+                if args.node_calibrator and os.path.exists(args.node_calibrator):
+                    with open(args.node_calibrator, "r") as fh:
+                        cal = json.load(fh)
+                    node_map = cal.get("node") or {}
+                    xs = list(map(float, node_map.get("z", []) or []))
+                    ys = list(map(float, node_map.get("p", []) or []))
+                    mapping = (xs, ys) if xs and ys and len(xs) == len(ys) else None
+                    # Prefer pipeline-provided clade_z_beta; fallback to |effect|/SE
+                    def _row_p(row):
+                        z = row.get("clade_z_beta")
+                        if z is None or not np.isfinite(z):
+                            try:
+                                z = abs(float(row.get("clade_effect"))) / max(float((row.get("clade_ci_high") - row.get("clade_ci_low")) / (2 * 1.96)), 1e-8)
+                            except Exception:
+                                z = None
+                        if z is None or not np.isfinite(z):
+                            return np.nan
+                        val = _iso_eval(float(z), mapping)
+                        return val if val is not None else np.nan
+                    if mapping is not None:
+                        nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(_row_p, axis=1)
+                        # FDR on calibrated p
+                        p_emp = nodes_df["clade_p_calibrated_iso"].astype(float).fillna(1.0).values
+                        order = np.argsort(p_emp)
+                        ranked = p_emp[order]
+                        m = len(ranked)
+                        adj = ranked * m / (np.arange(1, m + 1))
+                        adj = np.minimum.accumulate(adj[::-1])[::-1]
+                        fdr_emp = np.empty_like(adj)
+                        fdr_emp[order] = np.clip(adj, 0, 1)
+                        nodes_df["iso_fdr_bh"] = fdr_emp
             except Exception:
                 pass
 
@@ -393,6 +446,21 @@ def main():
     if not main_df.empty:
         lambda_df = lambda_gc(main_df)
         lambda_df.to_csv(args.metrics_csv, index=False)
+        # Also compute a nodes lambda if available
+        try:
+            if node_rows:
+                # Use z_wald if available, else approximate from clade_z_beta
+                z = None
+                if "z_wald" in nodes_df.columns:
+                    z = nodes_df["z_wald"].dropna().astype(float).values
+                if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
+                    z = nodes_df["clade_z_beta"].dropna().astype(float).values
+                if z is not None and z.size > 0:
+                    lam_nodes = float(np.median(z ** 2) / 0.456)
+                    extra = pd.DataFrame([{ "test": "node_tests", "lambda_gc": lam_nodes, "n": int(len(z)) }])
+                    pd.concat([lambda_df, extra], ignore_index=True).to_csv(args.metrics_csv, index=False)
+        except Exception:
+            pass
 
         # Overdispersion summary (NB fits only) by test
         try:
