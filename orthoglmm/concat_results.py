@@ -49,6 +49,11 @@ def summarize_main_tests(rec: dict) -> list[dict]:
             row["post_pr_gt0"] = d.get("post_pr_gt0")
             row["post_pr_lt0"] = d.get("post_pr_lt0")
             row["bayes_p"] = d.get("bayes_two_sided")
+            # Optional calibrated p from isotonic mapping (when --calibration-file was used)
+            row["p_calibrated_iso"] = d.get("p_calibrated_isotonic")
+            row["p_calibrated_iso_refined"] = d.get("p_calibrated_isotonic_refined")
+            # Optional z-like test statistic used for calibration (for troubleshooting)
+            row["z_beta"] = d.get("stat_z_beta")
             # Optional: overdispersion alpha (NB only)
             if fam == "nb":
                 row["overdisp_alpha_mean"] = d.get("overdisp_alpha_mean")
@@ -188,6 +193,24 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
             df.loc[idx, "fdr_bayes"] = fdrb
             # Storey q-values on bayes_p
             df.loc[idx, "q_bayes_storey"] = _storey_qvals(pvals)
+
+    # Calibrated isotonic p-value FDR (if available)
+    if "p_calibrated_iso" in df.columns:
+        for test_name, sub in df.groupby("test"):
+            idx = sub.index
+            pvals = sub["p_calibrated_iso"].values
+            if np.all(np.isnan(pvals)):
+                continue
+            pvals = np.where(np.isnan(pvals), 1.0, pvals)
+            order = np.argsort(pvals)
+            ranked = pvals[order]
+            n = len(ranked)
+            adj = ranked * n / (np.arange(1, n + 1))
+            adj = np.minimum.accumulate(adj[::-1])[::-1]
+            fdrb = np.empty_like(adj)
+            fdrb[order] = np.clip(adj, 0, 1)
+            df.loc[idx, "iso_fdr_bh"] = fdrb
+            df.loc[idx, "iso_q_storey"] = _storey_qvals(pvals)
 
     # If we have rank_two_sided, also compute BH-FDR on that
     if "rank_two_sided" in df.columns:

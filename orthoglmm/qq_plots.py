@@ -64,6 +64,10 @@ def main() -> None:
         if "p_empirical" in sub.columns and sub["p_empirical"].notna().any():
             x, y = _qq_data(sub["p_empirical"].astype(float).values)
             _save_plot(x, y, f"QQ – {label} (empirical perm)", outdir / f"qq_{label}_emp.png")
+        # Calibrated isotonic p (if provided by pipeline/concat)
+        if "p_calibrated_iso" in sub.columns and sub["p_calibrated_iso"].notna().any():
+            x, y = _qq_data(sub["p_calibrated_iso"].astype(float).values)
+            _save_plot(x, y, f"QQ – {label} (calibrated iso)", outdir / f"qq_{label}_iso.png")
 
     # Node-level (optional)
     if args.nodes_csv and os.path.exists(args.nodes_csv):
@@ -74,6 +78,9 @@ def main() -> None:
         if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
             x, y = _qq_data(nd["clade_p_empirical"].astype(float).values)
             _save_plot(x, y, "QQ – nodes (empirical perm)", outdir / "qq_nodes_emp.png")
+        if "clade_p_calibrated_iso" in nd.columns and nd["clade_p_calibrated_iso"].notna().any():
+            x, y = _qq_data(nd["clade_p_calibrated_iso"].astype(float).values)
+            _save_plot(x, y, "QQ – nodes (calibrated iso)", outdir / "qq_nodes_iso.png")
 
     print("QQ outputs written to:")
     for fn in sorted(outdir.glob("qq_*.png")):
@@ -82,4 +89,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
