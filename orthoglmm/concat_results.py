@@ -198,7 +198,7 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     if "p_calibrated_iso" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
-            pvals = sub["p_calibrated_iso"].values
+            pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
             if np.all(np.isnan(pvals)):
                 continue
             pvals = np.where(np.isnan(pvals), 1.0, pvals)
