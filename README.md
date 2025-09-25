@@ -251,15 +251,15 @@ pixi run python orthoglmm/pipeline.py \
 
 For production runs we avoid per‑OG permutations by calibrating a z‑statistic to p via an isotonic map built from a null suite. This yields stable, monotone p‑values without rerunning canaries.
 
-1) Build the calibrator from a null suite (recommended: parametric canaries, ≥30 OGs × 100 repeats):
+1) Build the calibrator from a null suite (recommended: parametric canaries, ≥30 OGs × 100–1000 repeats):
 
 ```
 # Option A: use the helper script to run a null + build + report
 bash null_test.sh
 
-# Option B: build from an existing null directory
+# Option B: build from one or more existing null directories (combine runs)
 pixi run python analysis/build_isotonic_calibrator.py \
-  --null-dir null_suite \
+  --null-dir null_suite --null-dir null_suite_extra \
   --out calibrator_zbeta.json
 ```
 
