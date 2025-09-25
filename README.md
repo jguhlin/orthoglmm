@@ -247,17 +247,57 @@ pixi run python orthoglmm/pipeline.py \
   --phenotype_column Eusocial
 ```
 
-### Unified Tools
-Run ancillary analyses via a single entry point:
+### Calibrated p-values (isotonic mapping)
+
+For production runs we avoid per‑OG permutations by calibrating a z‑statistic to p via an isotonic map built from a null suite. This yields stable, monotone p‑values without rerunning canaries.
+
+1) Build the calibrator from a null suite (recommended: parametric canaries, ≥30 OGs × 100 repeats):
 
 ```
-# Evaluate uniformity of null-suite p-values
-pixi run python -m orthoglmm.tools evaluate-null --summary null_suite_results/null_suite_summary.csv
+# Option A: use the helper script to run a null + build + report
+bash null_test.sh
 
-# Build isotonic z_beta -> p calibrator
-pixi run python -m orthoglmm.tools build-calibrator --null-dir null_suite --out calibrator_zbeta.json
+# Option B: build from an existing null directory
+pixi run python analysis/build_isotonic_calibrator.py \
+  --null-dir null_suite \
+  --out calibrator_zbeta.json
+```
 
-# Summarize a single OG JSON
+2) Use the calibrator in pipeline runs (adds p_calibrated_isotonic to JSON):
+
+```
+pixi run python orthoglmm/pipeline.py ... --calibration-file calibrator_zbeta.json
+```
+
+3) Aggregate and compute FDR on calibrated p (even if pipeline didn’t add it):
+
+```
+pixi run python orthoglmm/concat_results.py \
+  --results_glob 'results/OG*.json' \
+  --summary_csv results/summary_main_tests.csv \
+  --nodes_csv results/summary_node_tests.csv \
+  --metrics_csv results/summary_metrics.csv \
+  --calibrator calibrator_zbeta.json
+```
+
+4) QQ plots (now include λGC in titles and ‘calibrated iso’ curves):
+
+```
+pixi run python -m orthoglmm.qq_plots \
+  --summary_csv results/summary_main_tests.csv \
+  --nodes_csv results/summary_node_tests.csv \
+  --outdir results/qq_plots
+```
+
+When to rebuild calibrator_zbeta.json
+- Any material change to inference that affects the null distribution:
+  - Priors (e.g., beta prior scale, variance priors), guides (meanfield vs low‑rank), or likelihood tempering (--likelihood-power)
+  - Large changes to SVI budget (steps/samples) or model family defaults
+  - Species set or covariance/relatedness matrix changes
+  - Switching null permutation scheme (iid/clade/param) for the null suite
+- Otherwise, you can reuse the same calibrator across batches.
+
+The calibrator file is small and checked into the repo as calibrator_zbeta.json for convenience. If you update it, commit the new version and re‑run concat_results + qq_plots to refresh calibrated outputs.
 pixi run python -m orthoglmm.tools summarize-og OG0002328.json --markdown
 ```
 

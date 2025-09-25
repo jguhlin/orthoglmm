@@ -269,6 +269,7 @@ def main():
     p.add_argument("--nodes_csv", default="summary_node_tests.csv", help="Output CSV for node tests")
     p.add_argument("--metrics_csv", default="summary_metrics.csv", help="Output CSV for QC metrics (lambda GC)")
     p.add_argument("--node_calibrator", default=None, help="Optional JSON calibrator with a 'node' z->p mapping")
+    p.add_argument("--calibrator", default=None, help="Optional calibrator_zbeta.json to map main-test z to calibrated p (presence/copynumber)")
     args = p.parse_args()
 
     files = [Path(x) for x in glob.glob(args.results_glob)]
@@ -319,6 +320,64 @@ def main():
             pass
 
         main_df = add_inference_stats(main_df)
+
+        # Apply isotonic calibrator to main tests if provided (presence/copynumber)
+        try:
+            if args.calibrator and os.path.exists(args.calibrator):
+                with open(args.calibrator, 'r') as fh:
+                    cal = json.load(fh)
+                pres = cal.get('presence') or {}
+                copy = cal.get('copynumber') or {}
+                px = list(map(float, pres.get('z', []) or [])); py = list(map(float, pres.get('p', []) or []))
+                cx = list(map(float, copy.get('z', []) or [])); cy = list(map(float, copy.get('p', []) or []))
+                def _iso_eval(z, xs, ys):
+                    try:
+                        z = float(z)
+                    except Exception:
+                        return math.nan
+                    if not xs or not math.isfinite(z):
+                        return math.nan
+                    pval = ys[0]
+                    for xi, yi in zip(xs, ys):
+                        if z >= xi:
+                            pval = yi
+                        else:
+                            break
+                    return float(pval)
+                # If p_calibrated_iso missing or has NaN, fill from mapping
+                if 'p_calibrated_iso' not in main_df.columns:
+                    main_df['p_calibrated_iso'] = math.nan
+                # Prefer z_beta if present, else use |z| from Wald
+                zcol = 'z_beta' if 'z_beta' in main_df.columns else ('z' if 'z' in main_df.columns else None)
+                if zcol is not None:
+                    for test_name, xs, ys in [
+                        ('gene_presence_enrichment', px, py),
+                        ('gene_copynumber_enrichment', cx, cy),
+                    ]:
+                        mask = (main_df['test'] == test_name)
+                        zvals = main_df.loc[mask, zcol].abs().astype(float)
+                        filled = [ _iso_eval(z, xs, ys) for z in zvals ]
+                        # only overwrite where missing
+                        cur = main_df.loc[mask, 'p_calibrated_iso']
+                        main_df.loc[mask, 'p_calibrated_iso'] = [ c if (isinstance(c,float) and math.isfinite(c)) else f for c,f in zip(cur, filled) ]
+                # FDR on calibrated p per test
+                if 'p_calibrated_iso' in main_df.columns:
+                    for test_name, sub in main_df.groupby('test'):
+                        idx = sub.index
+                        pvals = sub['p_calibrated_iso'].values
+                        if np.all(np.isnan(pvals)):
+                            continue
+                        pvals = np.where(np.isnan(pvals), 1.0, pvals)
+                        order = np.argsort(pvals)
+                        ranked = pvals[order]
+                        n = len(ranked)
+                        adj = ranked * n / (np.arange(1, n + 1))
+                        adj = np.minimum.accumulate(adj[::-1])[::-1]
+                        fdrb = np.empty_like(adj)
+                        fdrb[order] = np.clip(adj, 0, 1)
+                        main_df.loc[idx, 'iso_fdr_bh'] = fdrb
+        except Exception:
+            pass
         # Gate calling: require Bayesian two-sided < 0.05 and empirical perm p < 0.1
         try:
             bayes_ok = (main_df.get("bayes_p").astype(float) < 0.05)

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from scipy.stats import norm
 import pandas as pd
 
 
@@ -20,6 +21,19 @@ def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     m = p_sorted.size
     exp = (np.arange(1, m + 1) - 0.5) / m
     return -np.log10(exp), -np.log10(p_sorted)
+
+
+def _lambda_gc_from_p(pvals: np.ndarray) -> float | None:
+    p = np.asarray(pvals, dtype=float)
+    p = p[np.isfinite(p)]
+    p = p[(p > 0) & (p < 1)]
+    if p.size == 0:
+        return None
+    # Two-sided p to chi2 with 1 df via z = Phi^{-1}(1 - p/2)
+    z = norm.isf(p / 2.0)
+    chi2 = z * z
+    lam = float(np.median(chi2) / 0.456)
+    return lam
 
 
 def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
@@ -58,29 +72,47 @@ def main() -> None:
         sub = df[df["test"] == test_key].copy()
         # Bayesian p
         if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
-            x, y = _qq_data(sub["bayes_p"].astype(float).values)
-            _save_plot(x, y, f"QQ – {label} (Bayesian two-sided)", outdir / f"qq_{label}_bayes.png")
+            p = sub["bayes_p"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = f"QQ – {label} (Bayesian two-sided)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
         # Empirical p
         if "p_empirical" in sub.columns and sub["p_empirical"].notna().any():
-            x, y = _qq_data(sub["p_empirical"].astype(float).values)
-            _save_plot(x, y, f"QQ – {label} (empirical perm)", outdir / f"qq_{label}_emp.png")
+            p = sub["p_empirical"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = f"QQ – {label} (empirical perm)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
         # Calibrated isotonic p (if provided by pipeline/concat)
         if "p_calibrated_iso" in sub.columns and sub["p_calibrated_iso"].notna().any():
-            x, y = _qq_data(sub["p_calibrated_iso"].astype(float).values)
-            _save_plot(x, y, f"QQ – {label} (calibrated iso)", outdir / f"qq_{label}_iso.png")
+            p = sub["p_calibrated_iso"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = f"QQ – {label} (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_iso.png")
 
     # Node-level (optional)
     if args.nodes_csv and os.path.exists(args.nodes_csv):
         nd = pd.read_csv(args.nodes_csv)
         if "clade_bayes_p" in nd.columns and nd["clade_bayes_p"].notna().any():
-            x, y = _qq_data(nd["clade_bayes_p"].astype(float).values)
-            _save_plot(x, y, "QQ – nodes (Bayesian two-sided)", outdir / "qq_nodes_bayes.png")
+            p = nd["clade_bayes_p"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = "QQ – nodes (Bayesian two-sided)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / "qq_nodes_bayes.png")
         if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
-            x, y = _qq_data(nd["clade_p_empirical"].astype(float).values)
-            _save_plot(x, y, "QQ – nodes (empirical perm)", outdir / "qq_nodes_emp.png")
+            p = nd["clade_p_empirical"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = "QQ – nodes (empirical perm)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / "qq_nodes_emp.png")
         if "clade_p_calibrated_iso" in nd.columns and nd["clade_p_calibrated_iso"].notna().any():
-            x, y = _qq_data(nd["clade_p_calibrated_iso"].astype(float).values)
-            _save_plot(x, y, "QQ – nodes (calibrated iso)", outdir / "qq_nodes_iso.png")
+            p = nd["clade_p_calibrated_iso"].astype(float).values
+            x, y = _qq_data(p)
+            lam = _lambda_gc_from_p(p)
+            ttl = "QQ – nodes (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
 
     print("QQ outputs written to:")
     for fn in sorted(outdir.glob("qq_*.png")):
