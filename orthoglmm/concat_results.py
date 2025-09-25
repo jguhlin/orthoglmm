@@ -150,7 +150,7 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     # Benjamini-Hochberg FDR per test type
     for test_name, sub in df.groupby("test"):
         idx = sub.index
-        pvals = sub["pval"].values
+        pvals = pd.to_numeric(sub["pval"], errors="coerce").values
         order = np.argsort(pvals)
         ranked = pvals[order]
         n = len(ranked)
@@ -179,7 +179,7 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     if "bayes_p" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
-            pvals = sub["bayes_p"].values
+            pvals = pd.to_numeric(sub["bayes_p"], errors="coerce").values
             if np.all(np.isnan(pvals)):
                 continue
             pvals = np.where(np.isnan(pvals), 1.0, pvals)
@@ -216,7 +216,7 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     if "rank_two_sided" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
-            pvals = sub["rank_two_sided"].values
+            pvals = pd.to_numeric(sub["rank_two_sided"], errors="coerce").values
             if np.all(np.isnan(pvals)):
                 continue
             pvals = np.where(np.isnan(pvals), 1.0, pvals)
@@ -364,7 +364,7 @@ def main():
                 if 'p_calibrated_iso' in main_df.columns:
                     for test_name, sub in main_df.groupby('test'):
                         idx = sub.index
-                        pvals = sub['p_calibrated_iso'].values
+                        pvals = pd.to_numeric(sub['p_calibrated_iso'], errors='coerce').values
                         if np.all(np.isnan(pvals)):
                             continue
                         pvals = np.where(np.isnan(pvals), 1.0, pvals)
