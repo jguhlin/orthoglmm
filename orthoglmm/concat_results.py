@@ -130,23 +130,44 @@ def summarize_node_tests(rec: dict) -> list[dict]:
 
 
 def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
-    # Approximate SE from 95% CI, then Wald z and p-values
+    # Approximate SE from 95% CI if available, then Wald z/p
     df = df.copy()
-    se = (df["ci_high"] - df["ci_low"]) / (2 * 1.96)
-    df["z"] = df["effect"] / se.replace(0, np.nan)
-    # two-sided p using erf via vectorization: p = 2*(1 - Phi(|z|))
-    zabs = df["z"].abs().astype(float)
-    erf_vec = np.vectorize(math.erf)
-    df["pval"] = 2 * (1 - 0.5 * (1 + erf_vec(zabs / math.sqrt(2))))
+    z_from_ci = None
+    if {"ci_high", "ci_low", "effect"}.issubset(df.columns):
+        se = (df["ci_high"] - df["ci_low"]) / (2 * 1.96)
+        z_ci = df["effect"] / se.replace(0, np.nan)
+        z_from_ci = z_ci
+        if "z" not in df.columns:
+            df["z"] = z_ci
+        erf_vec = np.vectorize(math.erf)
+        zabs = z_ci.abs().astype(float)
+        p_ci = 2 * (1 - 0.5 * (1 + erf_vec(zabs / math.sqrt(2))))
+    else:
+        p_ci = None
+
+    # Choose raw p-value source
+    if "p_value" in df.columns:
+        df["pval"] = pd.to_numeric(df["p_value"], errors="coerce")
+    elif "wald_p" in df.columns:
+        df["pval"] = pd.to_numeric(df["wald_p"], errors="coerce")
+    elif p_ci is not None:
+        df["pval"] = p_ci
+    else:
+        df["pval"] = np.nan
 
     # Wakefield ABF for main tests where prior sd=2.0 (matches pipeline priors on slopes)
-    try:
-        W = 2.0 ** 2
-        V = se ** 2
-        r = V / (V + W)
-        df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (df["z"] ** 2 * (1 - r))
-    except Exception:
-        pass
+    if {"ci_high", "ci_low", "effect"}.issubset(df.columns):
+        try:
+            se = (df["ci_high"] - df["ci_low"]) / (2 * 1.96)
+            W = 2.0 ** 2
+            V = se ** 2
+            r = V / (V + W)
+            z_for_abf = df["z"] if "z" in df.columns else z_from_ci
+            if z_for_abf is None:
+                z_for_abf = pd.Series(np.nan, index=df.index)
+            df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_for_abf ** 2 * (1 - r))
+        except Exception:
+            pass
     # Benjamini-Hochberg FDR per test type
     for test_name, sub in df.groupby("test"):
         idx = sub.index

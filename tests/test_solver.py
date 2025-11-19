@@ -1,0 +1,78 @@
+import numpy as np
+
+from orthoglmm.solver import SolverOptions, fit_glmm_laplace, simple_smoke_test
+
+
+def test_simple_smoke_runs_and_produces_finite_stats():
+    res = simple_smoke_test()
+    for fam, out in res.items():
+        assert np.isfinite(out.beta), f"beta not finite for {fam}"
+        assert np.isfinite(out.z_beta), f"z not finite for {fam}"
+        assert out.hessian_ok, f"hessian failed for {fam}"
+
+
+def test_fit_glmm_laplace_converges_on_easy_logistic():
+    rng = np.random.default_rng(123)
+    n = 40
+    x = rng.standard_normal(n)
+    eta = 2.5 * x
+    p = 1.0 / (1.0 + np.exp(-eta))
+    y = rng.binomial(1, p)
+    L = np.eye(n)
+    opts = SolverOptions(maxiter=8, grad_tol=0.2, tol=5e-3, use_newton=False)
+    res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
+    assert abs(res.beta) > 1.0
+    assert res.max_grad < 1.0
+    assert np.isfinite(res.se_beta)
+
+
+def _gen_identity_case(family: str, n: int = 80, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n)
+    u = rng.normal(scale=0.05, size=n)
+    eta = 0.0 * x + u
+    if family == "bernoulli":
+        p = 1.0 / (1.0 + np.exp(-eta))
+        y = rng.binomial(1, p)
+    else:
+        rate = np.exp(eta)
+        y = rng.poisson(rate)
+    L = np.eye(n)
+    return x, y, L
+
+
+def _gen_separation_case(n: int = 60, seed: int = 1):
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n)
+    y = (x > 0).astype(int)  # perfect separation by sign
+    L = np.eye(n)
+    return x, y, L
+
+
+def test_identity_case_beta_near_zero():
+    opts = SolverOptions(maxiter=10, grad_tol=0.2, tol=5e-3, use_newton=False)
+    for fam in ("bernoulli", "poisson"):
+        x, y, L = _gen_identity_case(fam)
+        res = fit_glmm_laplace(x, y, L, family=fam, options=opts)
+        assert abs(res.beta) < 0.5
+        assert np.isfinite(res.se_beta)
+
+
+def test_perfect_separation_keeps_beta_finite():
+    x, y, L = _gen_separation_case()
+    opts = SolverOptions(maxiter=10, grad_tol=0.2, tol=5e-3, ridge_lambda=0.25, use_newton=False)
+    res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
+    assert np.isfinite(res.beta)
+    assert abs(res.beta) < 15.0  # ridge should keep it bounded
+
+
+def test_tiny_n_branch_returns_finite():
+    rng = np.random.default_rng(0)
+    n = 6
+    L = np.eye(n)
+    x = rng.integers(0, 2, size=n)
+    y = rng.integers(0, 2, size=n)
+    opts = SolverOptions(compact_if_neff_lt=10, ridge_lambda=0.5, maxiter=8, tol=5e-3, grad_tol=0.2, use_newton=False)
+    res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
+    assert np.isfinite(res.beta)
+    assert np.isfinite(res.z_beta)
