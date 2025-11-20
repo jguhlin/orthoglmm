@@ -62,6 +62,16 @@ def main() -> None:
     ap.add_argument("--summary_csv", default="summary_main_tests.csv", help="CSV from concat_results for main tests")
     ap.add_argument("--nodes_csv", default=None, help="Optional nodes CSV from concat_results for node tests")
     ap.add_argument("--outdir", default=".", help="Output directory for QQ images")
+    ap.add_argument(
+        "--null-dir",
+        default=None,
+        help="Optional directory with NULL_*.json (deterministic null suite) to plot null QQ curves.",
+    )
+    ap.add_argument(
+        "--null-calibrator",
+        default=None,
+        help="Optional calibrator_zbeta.json; when provided, also plot QQ for calibrated null p-values.",
+    )
     args = ap.parse_args()
 
     outdir = Path(args.outdir)
@@ -113,6 +123,64 @@ def main() -> None:
             lam = _lambda_gc_from_p(p)
             ttl = "QQ – nodes (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")
             _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
+
+    # Optional: QQ on deterministic null suite (presence)
+    if args.null_dir:
+        import json
+        from pathlib import Path as _P
+
+        ndir = _P(args.null_dir)
+        z_null: list[float] = []
+        for jf in ndir.glob("NULL_*.json"):
+            try:
+                obj = json.loads(jf.read_text())
+            except Exception:
+                continue
+            pres = obj.get("gene_presence_enrichment", {})
+            z = pres.get("stat_z_beta")
+            if z is not None:
+                try:
+                    z_null.append(float(z))
+                except Exception:
+                    continue
+        if z_null:
+            z_arr = np.asarray(z_null, dtype=float)
+            # Raw p-values from z
+            p_raw = 2.0 * (1.0 - norm.cdf(np.abs(z_arr)))
+            x, y = _qq_data(p_raw)
+            lam = _lambda_gc_from_p(p_raw)
+            ttl = "QQ – null presence (raw)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")
+
+            # Calibrated p-values from calibrator, if provided
+            if args.null_calibrator and os.path.exists(args.null_calibrator):
+                try:
+                    with open(args.null_calibrator, "r") as fh:
+                        cal = json.load(fh)
+                    pres_map = cal.get("presence") or {}
+                    xs = pres_map.get("z") or []
+                    ys = pres_map.get("p") or []
+                    xs = [float(v) for v in xs]
+                    ys = [float(v) for v in ys]
+
+                    def _eval_iso(zv: float) -> float:
+                        if not xs:
+                            return float("nan")
+                        p = ys[0]
+                        for xi, yi in zip(xs, ys):
+                            if zv >= xi:
+                                p = yi
+                            else:
+                                break
+                        return float(p)
+
+                    p_iso = np.array([_eval_iso(z) for z in z_arr], dtype=float)
+                    x2, y2 = _qq_data(p_iso)
+                    lam2 = _lambda_gc_from_p(p_iso)
+                    ttl2 = "QQ – null presence (calibrated iso)" + (f"; λGC={lam2:.3f}" if lam2 is not None else "")
+                    _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
+                except Exception:
+                    pass
 
     print("QQ outputs written to:")
     for fn in sorted(outdir.glob("qq_*.png")):
