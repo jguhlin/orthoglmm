@@ -24,8 +24,18 @@ def create_relatedness_matrix(species_tree_file: str, output_matrix_file: str, o
     print("Checking if tree is ultrametric...")
     distances = [leaf.distance_from_root() for leaf in tree.leaf_node_iter()]
     if not np.allclose(distances, distances[0]):
-        print("Tree is not ultrametric. Converting using NNLS.")
-        tree.ultrametrize_nnls()
+        if hasattr(tree, "ultrametrize_nnls"):
+            print("Tree is not ultrametric. Converting using NNLS (DendroPy >=4.5).")
+            tree.ultrametrize_nnls()
+        else:
+            print("Tree is not ultrametric and ultrametrize_nnls is unavailable. Applying tip-extension ultrametricization.")
+            tree.calc_node_root_distances()
+            max_dist = max(leaf.root_distance for leaf in tree.leaf_node_iter())
+            for leaf in tree.leaf_node_iter():
+                delta = max_dist - leaf.root_distance
+                edge_len = leaf.edge.length if leaf.edge.length is not None else 0.0
+                leaf.edge.length = edge_len + max(delta, 0.0)
+            tree.calc_node_root_distances()
     else:
         print("Tree is already ultrametric.")
 

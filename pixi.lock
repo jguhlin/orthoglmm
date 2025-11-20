@@ -1788,9 +1788,9 @@ packages:
 - pypi: ./
   name: orthoglmm
   version: 0.1.0
-  sha256: d085c64735d1cb76ecc8f73c141fb1bc02b0d5039d1c1f9f2830da2187f72a86
+  sha256: 814965513c1a19b4a374c0a8b7ef769184d380dcae81b85284875964e1677c35
   requires_dist:
-  - dendropy
+  - dendropy>=4.5
   - numpy
   - jax
   - jaxlib
