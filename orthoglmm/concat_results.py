@@ -9,12 +9,76 @@ import numpy as np
 import pandas as pd
 
 
-def load_json(path: Path) -> dict:
+def load_json(path: Path):
     try:
         with open(path) as f:
             return json.load(f)
     except Exception as e:
         return {"orthogroup_id": path.stem, "error": str(e)}
+
+
+def summarize_main_tests_deterministic(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Summarize deterministic ridge/GC JSON rows from run_solver_on_real_data.
+
+    Input is a list of flat records, each with keys like:
+      orthogroup_id, model, beta, se_beta, z_beta, p_value, sigma_phylo, n_eff, ...
+    We map:
+      model == 'presence'   -> gene_presence_enrichment
+      model == 'copynumber' -> gene_copynumber_enrichment
+      model == 'node'       -> node tests
+    """
+
+    main_rows: list[dict] = []
+    node_rows: list[dict] = []
+    for r in rows:
+        og = r.get("orthogroup_id")
+        model = r.get("model")
+        if not og or not model:
+            continue
+        if model in ("presence", "copynumber"):
+            test = "gene_presence_enrichment" if model == "presence" else "gene_copynumber_enrichment"
+            family = "bernoulli" if model == "presence" else "poisson"
+            beta = r.get("beta")
+            z = r.get("z_beta")
+            p = r.get("p_value", r.get("wald_p"))
+            row = {
+                "orthogroup_id": og,
+                "test": test,
+                "family": family,
+                "effect": beta,
+                "ci_low": np.nan,
+                "ci_high": np.nan,
+                "z": z,
+                "wald_p": p,
+                "p_value": p,
+                "sigma_phylo": r.get("sigma_phylo"),
+                "n_eff": r.get("n_eff"),
+                "method": r.get("method"),
+                "rho_blend": r.get("rho_blend"),
+                "rho_used": r.get("rho_used"),
+                "ridge_lambda": r.get("ridge_lambda"),
+            }
+            main_rows.append(row)
+        elif model == "node":
+            z = r.get("z_beta")
+            p = r.get("p_value", r.get("wald_p"))
+            node_rows.append(
+                {
+                    "orthogroup_id": og,
+                    "node_id": r.get("node_id"),
+                    "clade_effect": r.get("beta"),
+                    "clade_z_beta": z,
+                    "clade_wald_p": p,
+                    "n_in_clade": r.get("n_in_clade"),
+                    "n_total_subset": r.get("n_total_subset"),
+                    "score_diff_prop": r.get("score_diff_prop"),
+                    "method": r.get("method"),
+                }
+            )
+        else:
+            # error / other rows are ignored here
+            continue
+    return main_rows, node_rows
 
 
 def summarize_main_tests(rec: dict) -> list[dict]:
@@ -299,11 +363,26 @@ def main():
         return
 
     recs = [load_json(f) for f in files]
+
+    # Detect deterministic vs SVI JSON schema.
+    # - SVI: each rec is a dict with keys like "gene_presence_enrichment".
+    # - Deterministic: each rec is a list[dict] with "model" field.
+    is_det = isinstance(recs[0], list)
+
     main_rows: list[dict] = []
     node_rows: list[dict] = []
-    for r in recs:
-        main_rows.extend(summarize_main_tests(r))
-        node_rows.extend(summarize_node_tests(r))
+    if is_det:
+        # Deterministic ridge/GC schema
+        for rows in recs:
+            if isinstance(rows, list):
+                mr, nr = summarize_main_tests_deterministic(rows)
+                main_rows.extend(mr)
+                node_rows.extend(nr)
+    else:
+        # Legacy SVI schema
+        for r in recs:
+            main_rows.extend(summarize_main_tests(r))
+            node_rows.extend(summarize_node_tests(r))
 
     main_df = pd.DataFrame(main_rows)
     if not main_df.empty:
