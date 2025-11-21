@@ -1,5 +1,38 @@
 # OrthoGLMM: Phylogenetic GWAS Pipeline for Eusociality Research
 
+## Filter + Verify mode (v2)
+
+We now ship a two-tier pipeline: fast ridge screening (weighted by bridge residuals) + deep verification heuristics.
+
+Quick run (single trait):
+
+```bash
+nextflow run main.nf -profile pixi \
+  --mode filter_verify \
+  --n_null 10000 \
+  --phenotype_file GC_master.csv \
+  --phenotype_column Eusocial \
+  --gene_trees "data/OG*_tree.txt" \
+  --species_list species_names_new.txt \
+  --cov_matrix covariance_matrix_new_regularized.txt \
+  --species_tree SpeciesTree.tre \
+  --covariate_columns "GC" \
+  --busco_column "BUSCO" \
+  --top_n 2000
+```
+
+Key knobs:
+- `--mode filter_verify` enables the new DAG (legacy mode unchanged).
+- Covariates: `--covariate_columns` (defaults to GC), `--busco_column` optional.
+- Bridge weights: on by default; PC fallback kicks in automatically when n_eff is low.
+- Temporal concordance: pass target branches with `--target_branches "NodeA,NodeB"` to classify events (Synchronous / Pre-adaptation / Consolidation / Clade-Linked).
+- Empirical guard: if effective sample size is tiny or solver z-scores are over-dispersed, calibration auto-switches to an empirical mid-p against λ-matched nulls. p-values are then discrete with a floor of ~1/(n_null+1) (default n_null=10,000; adjust via `--n-null` in the calibrate step).
+- Null simulations: `--n_null` controls the number of lambda-matched null draws (defaults to 10,000). For mixed traits (some sparse, some dense) keep 10,000–20,000 for smoother empirical p-steps; runtime cost is modest.
+
+Outputs per trait (under `--output_dir`):
+- `calibrated_genome_wide_stats.csv` (beta, se, z, calibrated p/FDR, weighted/unweighted z, model tags)
+- `top_candidates_rich.csv` (rank, heuristics: convergence, specificity, bridge impact, LOCO, λ-quantile, dosage, RF rank, temporal_concordance/event_classification, module_id)
+
 ## 🎯 **NEW: Complete Eusociality GWAS Pipeline**
 
 **Comprehensive 4-stage workflow for identifying genes associated with eusociality transitions in Hymenoptera**

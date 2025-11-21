@@ -163,17 +163,51 @@ else:
     from .reconciliation import reconcile_and_count_events
 
 
+def load_busco_vector(
+    busco_file: str,
+    species_list: list[str],
+    species_col: str = "Species",
+    value_col: str = "Complete",
+    normalize: bool = True,
+):
+    """Load BUSCO completeness vector aligned to a species list.
+
+    Parameters are intentionally flexible because BUSCO exports are often tab- or
+    comma-delimited depending on upstream tooling.
+    """
+
+    if not busco_file:
+        return None
+    df = pd.read_csv(busco_file, sep=None, engine="python")
+    if species_col not in df.columns or value_col not in df.columns:
+        raise ValueError(f"BUSCO file missing required columns: {species_col}, {value_col}")
+    mapping = dict(zip(df[species_col].astype(str), df[value_col].astype(float)))
+    values = []
+    for sp in species_list:
+        values.append(mapping.get(sp, np.nan))
+    arr = np.array(values, dtype=float)
+    if normalize and np.nanmax(arr) > 1.5:  # likely percentages 0-100
+        arr = arr / 100.0
+    return arr
+
+
 def load_data(
     species_list_file,
     cov_matrix_file,
     phenotype_file,
     phenotype_column,
     drop_missing_phenotypes: bool = True,
+    busco_file: str | None = None,
+    return_busco: bool = False,
+    busco_column: str | None = None,
+    covariate_columns: list[str] | None = None,
 ):
     """Loads all the necessary data for the analysis.
 
     If ``drop_missing_phenotypes`` is True, species with ambiguous/absent phenotype
     annotations are removed (and the covariance and species list are filtered to match).
+    When ``busco_file`` is provided and ``return_busco`` is True, the aligned BUSCO
+    completeness vector is returned as the 4th element of the tuple.
     """
     species_list = np.loadtxt(species_list_file, dtype=str).tolist()
     n_species = len(species_list)
@@ -201,7 +235,7 @@ def load_data(
             UserWarning,
         )
 
-    pheno_df = pd.read_csv(phenotype_file, sep="\t")
+    pheno_df = pd.read_csv(phenotype_file, sep=None, engine="python")
     pheno_df.columns = pheno_df.columns.str.strip()
 
     def to_binary_or_nan(x):
@@ -217,6 +251,9 @@ def load_data(
             return np.nan
         # Unrecognized: treat as missing to avoid biasing toward 0
         return np.nan
+
+    if phenotype_column not in pheno_df.columns:
+        raise ValueError(f"Phenotype column '{phenotype_column}' not found in {phenotype_file}")
 
     pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(to_binary_or_nan)
     pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
@@ -234,7 +271,96 @@ def load_data(
         pheno_vals = pheno_df_aligned["pheno_binary"].values
     y_phenotype = jnp.array(pheno_vals, dtype=jnp.int32)
     _ensure_finite("phenotype vector", y_phenotype)
+    busco_vec = None
+    if busco_column:
+        col_norm = {c.lower().strip(): c for c in pheno_df.columns}
+        key = busco_column.lower().strip()
+        if key not in col_norm:
+            raise ValueError(f"BUSCO column '{busco_column}' not found in phenotype file")
+        busco_vec = pheno_df.set_index("Species").reindex(species_list)[col_norm[key]].to_numpy()
+        # Normalize if likely percentage
+        if np.nanmax(busco_vec) > 1.5:
+            busco_vec = busco_vec / 100.0
+
+    elif busco_file:
+        busco_vec = load_busco_vector(busco_file, species_list)
+        if drop_missing_phenotypes and busco_vec is not None:
+            busco_vec = busco_vec[: len(species_list)]
+
+    cov_mat = None
+    cov_names: list[str] = []
+    if covariate_columns:
+        cov_cols_clean = [c.strip() for c in covariate_columns]
+        pheno_lower = {c.lower().strip(): c for c in pheno_df.columns}
+        mats = []
+        for col in cov_cols_clean:
+            if col.lower() not in pheno_lower:
+                raise ValueError(f"Covariate column '{col}' not found in phenotype file")
+            cname = pheno_lower[col.lower()]
+            cov_names.append(cname)
+            mats.append(pheno_df.set_index("Species").reindex(species_list)[cname].to_numpy(dtype=float))
+        cov_mat = np.column_stack(mats) if mats else None
+
+    if return_busco:
+        return species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names
     return species_list, P_reg, y_phenotype
+
+
+def compute_bridge_weights(y_trait, phylo_cov, scale: float = 5.0, r2_disable: float = 0.95):
+    """Light wrapper around ``solver.get_bridge_weights`` with safe fallback.
+
+    Returns a NumPy array of weights (all 1.0 on error).
+    """
+
+    try:
+        from orthoglmm.solver import get_bridge_weights as _gbw
+
+        return np.asarray(_gbw(np.asarray(y_trait, float), np.asarray(phylo_cov, float), scale=scale, r2_disable=r2_disable))
+    except Exception:
+        return np.ones_like(np.asarray(y_trait, float))
+
+
+def prepare_trait_inputs(
+    species_list_file: str,
+    cov_matrix_file: str,
+    phenotype_file: str,
+    phenotype_column: str,
+    *,
+    drop_missing_phenotypes: bool = True,
+    busco_column: str | None = None,
+    covariate_columns: list[str] | None = None,
+    bridge_scale: float = 5.0,
+    bridge_r2_disable: float = 0.95,
+):
+    """Convenience wrapper to load trait data, covariates, and bridge weights.
+
+    Returns a dict containing species_list, covariance, phenotype vector, optional
+    BUSCO vector, covariate matrix, covariate names, and bridge weights suitable
+    for passing to the ridge solver.
+    """
+
+    species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names = load_data(
+        species_list_file,
+        cov_matrix_file,
+        phenotype_file,
+        phenotype_column,
+        drop_missing_phenotypes=drop_missing_phenotypes,
+        busco_column=busco_column,
+        covariate_columns=covariate_columns,
+        return_busco=True,
+    )
+
+    bridge_weights = compute_bridge_weights(np.asarray(y_phenotype, float), np.asarray(P_reg, float), scale=bridge_scale, r2_disable=bridge_r2_disable)
+
+    return {
+        "species_list": species_list,
+        "phylo_cov": np.asarray(P_reg, float),
+        "phenotype": np.asarray(y_phenotype, float),
+        "busco": None if busco_vec is None else np.asarray(busco_vec, float),
+        "covariates": cov_mat,
+        "covariate_names": cov_names,
+        "bridge_weights": bridge_weights,
+    }
 
 
 def _leaf_label(leaf) -> str:

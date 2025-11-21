@@ -11,7 +11,7 @@ from __future__ import annotations
 import functools
 import types
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal, Optional, Tuple
 
 import numpy as np
 
@@ -34,6 +34,94 @@ except Exception:
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
+
+
+# ---------------------------------------------------------------------------
+# Small helpers for design matrices and weighting
+# ---------------------------------------------------------------------------
+
+
+def assemble_design_matrix(
+    x_pheno: np.ndarray | Array,
+    busco_completeness: Optional[np.ndarray | Array] = None,
+    extra_covariates: Optional[np.ndarray | Array] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Create the (x, covariates) pair consumed by ``fit_glmm_laplace``.
+
+    The solver remains *univariate* on the primary phenotype predictor ``x_pheno``
+    while permitting nuisance covariates such as BUSCO completeness.
+
+    Parameters
+    ----------
+    x_pheno : array
+        Primary predictor (one trait per call), shape (n,).
+    busco_completeness : array, optional
+        Optional BUSCO % completeness per species (0-100 or 0-1), shape (n,).
+    extra_covariates : array, optional
+        Optional matrix of additional covariates, shape (n, k) or (n,).
+
+    Returns
+    -------
+    (x, covariates)
+        ``x`` is the primary predictor as float64; ``covariates`` is either
+        ``None`` or a 2-D float64 array with columns [busco, extra...].
+    """
+
+    x = np.asarray(x_pheno, dtype=np.float64).reshape(-1)
+    n = x.shape[0]
+    cov_columns: list[np.ndarray] = []
+
+    if busco_completeness is not None:
+        bc = np.asarray(busco_completeness, dtype=np.float64).reshape(-1)
+        if bc.shape[0] != n:
+            raise ValueError(f"busco_completeness length {bc.shape[0]} != n={n}")
+        cov_columns.append(bc)
+
+    if extra_covariates is not None:
+        cov = np.asarray(extra_covariates, dtype=np.float64)
+        if cov.ndim == 1:
+            cov = cov.reshape(-1, 1)
+        if cov.shape[0] != n:
+            raise ValueError(f"covariates shape {cov.shape} incompatible with n={n}")
+        cov_columns.append(cov)
+
+    if not cov_columns:
+        return x, None
+
+    cov_mat = np.column_stack(cov_columns)
+    return x, cov_mat
+
+
+def get_bridge_weights(y: np.ndarray | Array, phylo_cov: np.ndarray | Array, scale: float = 5.0, r2_disable: float = 0.95) -> np.ndarray:
+    """Up-weight species that deviate from phylogenetic expectation.
+
+    Implements the Kriging-like residual weighting proposed in the handoff doc.
+    If the trait is almost perfectly explained by the phylogeny (R^2 above
+    ``r2_disable``), weights are set to 1.0 to avoid degenerate scaling.
+    """
+
+    y_arr = jnp.asarray(y, dtype=jnp.float64).reshape(-1)
+    cov = jnp.asarray(phylo_cov, dtype=jnp.float64)
+    n = y_arr.shape[0]
+    if jnp.isnan(y_arr).any():
+        # replace NaN with mean to avoid propagation; these positions will get minimal residuals
+        mean = jnp.nanmean(y_arr)
+        y_arr = jnp.where(jnp.isnan(y_arr), mean, y_arr)
+    inv_cov = jnp.linalg.inv(cov + 0.01 * jnp.eye(n))
+    y_expect = jnp.dot(cov, jnp.dot(inv_cov, y_arr))
+    resid = y_arr - y_expect
+
+    # Coefficient of determination relative to mean-centered y
+    ss_res = jnp.sum(resid**2)
+    ss_tot = jnp.sum((y_arr - jnp.mean(y_arr)) ** 2) + 1e-12
+    r2 = 1.0 - (ss_res / ss_tot)
+    if np.isfinite(r2) and (float(r2) >= float(r2_disable)):
+        return np.ones_like(y_arr, dtype=np.float64)
+
+    resid_abs = jnp.abs(resid)
+    res_norm = (resid_abs - jnp.min(resid_abs)) / (jnp.max(resid_abs) - jnp.min(resid_abs) + 1e-9)
+    weights = 1.0 + (float(scale) * res_norm)
+    return np.asarray(weights, dtype=np.float64)
 
 
 @dataclass
@@ -85,6 +173,26 @@ def _safe_mask(mask: Optional[Array], n: int) -> Array:
     if m.shape[0] != n:
         raise ValueError(f"mask shape {m.shape} does not match n={n}")
     return m
+
+
+def _safe_weights(weights: Optional[Array], n: int) -> Array:
+    if weights is None:
+        return jnp.ones((n,), dtype=jnp.float64)
+    w = jnp.asarray(weights, dtype=jnp.float64)
+    if w.shape[0] != n:
+        raise ValueError(f"weights shape {w.shape} does not match n={n}")
+    return w
+
+
+def _safe_covariates(covariates: Optional[Array], n: int) -> Tuple[Optional[Array], int]:
+    if covariates is None:
+        return None, 0
+    cov = jnp.asarray(covariates, dtype=jnp.float64)
+    if cov.ndim == 1:
+        cov = cov.reshape(-1, 1)
+    if cov.shape[0] != n:
+        raise ValueError(f"covariates shape {cov.shape} does not match n={n}")
+    return cov, int(cov.shape[1])
 
 
 def _zscore(x: Array, mask: Array) -> Array:
@@ -174,6 +282,8 @@ def solve_ridge_fallback(
     *,
     family: Family = "bernoulli",
     ridge_lambda: float = 0.25,
+    covariates: Optional[np.ndarray] = None,
+    sample_weight: Optional[np.ndarray] = None,
 ) -> dict:
     """Simple ridge GLM fallback (no phylogeny).
 
@@ -183,15 +293,25 @@ def solve_ridge_fallback(
     if LogisticRegression is None:
         return {"error": "sklearn not installed", "method": "fallback_ridge"}
 
-    X = np.column_stack([np.ones(len(x_pheno)), x_pheno])
+    X_cols = [np.ones(len(x_pheno)), x_pheno]
+    if covariates is not None:
+        cov_np = np.asarray(covariates, dtype=float)
+        if cov_np.ndim == 1:
+            cov_np = cov_np.reshape(-1, 1)
+        if cov_np.shape[0] != len(x_pheno):
+            raise ValueError(f"covariates shape {cov_np.shape} does not match n={len(x_pheno)}")
+        X_cols.append(cov_np)
+    X = np.column_stack(X_cols)
+
+    sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
     if family == "bernoulli":
         C_val = 1.0 / max(ridge_lambda, 1e-4)
         model = LogisticRegression(fit_intercept=False, C=C_val, solver="lbfgs", max_iter=500)
-        model.fit(X, y)
+        model.fit(X, y, sample_weight=sw)
         beta = float(model.coef_[0][1])
         probs = model.predict_proba(X)[:, 1]
         W = np.diag(probs * (1 - probs) + 1e-8)
-        H = X.T @ W @ X + ridge_lambda * np.eye(2)
+        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
         try:
             cov = np.linalg.inv(H)
             se = float(np.sqrt(cov[1, 1]))
@@ -199,11 +319,11 @@ def solve_ridge_fallback(
             se = float("nan")
     elif family == "poisson":
         model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=False, max_iter=500)
-        model.fit(X, y)
+        model.fit(X, y, sample_weight=sw)
         beta = float(model.coef_[1])
         mu = model.predict(X)
         W = np.diag(mu + 1e-8)
-        H = X.T @ W @ X + ridge_lambda * np.eye(2)
+        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
         try:
             cov = np.linalg.inv(H)
             se = float(np.sqrt(cov[1, 1]))
@@ -243,21 +363,32 @@ def _pql_loss(
     L_phylo: Array,
     offset: Array,
     mask: Array,
+    covariates: Optional[Array],
+    weights: Array,
     ridge_lambda: float,
+    ridge_lambda_cov: float,
     family: Family,
     clamp_small_sigma: bool,
 ) -> Array:
     alpha = params[0]
     beta = params[1]
-    log_sigma = params[2]
-    u_raw = params[3:]
+
+    idx = 2
+    cov_term = 0.0
+    if covariates is not None:
+        n_cov = covariates.shape[1]
+        gamma = params[idx : idx + n_cov]
+        cov_term = jnp.dot(covariates, gamma)
+        idx += n_cov
+    log_sigma = params[idx]
+    u_raw = params[idx + 1 :]
 
     sigma_phylo = jnp.exp(log_sigma)
     n = x_pheno.shape[0]
     if clamp_small_sigma and n <= 15:
         sigma_phylo = jnp.minimum(sigma_phylo, 0.5)
     u = sigma_phylo * (L_phylo @ (u_raw * mask))
-    eta = alpha + beta * x_pheno + offset + u
+    eta = alpha + beta * x_pheno + offset + u + cov_term
 
     if family == "bernoulli":
         ll_point = y * -jax.nn.softplus(-eta) + (1.0 - y) * -jax.nn.softplus(eta)
@@ -267,12 +398,16 @@ def _pql_loss(
     else:
         raise ValueError(f"Unsupported family: {family}")
 
-    log_lik = jnp.sum(ll_point * mask)
+    w = weights * mask
+    log_lik = jnp.sum(ll_point * w)
     log_prior_u = -0.5 * jnp.sum((u_raw * mask) ** 2)
     log_prior_beta = -0.5 * ridge_lambda * (beta**2)
+    log_prior_gamma = 0.0
+    if covariates is not None:
+        log_prior_gamma = -0.5 * ridge_lambda_cov * jnp.sum(gamma**2)
     log_prior_sigma = -0.5 * (log_sigma**2)
 
-    return -(log_lik + log_prior_u + log_prior_beta + log_prior_sigma)
+    return -(log_lik + log_prior_u + log_prior_beta + log_prior_gamma + log_prior_sigma)
 
 
 def _grad_hess_metrics(loss_fn, params, jitter: float) -> tuple[float, float, float, bool]:
@@ -322,6 +457,8 @@ def fit_glmm_laplace(
     L_phylo: Array | np.ndarray,
     *,
     offset: Optional[Array | np.ndarray] = None,
+    covariates: Optional[Array | np.ndarray] = None,
+    weights: Optional[Array | np.ndarray] = None,
     mask: Optional[Array | np.ndarray] = None,
     family: Family = "bernoulli",
     options: SolverOptions | None = None,
@@ -355,11 +492,15 @@ def fit_glmm_laplace(
 
     offset_arr = _safe_offset(offset, n_raw)
     mask_arr = _safe_mask(mask, n_raw)
+    cov_arr, n_cov = _safe_covariates(covariates, n_raw)
+    weights_arr = _safe_weights(weights, n_raw)
 
     # Optional compacting for tiny neff (mask pruning)
     x = x_raw
     y_arr = y_raw
     L = L_raw
+    cov_used = cov_arr
+    weights_used = weights_arr
     if opts.compact_if_neff_lt and float(opts.compact_if_neff_lt) > 0:
         idx = jnp.where(mask_arr > 0)[0]
         # if using neff threshold, compute coarse neff on raw L
@@ -373,6 +514,9 @@ def fit_glmm_laplace(
             L = L_raw[jnp.ix_(idx, idx)]
             offset_arr = offset_arr[idx]
             mask_arr = jnp.ones_like(x)
+            weights_used = weights_arr[idx]
+            if cov_arr is not None:
+                cov_used = cov_arr[idx]
 
     n = x.shape[0]
     if L.shape != (n, n):
@@ -380,6 +524,13 @@ def fit_glmm_laplace(
 
     if opts.standardize:
         x = _zscore(x, mask_arr)
+        if cov_used is not None:
+            cov_cols = []
+            for j in range(cov_used.shape[1]):
+                cov_cols.append(_zscore(cov_used[:, j], mask_arr))
+            cov_used = jnp.stack(cov_cols, axis=1)
+
+    n_cov_used = int(cov_used.shape[1]) if cov_used is not None else 0
 
     mask_np = np.asarray(mask_arr)
     warm = _warm_start(np.asarray(x)[mask_np > 0], np.asarray(y_arr)[mask_np > 0], family)
@@ -393,13 +544,32 @@ def fit_glmm_laplace(
     else:
         residuals = np.zeros_like(x)
     u_init = 0.1 * (np.asarray(L).T @ residuals)
+    gamma_init = jnp.zeros((n_cov,), dtype=jnp.float64) if cov_used is not None else jnp.array([], dtype=jnp.float64)
     init_params = jnp.concatenate(
-        [jnp.asarray(warm[0:1]), jnp.asarray(warm[1:2]), jnp.array([-1.0]), jnp.asarray(u_init, dtype=jnp.float64)]
+        [
+            jnp.asarray(warm[0:1]),
+            jnp.asarray(warm[1:2]),
+            gamma_init,
+            jnp.array([-1.0]),
+            jnp.asarray(u_init, dtype=jnp.float64),
+        ]
     )
 
+    ridge_lambda_cov = float(opts.ridge_lambda)
+
     loss_fn = functools.partial(
-        _pql_loss, x_pheno=x, y=y_arr, L_phylo=L, offset=offset_arr, mask=mask_arr,
-        ridge_lambda=opts.ridge_lambda, family=family, clamp_small_sigma=opts.clamp_small_sigma
+        _pql_loss,
+        x_pheno=x,
+        y=y_arr,
+        L_phylo=L,
+        offset=offset_arr,
+        mask=mask_arr,
+        covariates=cov_used,
+        weights=weights_used,
+        ridge_lambda=opts.ridge_lambda,
+        ridge_lambda_cov=ridge_lambda_cov,
+        family=family,
+        clamp_small_sigma=opts.clamp_small_sigma,
     )
     loss_fn_jit = jit(loss_fn)
 
@@ -460,7 +630,8 @@ def fit_glmm_laplace(
         )
 
     grad_best = jax.grad(loss_fn)(best)
-    max_grad_fixed = float(jnp.max(jnp.abs(grad_best[:3])))  # alpha, beta, log_sigma
+    log_sigma_idx = 2 + n_cov_used
+    max_grad_fixed = float(jnp.max(jnp.abs(grad_best[: log_sigma_idx + 1])))  # alpha, beta, gamma..., log_sigma
     max_grad = max_grad_fixed
     converged = bool(success or (max_grad_fixed < opts.grad_tol))
 
@@ -497,7 +668,7 @@ def fit_glmm_laplace(
     z_beta = float(beta_hat / se_beta) if np.isfinite(se_beta) and se_beta > 0 else float("nan")
     wald_p = float(2.0 * jstats.norm.sf(abs(z_beta))) if np.isfinite(z_beta) else float("nan")
 
-    sigma_phylo = float(jnp.exp(best[2]))
+    sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
     neff = None
     try:
         neff = _calculate_neff_from_cholesky(L)
@@ -575,6 +746,8 @@ def solve_glmm_robust(
     P_cov: np.ndarray,
     *,
     offset: Optional[np.ndarray] = None,
+    covariates: Optional[np.ndarray] = None,
+    weights: Optional[np.ndarray] = None,
     family: Family = "bernoulli",
     ridge_lambda: float = 0.25,
     neff_threshold: float = 15.0,
@@ -601,7 +774,14 @@ def solve_glmm_robust(
 
     # 1) Short-circuit for near-independence: if rho is very high, use ridge GLM
     if rho_blend >= 0.85:
-        res = solve_ridge_fallback(x_pheno, y, family=family, ridge_lambda=ridge_lambda)
+        res = solve_ridge_fallback(
+            x_pheno,
+            y,
+            family=family,
+            ridge_lambda=ridge_lambda,
+            covariates=covariates,
+            sample_weight=weights,
+        )
         # For consistency, n_eff under pure independence is just N (not phylo-based)
         res.update({
             "n_eff": float(len(y)),
@@ -615,7 +795,14 @@ def solve_glmm_robust(
     # 2) Effective sample size check on blended matrix
     n_eff = calculate_neff_from_cov(P_blend)
     if np.isfinite(n_eff) and n_eff < neff_threshold:
-        res = solve_ridge_fallback(x_pheno, y, family=family, ridge_lambda=ridge_lambda)
+        res = solve_ridge_fallback(
+            x_pheno,
+            y,
+            family=family,
+            ridge_lambda=ridge_lambda,
+            covariates=covariates,
+            sample_weight=weights,
+        )
         res.update({
             "n_eff": n_eff,
             "method": "fallback_ridge_low_neff",
@@ -635,6 +822,8 @@ def solve_glmm_robust(
             y,
             L,
             offset=offset,
+            covariates=covariates,
+            weights=weights,
             mask=mask,
             family=family,
             options=opts,
@@ -669,7 +858,14 @@ def solve_glmm_robust(
         failure_reason = f"JAX exception: {exc}"
 
     # 3) Fallback
-    res_fb = solve_ridge_fallback(x_pheno, y, family=family, ridge_lambda=ridge_lambda)
+    res_fb = solve_ridge_fallback(
+        x_pheno,
+        y,
+        family=family,
+        ridge_lambda=ridge_lambda,
+        covariates=covariates,
+        sample_weight=weights,
+    )
     res_fb.update({
         "n_eff": n_eff,
         "note": f"PQL failed or did not converge; {failure_reason}",

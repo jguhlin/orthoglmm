@@ -1,6 +1,12 @@
 import numpy as np
 
-from orthoglmm.solver import SolverOptions, fit_glmm_laplace, simple_smoke_test
+from orthoglmm.solver import (
+    SolverOptions,
+    assemble_design_matrix,
+    fit_glmm_laplace,
+    get_bridge_weights,
+    simple_smoke_test,
+)
 
 
 def test_simple_smoke_runs_and_produces_finite_stats():
@@ -76,3 +82,19 @@ def test_tiny_n_branch_returns_finite():
     res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
     assert np.isfinite(res.beta)
     assert np.isfinite(res.z_beta)
+
+
+def test_assemble_design_matrix_includes_busco():
+    x = np.array([0, 1, 0], dtype=float)
+    busco = np.array([50.0, 60.0, 70.0])
+    x_out, cov = assemble_design_matrix(x, busco_completeness=busco)
+    assert cov.shape == (3, 1)
+    assert np.allclose(cov[:, 0], busco)
+    assert np.allclose(x_out, x)
+
+
+def test_bridge_weights_disable_when_perfect_r2():
+    y = np.array([1.0, 1.0, 1.0])
+    cov = np.eye(3)
+    w = get_bridge_weights(y, cov, r2_disable=0.5)
+    assert np.allclose(w, np.ones_like(y))
