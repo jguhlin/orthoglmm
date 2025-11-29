@@ -1,0 +1,6 @@
+{
+  "input_csv": "results/sim_traits.csv",
+  "tree": "../SpeciesTree.tre",
+  "mode": "presence",
+  "output_csv": "results/phyloglm_presence.csv"
+}

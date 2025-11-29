@@ -57,7 +57,7 @@ def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
         df.to_csv(outcsv, index=False)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Generate QQ plots from orthoglmm summaries")
     ap.add_argument("--summary_csv", default="summary_main_tests.csv", help="CSV from concat_results for main tests")
     ap.add_argument("--nodes_csv", default=None, help="Optional nodes CSV from concat_results for node tests")
@@ -72,14 +72,34 @@ def main() -> None:
         default=None,
         help="Optional calibrator_zbeta.json; when provided, also plot QQ for calibrated null p-values.",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
     df = pd.read_csv(args.summary_csv)
-    for label, test_key in [("presence", "gene_presence_enrichment"), ("copynumber", "gene_copynumber_enrichment")]:
-        sub = df[df["test"] == test_key].copy()
+
+    # Accept either legacy column names (test=gene_presence_enrichment/...) or
+    # newer deterministic solver outputs that use test_mode=presence_absence/copy_number.
+    test_col = None
+    if "test" in df.columns:
+        test_col = "test"
+        test_map = {
+            "gene_presence_enrichment": "presence",
+            "gene_copynumber_enrichment": "copynumber",
+        }
+    elif "test_mode" in df.columns:
+        test_col = "test_mode"
+        test_map = {
+            "presence_absence": "presence",
+            "copy_number": "copynumber",
+        }
+    else:
+        raise KeyError("summary_csv must have `test` or `test_mode` column")
+
+    for label, test_key in [("presence", list(k for k, v in test_map.items() if v == "presence")),
+                            ("copynumber", list(k for k, v in test_map.items() if v == "copynumber"))]:
+        sub = df[df[test_col].isin(test_key)].copy()
         # Bayesian p
         if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
             p = sub["bayes_p"].astype(float).values
@@ -88,15 +108,17 @@ def main() -> None:
             ttl = f"QQ – {label} (Bayesian two-sided)" + (f"; λGC={lam:.3f}" if lam is not None else "")
             _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
         # Empirical p
-        if "p_empirical" in sub.columns and sub["p_empirical"].notna().any():
-            p = sub["p_empirical"].astype(float).values
+        p_emp_cols = [c for c in ["p_empirical", "p_val_empirical"] if c in sub.columns]
+        if p_emp_cols:
+            p = sub[p_emp_cols[0]].astype(float).values
             x, y = _qq_data(p)
             lam = _lambda_gc_from_p(p)
             ttl = f"QQ – {label} (empirical perm)" + (f"; λGC={lam:.3f}" if lam is not None else "")
             _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
         # Calibrated isotonic p (if provided by pipeline/concat)
-        if "p_calibrated_iso" in sub.columns and sub["p_calibrated_iso"].notna().any():
-            p = sub["p_calibrated_iso"].astype(float).values
+        p_iso_cols = [c for c in ["p_calibrated_iso", "p_val_calibrated"] if c in sub.columns]
+        if p_iso_cols and sub[p_iso_cols[0]].notna().any():
+            p = sub[p_iso_cols[0]].astype(float).values
             x, y = _qq_data(p)
             lam = _lambda_gc_from_p(p)
             ttl = f"QQ – {label} (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")

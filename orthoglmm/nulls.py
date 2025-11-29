@@ -1,0 +1,243 @@
+"""Null simulation and calibration utilities for OrthoGLMM v2.
+
+Implements the Phase 2 checklist from UPGRADE.md: Pagel's lambda estimation,
+lambda-matched null simulation, and isotonic calibration helpers.
+"""
+
+from __future__ import annotations
+
+import math
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Tuple, Iterable, List, Dict
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import random as jrandom
+from scipy import optimize
+
+
+# ---------------------------------------------------------------------------
+# Lambda estimation
+# ---------------------------------------------------------------------------
+
+
+def build_null_covariance(phylo_cov: np.ndarray, lambda_val: float, jitter: float = 1e-6) -> np.ndarray:
+    """Blend a phylogenetic covariance matrix with identity using Pagel's lambda."""
+
+    lam = float(np.clip(lambda_val, 0.0, 1.0))
+    P = np.asarray(phylo_cov, dtype=float)
+    eye = np.eye(P.shape[0])
+    return lam * P + (1.0 - lam) * eye + jitter * eye
+
+
+def lambda_loss(lambda_val: float, trait: np.ndarray, phylo_cov: np.ndarray, jitter: float = 1e-6) -> float:
+    """Negative log-likelihood of a trait under MVN(0, V_lambda).
+
+    Used as the objective for ``estimate_pagels_lambda``.
+    """
+
+    lam = float(np.clip(lambda_val, 0.0, 1.0))
+    y = np.asarray(trait, dtype=float).reshape(-1)
+    V = build_null_covariance(phylo_cov, lam, jitter=jitter)
+    try:
+        L = np.linalg.cholesky(V)
+    except np.linalg.LinAlgError:
+        return math.inf
+    alpha = np.linalg.solve(L, y)
+    n = y.shape[0]
+    nll = 0.5 * (alpha @ alpha + 2.0 * np.sum(np.log(np.diag(L))) + n * math.log(2.0 * math.pi))
+    return float(nll)
+
+
+def estimate_pagels_lambda(trait: np.ndarray, phylo_cov: np.ndarray) -> Tuple[float, optimize.OptimizeResult]:
+    """Estimate Pagel's lambda via bounded scalar minimization in [0, 1]."""
+
+    obj = lambda lam: lambda_loss(lam, trait, phylo_cov)
+    res = optimize.minimize_scalar(obj, bounds=(0.0, 1.0), method="bounded")
+    lam_hat = float(np.clip(res.x if res.success else 0.0, 0.0, 1.0))
+    return lam_hat, res
+
+
+# ---------------------------------------------------------------------------
+# Lambda-matched null simulations (JAX)
+# ---------------------------------------------------------------------------
+
+
+def simulate_lambda_nulls(key: jrandom.PRNGKey, n_sims: int, cov_matrix: np.ndarray, lambda_val: float) -> jnp.ndarray:
+    """Simulate MVN(0, V_lambda) phenotypes using JAX for speed."""
+
+    V_mod = build_null_covariance(cov_matrix, lambda_val, jitter=1e-6)
+    V_jax = jnp.asarray(V_mod, dtype=jnp.float64)
+    L = jnp.linalg.cholesky(V_jax)
+    n_species = V_jax.shape[0]
+    z = jrandom.normal(key, (n_species, n_sims))
+    return L @ z
+
+
+# ---------------------------------------------------------------------------
+# Isotonic calibration helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class IsotonicCalibrator:
+    z: np.ndarray
+    p: np.ndarray
+
+    def apply(self, z_scores: np.ndarray) -> np.ndarray:
+        return apply_isotonic_calibrator(z_scores, {"z": self.z, "p": self.p})
+
+
+def fit_isotonic_calibrator(null_z: np.ndarray, real_z: np.ndarray) -> IsotonicCalibrator:
+    """Fit an upper-tail isotonic calibrator mapping z -> mid-P."""
+
+    null_z = np.asarray(null_z, dtype=float)
+    real_z = np.asarray(real_z, dtype=float)
+    z_grid, p_grid = isotonic_decreasing_fit(real_z, _mid_p(real_z, null_z))
+    return IsotonicCalibrator(z=z_grid, p=p_grid)
+
+
+def _mid_p(obs: np.ndarray, pool: np.ndarray) -> np.ndarray:
+    obs = np.asarray(obs, dtype=float)
+    pool = np.asarray(pool, dtype=float)
+    p = np.empty_like(obs)
+    for i, z in enumerate(obs):
+        gt = np.sum(pool > z)
+        eq = np.sum(pool == z)
+        p[i] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
+    return p
+
+
+def apply_isotonic_calibrator(z_scores: np.ndarray, calibrator: dict) -> np.ndarray:
+    """Map raw z-scores to calibrated p-values using a fitted calibrator."""
+
+    if calibrator is None:
+        return np.full_like(np.asarray(z_scores, dtype=float), np.nan)
+    z_grid = np.asarray(calibrator.get("z"), dtype=float)
+    p_grid = np.asarray(calibrator.get("p"), dtype=float)
+    if z_grid.size == 0 or p_grid.size == 0:
+        return np.full_like(np.asarray(z_scores, dtype=float), np.nan)
+    z = np.asarray(z_scores, dtype=float)
+    return np.interp(z, z_grid, p_grid, left=p_grid[0], right=p_grid[-1])
+
+
+def lambda_null_quantile(z_score: float, null_z: np.ndarray) -> float:
+    """Return the upper-tail quantile of a z-score under the lambda null."""
+
+    null = np.asarray(null_z, dtype=float)
+    if null.size == 0 or not np.isfinite(z_score):
+        return math.nan
+    gt = np.sum(null > z_score)
+    eq = np.sum(null == z_score)
+    return float((1.0 + gt + 0.5 * eq) / (1.0 + null.size))
+
+
+# ---------------------------------------------------------------------------
+# Isotonic utilities & calibrator-from-null JSON helpers (single source)
+# ---------------------------------------------------------------------------
+
+
+def isotonic_decreasing_fit(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Pool-Adjacent-Violators for non-increasing y(x) with x ascending.
+
+    Returns (x_sorted_unique, y_fitted_step) compressed to breakpoints.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    order = np.argsort(x)
+    x = x[order]
+    y = y[order]
+    v = -y.copy()
+    w = np.ones_like(v)
+    means: List[float] = []
+    weights: List[float] = []
+    for i in range(v.size):
+        means.append(float(v[i]))
+        weights.append(float(w[i]))
+        while len(means) >= 2 and means[-2] > means[-1] + 1e-18:
+            m2, m1 = means[-2], means[-1]
+            w2, w1 = weights[-2], weights[-1]
+            new_w = w1 + w2
+            new_m = (w1 * m1 + w2 * m2) / new_w
+            means[-2:] = [new_m]
+            weights[-2:] = [new_w]
+    y_fit = np.empty_like(y)
+    idx = 0
+    for m, ww in zip(means, weights):
+        k = int(round(ww))
+        y_fit[idx: idx + k] = -m
+        idx += k
+    xb: List[float] = []
+    pb: List[float] = []
+    last = None
+    for xi, yi in zip(x, y_fit):
+        if last is None or abs(yi - last) > 1e-15:
+            xb.append(float(xi))
+            pb.append(float(yi))
+            last = float(yi)
+    return np.array(xb, dtype=float), np.array(pb, dtype=float)
+
+
+def mid_p_upper(obs: float, vals: Iterable[float]) -> float:
+    """Upper-tail mid-p against a pool."""
+    arr = np.array([v for v in vals if np.isfinite(v)], dtype=float)
+    if not np.isfinite(obs) or arr.size == 0:
+        return float("nan")
+    gt = int(np.sum(arr > obs))
+    eq = int(np.sum(arr == obs))
+    return (1.0 + gt + 0.5 * eq) / (1.0 + arr.size)
+
+
+def collect_calibrator_pairs(null_dirs: Iterable[Path]) -> Dict[str, List[Tuple[float, float]]]:
+    """Collect (z_obs, mid-p) pairs from NULL_*.json files across dirs."""
+    pairs = {"presence": [], "copynumber": []}
+    files: List[Path] = []
+    for d in null_dirs:
+        files.extend(sorted(Path(d).glob("NULL_*.json")))
+    if not files:
+        return pairs
+    for jf in files:
+        try:
+            obj = json.loads(jf.read_text())
+        except Exception:
+            continue
+        pres = obj.get("gene_presence_enrichment", {})
+        can = obj.get("canary_null", {})
+        z_obs = pres.get("stat_z_beta")
+        pool = [d.get("stat_z_beta") for d in (can.get("presence") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
+        if z_obs is not None and pool:
+            p = mid_p_upper(float(z_obs), pool)
+            if np.isfinite(p):
+                pairs["presence"].append((float(z_obs), float(p)))
+        cop = obj.get("gene_copynumber_enrichment", {})
+        zc = cop.get("stat_z_beta")
+        poolc = [d.get("stat_z_beta") for d in (can.get("copynumber") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
+        if zc is not None and poolc:
+            pc = mid_p_upper(float(zc), poolc)
+            if np.isfinite(pc):
+                pairs["copynumber"].append((float(zc), float(pc)))
+    return pairs
+
+
+def build_calibrator_from_null_dirs(null_dirs: Iterable[Path]) -> dict:
+    """Return calibrator JSON dict built from null-suite outputs."""
+    pairs = collect_calibrator_pairs(null_dirs)
+    out = {
+        "stat": "z_beta",
+        "tail": "upper",
+        "source": [str(Path(p)) for p in null_dirs],
+        "created": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "presence": None,
+        "copynumber": None,
+        "n_points": {k: len(v) for k, v in pairs.items()},
+    }
+    for key in ("presence", "copynumber"):
+        if not pairs[key]:
+            continue
+        z, p = zip(*pairs[key])
+        zb, pb = isotonic_decreasing_fit(np.array(z, float), np.array(p, float))
+        out[key] = {"z": list(map(float, zb)), "p": list(map(float, pb))}
+    return out

@@ -26,6 +26,8 @@ import jax.scipy as jsp
 from jax import jit
 from jax.scipy import optimize, stats as jstats
 
+from orthoglmm.statistics import rank_inverse_normal, covariance_to_correlation
+
 try:
     from sklearn.linear_model import LogisticRegression, PoissonRegressor
 except Exception:
@@ -124,11 +126,136 @@ def get_bridge_weights(y: np.ndarray | Array, phylo_cov: np.ndarray | Array, sca
     return np.asarray(weights, dtype=np.float64)
 
 
+# ---------------------------------------------------------------------------
+# Firth-style penalized logistic helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_firth_design(x: Array, covariates: Optional[Array], mask: Array) -> tuple[np.ndarray, int]:
+    mask_np = np.asarray(mask) > 0
+    n_valid = int(mask_np.sum())
+    if n_valid < 3:
+        return np.empty((0, 0), dtype=np.float64), 0
+
+    cols: list[np.ndarray] = [np.ones(n_valid, dtype=np.float64), np.asarray(x, dtype=np.float64)[mask_np]]
+    n_cov = 0
+    if covariates is not None:
+        cov_np = np.asarray(covariates, dtype=np.float64)
+        if cov_np.ndim == 1:
+            cov_np = cov_np.reshape(-1, 1)
+        n_cov = int(cov_np.shape[1])
+        for j in range(n_cov):
+            cols.append(cov_np[:, j][mask_np])
+    X = np.column_stack(cols)
+    return X, n_cov
+
+
+def _firth_loss(beta: Array, X: Array, y: Array, offset: Array, weights: Array, ridge_lambda: float) -> Array:
+    logits = X @ beta
+    if offset is not None:
+        logits = logits + offset
+    log_lik_terms = y * -jax.nn.softplus(-logits) + (1.0 - y) * -jax.nn.softplus(logits)
+    ll = jnp.sum(weights * log_lik_terms)
+    probs = jax.nn.sigmoid(logits)
+    var = jnp.clip(probs * (1.0 - probs), 1e-9, 0.25)
+    var = var * weights
+    fisher = (X.T * var) @ X
+    fisher = fisher + 1e-6 * jnp.eye(fisher.shape[0])
+    _, logdet = jnp.linalg.slogdet(fisher)
+    l2_pen = 0.5 * ridge_lambda * jnp.sum(beta[1:] ** 2)
+    return -(ll + 0.5 * logdet - l2_pen)
+
+
+def _solve_firth(loss_fn, beta_init: Array, max_iter: int, tol: float, jitter: float) -> tuple[np.ndarray, Optional[np.ndarray], bool, float, float, int]:
+    grad_fn = jax.grad(loss_fn)
+    hess_fn = jax.hessian(loss_fn)
+    beta = jnp.asarray(beta_init, dtype=jnp.float64)
+    success = False
+    grad_norm = float("inf")
+    loss_val = float(loss_fn(beta))
+    for it in range(max_iter):
+        g = grad_fn(beta)
+        grad_norm = float(jnp.max(jnp.abs(g)))
+        H = hess_fn(beta)
+        H_reg = H + (jitter + 1e-9) * jnp.eye(H.shape[0])
+        try:
+            step = jsp.linalg.solve(H_reg, g)
+        except Exception:
+            jitter *= 10.0
+            continue
+        beta_new = beta - step
+        loss_val = float(loss_fn(beta_new))
+        if float(jnp.linalg.norm(step)) < tol:
+            beta = beta_new
+            success = True
+            break
+        beta = beta_new
+    cov = None
+    cov_ok = False
+    try:
+        H = hess_fn(beta)
+        H_reg = H + jitter * jnp.eye(H.shape[0])
+        cov = jsp.linalg.inv(H_reg)
+        cov_ok = True
+    except Exception:
+        cov = None
+    return np.asarray(beta), np.asarray(cov) if cov_ok else None, success, grad_norm, loss_val, it + 1
+
+
+def _run_firth_refit(
+    x: Array,
+    y: Array,
+    covariates: Optional[Array],
+    offset: Array,
+    weights: Array,
+    mask: Array,
+    beta_init: np.ndarray,
+    opts: "SolverOptions",
+) -> Optional[dict]:
+    if bool(np.all(mask <= 0)):
+        return None
+
+    X, _ = _build_firth_design(x, covariates, mask)
+    if X.size == 0:
+        return None
+
+    mask_np = np.asarray(mask) > 0
+    y_vec = np.asarray(y, dtype=np.float64)[mask_np]
+    offset_vec = np.asarray(offset, dtype=np.float64)[mask_np]
+    weights_vec = np.asarray(weights, dtype=np.float64)[mask_np]
+    weights_vec = np.clip(weights_vec, 1e-6, None)
+
+    X_j = jnp.asarray(X, dtype=jnp.float64)
+    y_j = jnp.asarray(y_vec, dtype=jnp.float64)
+    offset_j = jnp.asarray(offset_vec, dtype=jnp.float64)
+    weights_j = jnp.asarray(weights_vec, dtype=jnp.float64)
+
+    def loss_fn(beta):
+        return _firth_loss(beta, X_j, y_j, offset_j, weights_j, float(opts.firth_ridge_lambda))
+
+    beta0 = jnp.asarray(beta_init, dtype=jnp.float64)
+    beta, cov, success, grad_norm, loss_val, n_iter = _solve_firth(
+        loss_fn,
+        beta0,
+        max_iter=int(opts.firth_max_iter),
+        tol=float(opts.firth_tol),
+        jitter=float(opts.hessian_jitter),
+    )
+    return {
+        "beta": beta,
+        "cov": cov,
+        "success": success,
+        "grad_norm": grad_norm,
+        "loss": loss_val,
+        "n_iter": n_iter,
+    }
+
+
 @dataclass
 class SolverOptions:
     """Configurable knobs for the deterministic solver."""
 
-    ridge_lambda: float = 0.10  # weak Normal prior on beta
+    ridge_lambda: float = 0.10  # weak Normal prior on covariates/random effects
     maxiter: int = 1000
     tol: float = 1e-3
     grad_tol: float = 1e-2
@@ -137,6 +264,14 @@ class SolverOptions:
     compact_if_neff_lt: float = 0.0  # if >0, slice arrays to observed mask when neff below threshold
     clamp_small_sigma: bool = True  # clamp sigma_phylo toward 0 for tiny neff
     use_newton: bool = True  # toggle newton vs. scipy BFGS
+    pql_iterations: int = 3  # >1 enables iterative PQL working-response updates
+    focal_ridge_lambda: float = 1e-4  # soft prior on focal beta (bernoulli)
+    focal_ridge_lambda_poisson: Optional[float] = 1e-5  # minimal prior for RINT/gaussian copy-mode
+    use_firth: bool = True  # apply Firth bias correction to Bernoulli fixed effects
+    firth_max_iter: int = 25
+    firth_tol: float = 1e-5
+    firth_ridge_lambda: float = 1e-4
+    use_rint_poisson: bool = True  # variance-stabilize copy-number responses
 
 
 @dataclass
@@ -147,6 +282,11 @@ class SolverResult:
     se_beta: float
     z_beta: float
     wald_p: float
+    beta_ci_low: float
+    beta_ci_high: float
+    odds_ratio: float
+    odds_ratio_ci_low: float
+    odds_ratio_ci_high: float
     neff: float | None
     success: bool
     converged: bool
@@ -193,6 +333,77 @@ def _safe_covariates(covariates: Optional[Array], n: int) -> Tuple[Optional[Arra
     if cov.shape[0] != n:
         raise ValueError(f"covariates shape {cov.shape} does not match n={n}")
     return cov, int(cov.shape[1])
+
+
+def _pad_inputs_for_solver(
+    x: np.ndarray,
+    y: np.ndarray,
+    P_cov: np.ndarray,
+    offset: Optional[np.ndarray],
+    covariates: Optional[np.ndarray],
+    weights: Optional[np.ndarray],
+    pad_to_n: Optional[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]:
+    x_arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    if x_arr.shape[0] != y_arr.shape[0]:
+        raise ValueError("x_pheno and y must have the same length")
+    n = x_arr.shape[0]
+
+    def _prep_vec(vec: Optional[np.ndarray], fill: float) -> np.ndarray:
+        if vec is None:
+            base = np.full(n, fill, dtype=np.float64)
+        else:
+            arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+            if arr.shape[0] != n:
+                raise ValueError(f"Vector length {arr.shape[0]} does not match n={n}")
+            base = arr
+        return base
+
+    offset_arr = _prep_vec(offset, 0.0)
+    weights_arr = _prep_vec(weights, 1.0)
+    cov_arr = None
+    if covariates is not None:
+        cov_np = np.asarray(covariates, dtype=np.float64)
+        if cov_np.ndim == 1:
+            cov_np = cov_np.reshape(-1, 1)
+        if cov_np.shape[0] != n:
+            raise ValueError(f"covariates shape {cov_np.shape} does not match n={n}")
+        cov_arr = cov_np
+
+    P_arr = np.asarray(P_cov, dtype=np.float64)
+    if P_arr.shape[0] != n or P_arr.shape[1] != n:
+        raise ValueError(f"Covariance shape {P_arr.shape} does not match n={n}")
+
+    if pad_to_n is None or int(pad_to_n) == n:
+        mask = np.ones(n, dtype=np.float64)
+        return x_arr, y_arr, P_arr, offset_arr, cov_arr, weights_arr, mask
+
+    pad_target = int(pad_to_n)
+    if pad_target < n:
+        raise ValueError(f"pad_to_n={pad_target} smaller than current n={n}")
+
+    def _pad_vec(vec: np.ndarray, fill: float) -> np.ndarray:
+        if vec.shape[0] == pad_target:
+            return vec
+        pad_len = pad_target - vec.shape[0]
+        pad_block = np.full(pad_len, fill, dtype=vec.dtype)
+        return np.concatenate([vec, pad_block], axis=0)
+
+    x_pad = _pad_vec(x_arr, 0.0)
+    y_pad = _pad_vec(y_arr, 0.0)
+    offset_pad = _pad_vec(offset_arr, 0.0)
+    weights_pad = _pad_vec(weights_arr, 0.0)
+    cov_pad = cov_arr
+    if cov_pad is not None:
+        pad_rows = pad_target - cov_pad.shape[0]
+        if pad_rows > 0:
+            cov_pad = np.vstack([cov_pad, np.zeros((pad_rows, cov_pad.shape[1]), dtype=cov_pad.dtype)])
+    mask = np.zeros(pad_target, dtype=np.float64)
+    mask[:n] = 1.0
+    P_pad = np.eye(pad_target, dtype=np.float64)
+    P_pad[:n, :n] = P_arr
+    return x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask
 
 
 def _zscore(x: Array, mask: Array) -> Array:
@@ -293,42 +504,69 @@ def solve_ridge_fallback(
     if LogisticRegression is None:
         return {"error": "sklearn not installed", "method": "fallback_ridge"}
 
-    X_cols = [np.ones(len(x_pheno)), x_pheno]
+    x_vec = np.asarray(x_pheno, dtype=float).reshape(-1, 1)
+    feature_cols = [x_vec]
     if covariates is not None:
         cov_np = np.asarray(covariates, dtype=float)
         if cov_np.ndim == 1:
             cov_np = cov_np.reshape(-1, 1)
         if cov_np.shape[0] != len(x_pheno):
             raise ValueError(f"covariates shape {cov_np.shape} does not match n={len(x_pheno)}")
-        X_cols.append(cov_np)
-    X = np.column_stack(X_cols)
+        feature_cols.append(cov_np)
+    X_feat = np.hstack(feature_cols)
 
     sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
     if family == "bernoulli":
         C_val = 1.0 / max(ridge_lambda, 1e-4)
-        model = LogisticRegression(fit_intercept=False, C=C_val, solver="lbfgs", max_iter=500)
-        model.fit(X, y, sample_weight=sw)
-        beta = float(model.coef_[0][1])
-        probs = model.predict_proba(X)[:, 1]
-        W = np.diag(probs * (1 - probs) + 1e-8)
-        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
+        model = LogisticRegression(fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500)
+        model.fit(X_feat, y, sample_weight=sw)
+        beta = float(model.coef_[0][0])
+        probs = model.predict_proba(X_feat)[:, 1]
+        work_w = probs * (1 - probs) + 1e-8
+        if sw is not None:
+            work_w = work_w * sw
+        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
+        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
+        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
         try:
             cov = np.linalg.inv(H)
             se = float(np.sqrt(cov[1, 1]))
         except Exception:
             se = float("nan")
+        n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
     elif family == "poisson":
-        model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=False, max_iter=500)
-        model.fit(X, y, sample_weight=sw)
-        beta = float(model.coef_[1])
-        mu = model.predict(X)
-        W = np.diag(mu + 1e-8)
-        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
+        model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
+        model.fit(X_feat, y, sample_weight=sw)
+        beta = float(model.coef_[0])
+        mu = model.predict(X_feat)
+        work_w = mu + 1e-8
+        if sw is not None:
+            work_w = work_w * sw
+        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
+        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
+        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
         try:
             cov = np.linalg.inv(H)
             se = float(np.sqrt(cov[1, 1]))
         except Exception:
             se = float("nan")
+        n_iter = int(getattr(model, "n_iter_", 0))
+    elif family == "gaussian":
+        y_vec = np.asarray(y, dtype=float)
+        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
+        weights = np.ones(len(x_pheno), dtype=float) if sw is None else np.asarray(sw, dtype=float)
+        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
+        W = weights[:, None]
+        H = X_design.T @ (W * X_design) + np.diag(penalty_diag)
+        b = X_design.T @ (weights * y_vec)
+        coef = np.linalg.solve(H, b)
+        beta = float(coef[1])
+        resid = y_vec - X_design @ coef
+        dof = max(len(y_vec) - X_design.shape[1], 1)
+        sigma2 = float(np.sum(weights * resid**2) / dof)
+        cov = np.linalg.inv(H)
+        se = float(np.sqrt(max(sigma2 * cov[1, 1], 1e-12)))
+        n_iter = 0
     else:
         return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
 
@@ -349,7 +587,7 @@ def solve_ridge_fallback(
         "converged": True,
         "success": True,
         "max_grad": 0.0,
-        "n_iter": 0,
+        "n_iter": int(n_iter),
         "fun": 0.0,
         "hessian_ok": True,
         "method": "fallback_ridge",
@@ -367,6 +605,7 @@ def _pql_loss(
     weights: Array,
     ridge_lambda: float,
     ridge_lambda_cov: float,
+    focal_ridge_lambda: float,
     family: Family,
     clamp_small_sigma: bool,
 ) -> Array:
@@ -395,19 +634,43 @@ def _pql_loss(
     elif family == "poisson":
         rate = jnp.exp(jnp.clip(eta, -30.0, 30.0))
         ll_point = y * jnp.log(rate + 1e-12) - rate - jax.lax.lgamma(y + 1.0)
+    elif family == "gaussian":
+        ll_point = -0.5 * (y - eta) ** 2
     else:
         raise ValueError(f"Unsupported family: {family}")
 
     w = weights * mask
     log_lik = jnp.sum(ll_point * w)
     log_prior_u = -0.5 * jnp.sum((u_raw * mask) ** 2)
-    log_prior_beta = -0.5 * ridge_lambda * (beta**2)
+    log_prior_beta = -0.5 * focal_ridge_lambda * (beta**2)
     log_prior_gamma = 0.0
     if covariates is not None:
         log_prior_gamma = -0.5 * ridge_lambda_cov * jnp.sum(gamma**2)
     log_prior_sigma = -0.5 * (log_sigma**2)
 
-    return -(log_lik + log_prior_u + log_prior_beta + log_prior_gamma + log_prior_sigma)
+    penalty = 0.0
+    if family == "gaussian":
+        total_var = 1.0 + sigma_phylo**2
+        penalty = 50.0 * (total_var - 1.0) ** 2
+
+    return -(log_lik + log_prior_u + log_prior_beta + log_prior_gamma + log_prior_sigma) + penalty
+
+
+def _linear_predictor(params, x_pheno, offset, covariates, L_phylo, mask):
+    alpha = params[0]
+    beta = params[1]
+    idx = 2
+    cov_term = 0.0
+    if covariates is not None:
+        n_cov = covariates.shape[1]
+        gamma = params[idx : idx + n_cov]
+        cov_term = jnp.dot(covariates, gamma)
+        idx += n_cov
+    log_sigma = params[idx]
+    u_raw = params[idx + 1 :]
+    sigma_phylo = jnp.exp(log_sigma)
+    u = sigma_phylo * (L_phylo @ (u_raw * mask))
+    return alpha + beta * x_pheno + offset + cov_term + u
 
 
 def _grad_hess_metrics(loss_fn, params, jitter: float) -> tuple[float, float, float, bool]:
@@ -557,79 +820,117 @@ def fit_glmm_laplace(
 
     ridge_lambda_cov = float(opts.ridge_lambda)
 
-    loss_fn = functools.partial(
-        _pql_loss,
-        x_pheno=x,
-        y=y_arr,
-        L_phylo=L,
-        offset=offset_arr,
-        mask=mask_arr,
-        covariates=cov_used,
-        weights=weights_used,
-        ridge_lambda=opts.ridge_lambda,
-        ridge_lambda_cov=ridge_lambda_cov,
-        family=family,
-        clamp_small_sigma=opts.clamp_small_sigma,
-    )
-    loss_fn_jit = jit(loss_fn)
-
-    use_newton = bool(opts.use_newton)
-
-    if use_newton:
-        @jit
-        def newton_step(params, damping):
-            g = jax.grad(loss_fn_jit)(params)
-            H = jax.hessian(loss_fn_jit)(params)
-            H_damp = H + damping * jnp.eye(H.shape[0])
-            L_H = jnp.linalg.cholesky(H_damp)
-            step = jsp.linalg.cho_solve((L_H, True), -g)
-            return params + step, jnp.max(jnp.abs(g))
-
-        params = init_params
-        damping = 1.0
-        nit = 0
-        success = False
-        for i in range(max(1, opts.maxiter)):
-            nit = i + 1
-            try:
-                new_params, max_g = newton_step(params, damping)
-                loss_prev = loss_fn_jit(params)
-                loss_new = loss_fn_jit(new_params)
-                if loss_new < loss_prev:
-                    params = new_params
-                    damping = jnp.maximum(1e-4, damping * 0.5)
-                    if float(max_g) < opts.grad_tol:
-                        success = True
-                        break
-                else:
-                    damping = damping * 5.0
-            except Exception:
-                damping = damping * 10.0
-                continue
-        best = params
+    if family == "bernoulli":
+        focal_lambda_base = float(opts.focal_ridge_lambda)
     else:
-        res = optimize.minimize(
-            loss_fn_jit,
-            init_params,
-            method="BFGS",
-            tol=opts.tol,
-            options={"maxiter": opts.maxiter},
-        )
-        best = res.x
-        success = bool(res.success)
-        nit = getattr(res, "nit", opts.maxiter)
+        lam = opts.focal_ridge_lambda_poisson
+        if lam is None:
+            lam = opts.ridge_lambda
+        focal_lambda_base = float(lam)
 
-    # Ensure we always have a placeholder result object for downstream logging
-    if use_newton:
-        newton_fun = float(loss_fn(best))
-        res = types.SimpleNamespace(
-            success=success,
-            nit=nit,
-            fun=newton_fun,
-            message="newton",
+    def _build_loss(y_target, w_target, fam):
+        return functools.partial(
+            _pql_loss,
+            x_pheno=x,
+            y=jnp.asarray(y_target, dtype=jnp.float64),
+            L_phylo=L,
+            offset=offset_arr,
+            mask=mask_arr,
+            covariates=cov_used,
+            weights=jnp.asarray(w_target, dtype=jnp.float64),
+            ridge_lambda=opts.ridge_lambda,
+            ridge_lambda_cov=ridge_lambda_cov,
+            focal_ridge_lambda=focal_lambda_base,
+            family=fam,
+            clamp_small_sigma=opts.clamp_small_sigma,
         )
 
-    grad_best = jax.grad(loss_fn)(best)
+    def _run_solver(init_params_local, loss_fn_local):
+        loss_fn_jit = jit(loss_fn_local)
+        use_newton = bool(opts.use_newton)
+        if use_newton:
+            @jit
+            def newton_step(params, damping):
+                g = jax.grad(loss_fn_jit)(params)
+                H = jax.hessian(loss_fn_jit)(params)
+                H_damp = H + damping * jnp.eye(H.shape[0])
+                L_H = jnp.linalg.cholesky(H_damp)
+                step = jsp.linalg.cho_solve((L_H, True), -g)
+                return params + step, jnp.max(jnp.abs(g))
+
+            params_local = init_params_local
+            damping = 1.0
+            nit = 0
+            success = False
+            for i in range(max(1, opts.maxiter)):
+                nit = i + 1
+                try:
+                    new_params, max_g = newton_step(params_local, damping)
+                    loss_prev = loss_fn_jit(params_local)
+                    loss_new = loss_fn_jit(new_params)
+                    if loss_new < loss_prev:
+                        params_local = new_params
+                        damping = jnp.maximum(1e-4, damping * 0.5)
+                        if float(max_g) < opts.grad_tol:
+                            success = True
+                            break
+                    else:
+                        damping = damping * 5.0
+                except Exception:
+                    damping = damping * 10.0
+                    continue
+            best_local = params_local
+            res_local = types.SimpleNamespace(
+                success=success,
+                nit=nit,
+                fun=float(loss_fn_local(best_local)),
+                message="newton",
+            )
+        else:
+            res_local = optimize.minimize(
+                loss_fn_jit,
+                init_params_local,
+                method="BFGS",
+                tol=opts.tol,
+                options={"maxiter": opts.maxiter},
+            )
+            best_local = res_local.x
+        return best_local, res_local, loss_fn_local, loss_fn_jit
+
+    total_iters = max(1, int(opts.pql_iterations))
+    current_family = family
+    current_y = y_arr
+    current_weights = weights_used
+    params = init_params
+    res = None
+    loss_fn_final = None
+    loss_fn_final_jit = None
+    for iter_idx in range(total_iters):
+        loss_fn = _build_loss(current_y, current_weights, current_family)
+        params, res, loss_fn_final, loss_fn_final_jit = _run_solver(params, loss_fn)
+        if family == "bernoulli" and (iter_idx + 1) < total_iters:
+            eta = _linear_predictor(
+                params,
+                x,
+                offset_arr,
+                cov_used,
+                L,
+                mask_arr,
+            )
+            mu = jax.nn.sigmoid(jnp.clip(eta, -20.0, 20.0))
+            mu = jnp.clip(mu, 1e-5, 1.0 - 1e-5)
+            w_pql = jnp.clip(mu * (1.0 - mu), 1e-3, 0.25)
+            z = eta + (jnp.asarray(y_arr) - mu) / w_pql
+            current_y = np.asarray(z, dtype=float)
+            current_weights = np.asarray(weights_used * w_pql, dtype=float)
+            current_family = "gaussian"
+            continue
+        break
+    best = params
+    success = bool(getattr(res, "success", False))
+    best_np = np.asarray(best, dtype=np.float64)
+
+    grad_best = jax.grad(loss_fn_final)(best)
     log_sigma_idx = 2 + n_cov_used
     max_grad_fixed = float(jnp.max(jnp.abs(grad_best[: log_sigma_idx + 1])))  # alpha, beta, gamma..., log_sigma
     max_grad = max_grad_fixed
@@ -637,7 +938,7 @@ def fit_glmm_laplace(
 
     hessian_ok = True
     try:
-        H = jax.hessian(loss_fn)(best)
+        H = jax.hessian(loss_fn_final)(best)
         H_reg = H + opts.hessian_jitter * jnp.eye(H.shape[0])
         L_H = jnp.linalg.cholesky(H_reg)
         H_inv = jsp.linalg.cho_solve((L_H, True), jnp.eye(H.shape[0]))
@@ -663,25 +964,89 @@ def fit_glmm_laplace(
         except Exception:
             pass
 
-    beta_hat = float(best[1])
+    alpha_hat = float(best_np[0])
+    beta_hat = float(best_np[1])
     se_beta = float(np.sqrt(var_beta)) if np.isfinite(var_beta) and var_beta > 0 else float("nan")
     z_beta = float(beta_hat / se_beta) if np.isfinite(se_beta) and se_beta > 0 else float("nan")
     wald_p = float(2.0 * jstats.norm.sf(abs(z_beta))) if np.isfinite(z_beta) else float("nan")
 
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
+    firth_status = None
+    if opts.use_firth and family == "bernoulli":
+        try:
+            offset_total = np.asarray(offset_arr, dtype=np.float64)
+            cov_zero = np.zeros(n_cov_used, dtype=np.float64)
+            warm_seed = np.concatenate([np.asarray(warm[0:2], dtype=np.float64), cov_zero])
+            best_seed = np.asarray(best_np[: 2 + n_cov_used], dtype=np.float64)
+            best_seed = np.clip(np.nan_to_num(best_seed, nan=0.0), -10.0, 10.0)
+            zero_seed = np.zeros_like(best_seed)
+            firth_inits = [warm_seed, best_seed, zero_seed]
+            firth_res = None
+            for beta_seed in firth_inits:
+                firth_try = _run_firth_refit(
+                    x,
+                    y_arr,
+                    cov_used,
+                    offset_total,
+                    weights_used,
+                    mask_arr,
+                    beta_seed,
+                    opts,
+                )
+                firth_res = firth_try
+                if firth_try and firth_try.get("success") and firth_try.get("cov") is not None:
+                    break
+            if firth_res and firth_res.get("success") and firth_res.get("cov") is not None:
+                firth_beta = firth_res["beta"]
+                firth_cov = firth_res["cov"]
+                alpha_hat = float(firth_beta[0])
+                beta_hat = float(firth_beta[1])
+                cov_beta = float(firth_cov[1, 1]) if firth_cov.shape[0] > 1 else float("nan")
+                if np.isfinite(cov_beta) and cov_beta > 0:
+                    se_beta = float(np.sqrt(cov_beta))
+                z_beta = float(beta_hat / se_beta) if np.isfinite(se_beta) and se_beta > 0 else float("nan")
+                wald_p = float(2.0 * jstats.norm.sf(abs(z_beta))) if np.isfinite(z_beta) else float("nan")
+                firth_status = "firth_refit"
+                max_grad = max(max_grad, float(firth_res.get("grad_norm", 0.0)))
+            elif firth_res is not None:
+                firth_status = "firth_failed"
+        except Exception:
+            firth_status = "firth_error"
     neff = None
     try:
         neff = _calculate_neff_from_cholesky(L)
     except Exception:
         neff = None
 
+    def _ci_from_beta(beta_val: float, se_val: float) -> tuple[float, float, float, float, float]:
+        if not (np.isfinite(beta_val) and np.isfinite(se_val) and se_val > 0):
+            return (float("nan"),) * 5
+        crit_local = float(jstats.norm.ppf(0.975))
+        beta_low = float(beta_val - crit_local * se_val)
+        beta_high = float(beta_val + crit_local * se_val)
+        or_mid = float(np.exp(beta_val))
+        or_low = float(np.exp(beta_low))
+        or_high = float(np.exp(beta_high))
+        return beta_low, beta_high, or_mid, or_low, or_high
+
+    beta_ci_low, beta_ci_high, odds_ratio, odds_ratio_ci_low, odds_ratio_ci_high = _ci_from_beta(beta_hat, se_beta)
+
+    message_out = str(getattr(res, "message", ""))
+    if firth_status:
+        message_out = f"{message_out}|{firth_status}" if message_out else firth_status
+
     return SolverResult(
-        alpha=float(best[0]),
+        alpha=alpha_hat,
         beta=beta_hat,
         sigma_phylo=sigma_phylo,
         se_beta=se_beta,
         z_beta=z_beta,
         wald_p=wald_p,
+        beta_ci_low=beta_ci_low,
+        beta_ci_high=beta_ci_high,
+        odds_ratio=odds_ratio,
+        odds_ratio_ci_low=odds_ratio_ci_low,
+        odds_ratio_ci_high=odds_ratio_ci_high,
         neff=neff,
         success=bool(res.success),
         converged=converged,
@@ -689,7 +1054,7 @@ def fit_glmm_laplace(
         n_iter=int(getattr(res, "nit", 0)),
         fun=float(res.fun),
         hessian_ok=hessian_ok,
-        message=str(getattr(res, "message", "")),
+        message=message_out,
     )
 
 
@@ -754,10 +1119,16 @@ def solve_glmm_robust(
     max_iter: int | None = None,
     options: SolverOptions | None = None,
     rho_blend: float = 0.0,
+    pad_to_n: Optional[int] = None,
 ) -> dict:
     """Tiered solver: try full phylogenetic PQL, fall back to ridge GLM.
 
     Returns a plain dict so callers (e.g., sims) can inspect fallback usage.
+
+    The optional ``pad_to_n`` argument pads ``(x, y, covariates, weights)`` and the
+    covariance matrix to a fixed length with mask-weighted zeros so that JAX can
+    reuse a single compiled executable across orthogroups with different numbers
+    of observed species.
     """
 
     opts = options or SolverOptions(ridge_lambda=ridge_lambda)
@@ -765,40 +1136,59 @@ def solve_glmm_robust(
     if max_iter is not None:
         opts.maxiter = int(max_iter)
 
+    x_vec = np.asarray(x_pheno, dtype=np.float64)
+    y_vec = np.asarray(y, dtype=np.float64)
+    response_transform = None
+    if family == "poisson" and bool(getattr(opts, "use_rint_poisson", True)):
+        y_vec = rank_inverse_normal(y_vec)
+        response_transform = "rank_inverse_normal"
+
+    family_used = family
+    if response_transform and family == "poisson":
+        family_used = "gaussian"
+
     # 0) Blend covariance (Pagel's lambda style): P' = (1 - rho) P + rho I
     rho_blend = float(max(0.0, min(1.0, rho_blend)))
     if rho_blend > 0.0:
         P_blend = (1.0 - rho_blend) * np.asarray(P_cov, float) + rho_blend * np.eye(P_cov.shape[0])
     else:
         P_blend = np.asarray(P_cov, float)
+    if family_used == "gaussian":
+        P_blend = covariance_to_correlation(P_blend)
 
     # 1) Short-circuit for near-independence: if rho is very high, use ridge GLM
     if rho_blend >= 0.85:
         res = solve_ridge_fallback(
-            x_pheno,
-            y,
-            family=family,
+            x_vec,
+            y_vec,
+            family=family_used,
             ridge_lambda=ridge_lambda,
             covariates=covariates,
             sample_weight=weights,
         )
         # For consistency, n_eff under pure independence is just N (not phylo-based)
         res.update({
-            "n_eff": float(len(y)),
+            "n_eff": float(len(y_vec)),
             "method": "fallback_ridge_high_rho",
             "note": f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM (no random effect).",
             "rho_blend": rho_blend,
             "rho_used": rho_blend,
+            "solver_method": "ridge",
+            "solver_iterations": int(res.get("n_iter", 0)),
+            "solver_condition": "high_rho",
+            "family_fit": family_used,
         })
+        if response_transform:
+            res["transform"] = response_transform
         return res
 
     # 2) Effective sample size check on blended matrix
     n_eff = calculate_neff_from_cov(P_blend)
     if np.isfinite(n_eff) and n_eff < neff_threshold:
         res = solve_ridge_fallback(
-            x_pheno,
-            y,
-            family=family,
+            x_vec,
+            y_vec,
+            family=family_used,
             ridge_lambda=ridge_lambda,
             covariates=covariates,
             sample_weight=weights,
@@ -809,28 +1199,44 @@ def solve_glmm_robust(
             "note": f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
             "rho_blend": rho_blend,
             "rho_used": rho_blend,
+            "solver_method": "ridge",
+            "solver_iterations": int(res.get("n_iter", 0)),
+            "solver_condition": "low_neff",
+            "family_fit": family_used,
         })
+        if response_transform:
+            res["transform"] = response_transform
         return res
 
     # 3) Attempt phylogenetic Newton/PQL on blended covariance
     failure_reason = "unknown"
+    x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask_pad = _pad_inputs_for_solver(
+        x_vec,
+        y_vec,
+        P_blend,
+        offset,
+        covariates,
+        weights,
+        pad_to_n,
+    )
     try:
-        L = np.linalg.cholesky(np.asarray(P_blend, float) + 1e-6 * np.eye(P_blend.shape[0]))
-        mask = np.ones_like(x_pheno, dtype=float)
+        L = np.linalg.cholesky(np.asarray(P_pad, float) + 1e-6 * np.eye(P_pad.shape[0]))
         res_pql = fit_glmm_laplace(
-            x_pheno,
-            y,
+            x_pad,
+            y_pad,
             L,
-            offset=offset,
-            covariates=covariates,
-            weights=weights,
-            mask=mask,
-            family=family,
+            offset=offset_pad,
+            covariates=cov_pad,
+            weights=weights_pad,
+            mask=mask_pad,
+            family=family_used,
             options=opts,
         )
 
         if res_pql.converged and np.isfinite(res_pql.z_beta):
-            return {
+            firth_used = "firth_refit" in (res_pql.message or "")
+            solver_method = "firth" if firth_used else ("pql_newton" if opts.use_newton else "pql_bfgs")
+            out = {
                 "beta": res_pql.beta,
                 "se_beta": res_pql.se_beta,
                 "z_beta": res_pql.z_beta,
@@ -848,7 +1254,14 @@ def solve_glmm_robust(
                 "rho_blend": rho_blend,
                 "rho_used": rho_blend,
                 "note": None,
+                "solver_method": solver_method,
+                "solver_iterations": int(res_pql.n_iter),
+                "solver_condition": "converged",
+                "family_fit": family_used,
             }
+            if response_transform:
+                out["transform"] = response_transform
+            return out
         else:
             failure_reason = (
                 f"PQL convergence failed: success={res_pql.converged}, max_grad={res_pql.max_grad:.4f}, "
@@ -859,9 +1272,9 @@ def solve_glmm_robust(
 
     # 3) Fallback
     res_fb = solve_ridge_fallback(
-        x_pheno,
-        y,
-        family=family,
+        x_vec,
+        y_vec,
+        family=family_used,
         ridge_lambda=ridge_lambda,
         covariates=covariates,
         sample_weight=weights,
@@ -871,7 +1284,13 @@ def solve_glmm_robust(
         "note": f"PQL failed or did not converge; {failure_reason}",
         "rho_blend": rho_blend,
         "rho_used": rho_blend,
+        "solver_method": "ridge",
+        "solver_iterations": int(res_fb.get("n_iter", 0)),
+        "solver_condition": "pql_failure",
+        "family_fit": family_used,
     })
+    if response_transform:
+        res_fb["transform"] = response_transform
     return res_fb
 
 
@@ -887,6 +1306,7 @@ def _ridge_logistic_beta_se(x: Array, y: Array, ridge_lambda: float) -> tuple[Ar
     """
 
     X = jnp.stack([jnp.ones_like(x), x], axis=1)
+    penalty = jnp.diag(jnp.array([0.0, float(ridge_lambda)], dtype=jnp.float64))
 
     def irls_step(beta):
         eta = X @ beta
@@ -895,7 +1315,7 @@ def _ridge_logistic_beta_se(x: Array, y: Array, ridge_lambda: float) -> tuple[Ar
         # Working response
         z = eta + (y - p) / jnp.clip(W, 1e-6, None)
         XtW = X.T * W
-        H = XtW @ X + ridge_lambda * jnp.eye(2)
+        H = XtW @ X + penalty
         b = XtW @ z
         beta_new = jsp.linalg.solve(H, b)
         return beta_new
@@ -908,7 +1328,7 @@ def _ridge_logistic_beta_se(x: Array, y: Array, ridge_lambda: float) -> tuple[Ar
     p = jax.nn.sigmoid(eta)
     W = p * (1.0 - p)
     XtW = X.T * W
-    H = XtW @ X + ridge_lambda * jnp.eye(2)
+    H = XtW @ X + penalty
     cov = jnp.linalg.inv(H)
     se_beta = jnp.sqrt(jnp.maximum(cov[1, 1], 1e-12))
     return beta[1], se_beta

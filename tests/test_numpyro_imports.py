@@ -1,5 +1,17 @@
+import pytest
+
+
+try:  # pragma: no cover - optional dependency in CI
+    import numpyro.distributions as dist  # type: ignore
+except Exception:  # pragma: no cover
+    dist = None
+
+
+skip_no_numpyro = pytest.mark.skipif(dist is None, reason="NumPyro not installed")
+
+
+@skip_no_numpyro
 def test_numpyro_negativebinomial2_available():
-    import numpyro.distributions as dist
     assert hasattr(dist, "NegativeBinomial2"), "numpyro.distributions.NegativeBinomial2 is missing"
     # Smoke instantiate: accept either signature depending on numpyro version
     nb = None
@@ -15,7 +27,7 @@ def test_numpyro_negativebinomial2_available():
             continue
     assert hasattr(nb, "log_prob")
 
+@skip_no_numpyro
 def test_numpyro_negativebinomial_absent_or_skip():
-    import numpyro.distributions as dist
     # Older APIs had NegativeBinomial; in current env it's expected to be absent
     assert not hasattr(dist, "NegativeBinomial"), "Unexpected NegativeBinomial present; code should use NegativeBinomial2"

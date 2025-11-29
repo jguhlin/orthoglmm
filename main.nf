@@ -11,8 +11,10 @@ params.bridge_scale     = params.bridge_scale ?: 5.0
 params.bridge_r2_disable = params.bridge_r2_disable ?: 0.95
 params.gene_tree_glob   = params.gene_trees
 params.top_n            = params.top_n ?: 2000
-params.n_null           = params.n_null ?: 10000
+params.n_null           = params.n_null ?: 200000
 params.target_branches  = params.target_branches ?: ''
+// Optional count-matrix for matrix-mode solver runs (no gene trees)
+params.count_matrix     = params.count_matrix ?: null
 
 // ---
 // --- Main pipeline parameters ---
@@ -40,21 +42,49 @@ params.enable_qc         = true
 // --- Workflow Definition ---
 // ---
 workflow {
-    if (params.mode == 'legacy') {
+    if (params.mode == 'legacy' || params.mode == 'legacy_matrix') {
         // Original per-OG workflow
-        Channel
-            .fromPath(params.gene_trees)
-            .ifEmpty { error "No gene tree files found matching: ${params.gene_trees}" }
-            .set { ch_gene_trees }
+        if (params.mode == 'legacy_matrix') {
+            if (!params.count_matrix) {
+                error "params.count_matrix must be set when mode == 'legacy_matrix'"
+            }
+            // In matrix mode we don't stream trees; instead, read family IDs from the matrix header.
+            Channel
+                .fromPath(params.count_matrix)
+                .ifEmpty { error "Count matrix not found: ${params.count_matrix}" }
+                .map { file(cm) ->
+                    def header = cm.readLines().first()
+                    // first column is ID; skip header when building channel of IDs
+                    def ids = cm.readLines()
+                        .findAll { it && !it.startsWith(header) }
+                        .collect { it.split('\t')[0] }
+                    ids
+                }
+                .flatten()
+                .set { ch_families }
 
-        run_pipeline(ch_gene_trees)
+            run_pipeline_matrix(ch_families)
+        } else {
+            Channel
+                .fromPath(params.gene_trees)
+                .ifEmpty { error "No gene tree files found matching: ${params.gene_trees}" }
+                .set { ch_gene_trees }
 
-        if (params.enable_qc) {
-            analyze_og(ch_gene_trees)
-            concat_qc(analyze_og.out.qc)
+            run_pipeline(ch_gene_trees)
         }
 
-        concat_results(run_pipeline.out.results)
+        if (params.enable_qc) {
+            if (params.mode == 'legacy') {
+                analyze_og(ch_gene_trees)
+                concat_qc(analyze_og.out.qc)
+            }
+        }
+
+        if (params.mode == 'legacy') {
+            concat_results(run_pipeline.out.results)
+        } else {
+            concat_results(run_pipeline_matrix.out.results)
+        }
     } else {
         // Filter + Verify workflow
         if (params.traits_csv) {
@@ -95,7 +125,7 @@ process run_pipeline {
     script:
     def orthogroup_id = gene_tree.name.replace("_tree.txt", "")
     """
-    pixi run python orthoglmm/pipeline.py \
+    pixi run orthoglmm-pipeline \
         --orthogroup_id ${orthogroup_id} \
         --gene_tree_dir . \
         --species_list ${baseDir}/${params.species_list} \
@@ -112,6 +142,35 @@ process run_pipeline {
         --min_clade_size ${params.min_clade_size} \
         --max_node_tests ${params.max_node_tests} \
         --output_file ${orthogroup_id}.json
+    """
+}
+
+process run_pipeline_matrix {
+    publishDir "${params.output_dir}/logs/${task.process.toLowerCase()}/", mode: 'copy', pattern: ".command.*"
+    publishDir "${params.output_dir}/results_matrix/", mode: 'copy', pattern: "*.json"
+
+    input:
+    val family_id
+
+    output:
+    path "*.json", emit: results
+
+    script:
+    """
+    pixi run orthoglmm-pipeline \
+        --orthogroup_id ${family_id} \
+        --count_matrix ${baseDir}/${params.count_matrix} \
+        --species_list ${baseDir}/${params.species_list} \
+        --cov_matrix ${baseDir}/${params.cov_matrix} \
+        --phenotype_file ${baseDir}/${params.phenotype_file} \
+        --phenotype_column ${params.phenotype_column} \
+        --species_tree ${baseDir}/${params.species_tree} \
+        --svi-steps ${params.svi_steps} \
+        --svi-step-size ${params.svi_step_size} \
+        --mvn-jitter ${params.mvn_jitter} \
+        --posterior-samples ${params.posterior_samples} \
+        --run-node-tests False \
+        --output_file ${family_id}.json
     """
 }
 
@@ -238,7 +297,7 @@ process CALIBRATE_FILTER {
     pixi run python scripts/calibrate.py \
       --genome-wide ${gw_csv} \
       --prep-npz ${prep_npz} \
-      --n-null ${params.n_null ?: 2000} \
+      --n-null ${params.n_null ?: 200000} \
       --top-n ${params.top_n ?: 2000} \
       --seed ${params.seed ?: 0} \
       --out-prefix calibrated

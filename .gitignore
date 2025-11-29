@@ -94,11 +94,8 @@ ipython_config.py
 #   install all needed dependencies.
 #Pipfile.lock
 
-# UV
-#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#uv.lock
+# UV (we rely on pixi; keep uv lockfiles out of VCS)
+uv.lock
 
 # poetry
 #   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
@@ -123,6 +120,10 @@ ipython_config.py
 #   Pixi creates a virtual environment in the .pixi directory, just like venv module creates one
 #   in the .venv directory. It is recommended not to include this directory in version control.
 .pixi
+.pixi/rattler-cache/
+
+# Benchmark outputs
+benchmarks/results/
 
 # PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
 __pypackages__/
@@ -166,6 +167,21 @@ null_suite/
 null_suite_r2000/
 orthoglmm.md
 preamble.md
+data/amr_massachusetts
+# data inputs / outputs
+data/*.fa
+data/*.gff
+data/*.tar.bz2
+data/*.tree
+data/*.newick
+data/*.msh
+data/*.vcf.gz
+data/*.Rtab
+data/resistances.pheno
+data/flowerSize.csv
+data/fsm_file_list.txt
+runs/
+test_results/
 
 # Pyre type checker
 .pyre/
@@ -235,3 +251,39 @@ data/OG*_tree.txt
 /summary_*.csv
 /.rattler-cache/
 run_stuff.bash
+
+# Further OrthoGLMM artifacts (local runs, smoke tests, Nextflow work)
+nextflow_results/
+work/
+.nextflow*
+logs/
+trace_smoke.txt
+smoke_*/
+oct13_batch_*/
+qq_test/
+temp_dag.html
+smoke_oct13_batch_ad_manual/
+null_suite_det_strat/
+null_suite_det_test/
+orthoglmm/batches/
+tmp_summary_main.csv
+tmp_summary_metrics.csv
+tmp_summary_nodes.csv
+*_results.csv
+*.pkl
+.nextflow.log*
+test_ogs.tgz
+GC_master_clean.csv
+GC_master_clean_numeric.csv
+local.config
+test_results/
+temp_dag.html
+tests/__pycache__/
+# Internal planning / notes (ignore)
+AMR_TODO.md
+BENCHMARKS_TODO.md
+BENCHMARK_PARITY_TODO.md
+DOCS_TODO.md
+PENICILIN.md
+PUTATIVE_PAPER_OUTLINE.md
+MIGRATION_PATH.md

@@ -1,0 +1,40 @@
+site_name: OrthoGLMM Docs
+site_description: "Orthogroup-level phylogenetic GWAS toolkit"
+repo_url: https://github.com/<repo>/orthoglmm
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - toc.integrate
+markdown_extensions:
+  - admonition
+  - attr_list
+  - footnotes
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Inputs: inputs.md
+  - Workflows:
+      - Deterministic: workflows/deterministic.md
+      - Bayesian: workflows/bayesian.md
+      - Nextflow: workflows/nextflow.md
+  - CLI Reference: cli-reference.md
+  - Nulls & Calibration: nulls-and-calibration.md
+  - Verification & QC: verification.md
+  - Benchmarks: benchmarks.md
+  - API:
+      - Solver API: api/solver.md
+      - Pipeline API: api/pipeline.md
+  - Performance: performance.md
+  - Troubleshooting: troubleshooting.md
+  - Developer Guide: dev/contributing.md
+  - Code Map: dev/code-map.md

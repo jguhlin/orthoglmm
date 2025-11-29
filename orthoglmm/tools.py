@@ -16,6 +16,11 @@ from typing import Iterable, Tuple, List, Dict
 
 import numpy as np
 import pandas as pd
+from orthoglmm.nulls import (
+    isotonic_decreasing_fit,
+    mid_p_upper,
+    build_calibrator_from_null_dirs,
+)
 
 
 # ------------------------------ evaluate-null ------------------------------
@@ -95,96 +100,8 @@ def cmd_evaluate_null(args: argparse.Namespace) -> None:
             print(f"- {bayes_col}: n={x.size}, frac ≤0.05 = {frac05:.3f}")
 
 
-# ----------------------------- build-calibrator -----------------------------
-
-def mid_p_upper(obs: float, vals: Iterable[float]) -> float:
-    arr = np.array([v for v in vals if np.isfinite(v)], dtype=float)
-    if not np.isfinite(obs) or arr.size == 0:
-        return float("nan")
-    gt = int(np.sum(arr > obs))
-    eq = int(np.sum(arr == obs))
-    return (1.0 + gt + 0.5 * eq) / (1.0 + arr.size)
-
-
-def isotonic_decreasing_fit(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    order = np.argsort(x)
-    x = x[order]
-    y = y[order]
-    v = -y.copy()
-    w = np.ones_like(v)
-    means: List[float] = []
-    weights: List[float] = []
-    for i in range(v.size):
-        means.append(float(v[i]))
-        weights.append(float(w[i]))
-        while len(means) >= 2 and means[-2] > means[-1] + 1e-18:
-            m2, m1 = means[-2], means[-1]
-            w2, w1 = weights[-2], weights[-1]
-            new_w = w1 + w2
-            new_m = (w1 * m1 + w2 * m2) / new_w
-            means[-2:] = [new_m]
-            weights[-2:] = [new_w]
-    y_fit = np.empty_like(y)
-    idx = 0
-    for m, ww in zip(means, weights):
-        k = int(round(ww))
-        y_fit[idx: idx + k] = -m
-        idx += k
-    xb: List[float] = []
-    pb: List[float] = []
-    last = None
-    for xi, yi in zip(x, y_fit):
-        if last is None or abs(yi - last) > 1e-15:
-            xb.append(float(xi))
-            pb.append(float(yi))
-            last = float(yi)
-    return np.array(xb, dtype=float), np.array(pb, dtype=float)
-
-
-def collect_pairs(null_dir: Path) -> Dict[str, List[Tuple[float, float]]]:
-    pairs = {"presence": [], "copynumber": []}
-    for jf in sorted(Path(null_dir).glob("NULL_*.json")):
-        try:
-            obj = json.loads(jf.read_text())
-        except Exception:
-            continue
-        pres = obj.get("gene_presence_enrichment", {})
-        can = obj.get("canary_null", {})
-        z_obs = pres.get("stat_z_beta")
-        pool = [d.get("stat_z_beta") for d in (can.get("presence") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
-        if z_obs is not None and pool:
-            p = mid_p_upper(float(z_obs), pool)
-            if np.isfinite(p):
-                pairs["presence"].append((float(z_obs), float(p)))
-        cop = obj.get("gene_copynumber_enrichment", {})
-        zc = cop.get("stat_z_beta")
-        poolc = [d.get("stat_z_beta") for d in (can.get("copynumber") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
-        if zc is not None and poolc:
-            pc = mid_p_upper(float(zc), poolc)
-            if np.isfinite(pc):
-                pairs["copynumber"].append((float(zc), float(pc)))
-    return pairs
-
-
 def cmd_build_calibrator(args: argparse.Namespace) -> None:
-    pairs = collect_pairs(Path(args.null_dir))
-    out = {
-        "stat": "z_beta",
-        "tail": "upper",
-        "source": str(args.null_dir),
-        "created": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
-        "presence": None,
-        "copynumber": None,
-        "n_points": {k: len(v) for k, v in pairs.items()},
-    }
-    for key in ("presence", "copynumber"):
-        if not pairs[key]:
-            continue
-        z, p = zip(*pairs[key])
-        zb, pb = isotonic_decreasing_fit(np.array(z, float), np.array(p, float))
-        out[key] = {"z": list(map(float, zb)), "p": list(map(float, pb))}
+    out = build_calibrator_from_null_dirs([Path(args.null_dir)])
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(f"Wrote calibrator to {args.out}")
     for k in ("presence", "copynumber"):

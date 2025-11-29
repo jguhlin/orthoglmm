@@ -4,6 +4,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+
+try:  # pragma: no cover - guard for environments without JAX/NumPyro
+    import numpyro  # type: ignore
+except Exception:  # pragma: no cover
+    numpyro = None
+
+
+skip_no_numpyro = pytest.mark.skipif(
+    numpyro is None, reason="NumPyro not installed; pipeline CLI exercises numpyro/JAX"
+)
+
 
 def write_minimal_inputs(tmp: Path):
     # Species list
@@ -29,6 +42,7 @@ def run_pipeline(tmp: Path, args: list[str]):
     )
 
 
+@skip_no_numpyro
 def test_missing_gene_tree_writes_error_and_stderr(tmp_path: Path):
     tmp = tmp_path
     write_minimal_inputs(tmp)
@@ -70,6 +84,7 @@ def test_missing_gene_tree_writes_error_and_stderr(tmp_path: Path):
     assert "error" in data and "Error loading gene tree" in data["error"]
 
 
+@skip_no_numpyro
 def test_quick_smoke_run_no_node_tests(tmp_path: Path):
     tmp = tmp_path
     write_minimal_inputs(tmp)
@@ -117,4 +132,3 @@ def test_quick_smoke_run_no_node_tests(tmp_path: Path):
     data = json.loads(out_json.read_text())
     assert data.get("orthogroup_id") == og
     assert data.get("schema_version") == 2
-

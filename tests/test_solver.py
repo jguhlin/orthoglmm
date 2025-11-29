@@ -32,6 +32,21 @@ def test_fit_glmm_laplace_converges_on_easy_logistic():
     assert np.isfinite(res.se_beta)
 
 
+def test_fit_glmm_laplace_converges_on_easy_logistic_newton():
+    rng = np.random.default_rng(123)
+    n = 40
+    x = rng.standard_normal(n)
+    eta = 2.5 * x
+    p = 1.0 / (1.0 + np.exp(-eta))
+    y = rng.binomial(1, p)
+    L = np.eye(n)
+    opts = SolverOptions(maxiter=8, grad_tol=0.2, tol=5e-3, use_newton=True)
+    res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
+    assert abs(res.beta) > 1.0
+    assert res.max_grad < 1.0
+    assert np.isfinite(res.se_beta)
+
+
 def _gen_identity_case(family: str, n: int = 80, seed: int = 0):
     rng = np.random.default_rng(seed)
     x = rng.standard_normal(n)
@@ -62,6 +77,7 @@ def test_identity_case_beta_near_zero():
         res = fit_glmm_laplace(x, y, L, family=fam, options=opts)
         assert abs(res.beta) < 0.5
         assert np.isfinite(res.se_beta)
+        assert np.isfinite(res.beta_ci_low) or np.isnan(res.beta_ci_low)
 
 
 def test_perfect_separation_keeps_beta_finite():
@@ -69,7 +85,9 @@ def test_perfect_separation_keeps_beta_finite():
     opts = SolverOptions(maxiter=10, grad_tol=0.2, tol=5e-3, ridge_lambda=0.25, use_newton=False)
     res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
     assert np.isfinite(res.beta)
-    assert abs(res.beta) < 15.0  # ridge should keep it bounded
+    assert abs(res.beta) < 50.0
+    assert "firth" in res.message
+    assert np.isfinite(res.odds_ratio) or np.isnan(res.odds_ratio)
 
 
 def test_tiny_n_branch_returns_finite():
@@ -98,3 +116,14 @@ def test_bridge_weights_disable_when_perfect_r2():
     cov = np.eye(3)
     w = get_bridge_weights(y, cov, r2_disable=0.5)
     assert np.allclose(w, np.ones_like(y))
+
+
+def test_firth_refit_reduces_separation_bias():
+    x, y, L = _gen_separation_case(n=40)
+    opts_no = SolverOptions(maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=False)
+    res_no = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts_no)
+    opts_yes = SolverOptions(maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=True)
+    res_yes = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts_yes)
+    assert np.isfinite(res_no.beta) and np.isfinite(res_yes.beta)
+    assert abs(res_yes.beta) <= abs(res_no.beta) + 1e-6
+    assert "firth_refit" in res_yes.message

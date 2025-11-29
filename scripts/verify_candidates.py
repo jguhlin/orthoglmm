@@ -1,0 +1,496 @@
+"""Phase 3: Verification heuristics for top orthogroup candidates.
+
+This script is intentionally conservative: if required inputs are missing or a
+heuristic cannot be computed, the corresponding column is filled with ``NA`` so
+the pipeline can still progress.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import warnings
+import json
+
+import numpy as np
+import pandas as pd
+import dendropy
+
+try:
+    from ete3 import Tree  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    Tree = None  # sentinel so we can raise a friendlier error later
+
+from orthoglmm.nulls import lambda_null_quantile
+from orthoglmm.pipeline import generate_predictors_from_tree
+
+
+def _load_tree(path: str) -> "Tree":
+    if Tree is None:
+        raise RuntimeError("ete3 is required for convergence counting; install ete3")
+    return Tree(path)
+
+
+def load_trait(phenotype_csv: str, value_col: str, species_col: str = "Species") -> pd.Series:
+    df = pd.read_csv(phenotype_csv, sep=None, engine="python")
+    df.columns = df.columns.str.strip()
+    if species_col not in df.columns or value_col not in df.columns:
+        raise ValueError(f"Phenotype file must contain columns {species_col} and {value_col}")
+
+    sr = df.set_index(species_col)[value_col]
+
+    def to_binary_or_nan(x):
+        val = str(x).strip().lower()
+        pos = {"yes", "eusocial", "1", "1.0", "true"}
+        neg = {"no", "solitary", "0", "0.0", "false"}
+        missing = {"", "na", "nan", "none", "unknown"}
+        if val in pos:
+            return 1.0
+        if val in neg:
+            return 0.0
+        if val in missing:
+            return np.nan
+        try:
+            return float(val)
+        except Exception:
+            return np.nan
+
+    sr_num = sr.apply(to_binary_or_nan)
+    return sr_num
+
+
+def load_genotypes(genotype_csv: str, species_col: str = "Species", og_col: str = "orthogroup_id",
+                   presence_col: str = "presence", copy_col: str = "copy_number") -> pd.DataFrame:
+    # Allow automatic delimiter inference so tabs/commas both work for wide tables
+    df = pd.read_csv(genotype_csv, sep=None, engine="python")
+    if og_col not in df.columns:
+        if species_col not in df.columns:
+            raise ValueError(f"Genotype table must have either a {og_col} column or be wide with a {species_col} column")
+        wide = df.set_index(species_col)
+        melted = wide.reset_index().melt(id_vars=species_col, var_name=og_col, value_name="value")
+        melted[presence_col] = (melted["value"] > 0).astype(int)
+        melted[copy_col] = melted["value"]
+        return melted
+    # ensure presence/copy columns exist
+    if presence_col not in df.columns:
+        df[presence_col] = (df[copy_col] if copy_col in df.columns else df.iloc[:, 0] * 0 + 1) > 0
+    if copy_col not in df.columns:
+        df[copy_col] = df[presence_col]
+    return df
+
+
+def build_lookup_from_gene_trees(og_ids, gene_tree_dir: str, species_list_file: str, presence_col: str, copy_col: str):
+    species_list = [sp.strip() for sp in Path(species_list_file).read_text().splitlines() if sp.strip()]
+    presence_lookup = {}
+    copy_lookup = {}
+    for og in og_ids:
+        tree_path = Path(gene_tree_dir) / f"{og}_tree.txt"
+        if not tree_path.exists():
+            continue
+        try:
+            t = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
+            x_presence, x_copynumber = generate_predictors_from_tree(t, species_list)
+            presence_lookup[og] = pd.Series(x_presence.astype(int), index=species_list, name=presence_col)
+            copy_lookup[og] = pd.Series(x_copynumber.astype(int), index=species_list, name=copy_col)
+        except Exception:
+            continue
+    return presence_lookup, copy_lookup
+
+
+def _align_vectors(trait_map: pd.Series, gene_map: pd.Series):
+    common = trait_map.index.intersection(gene_map.index)
+    if common.empty:
+        return None, None, []
+    t = trait_map.loc[common].astype(float).to_numpy()
+    g = gene_map.loc[common].astype(float).to_numpy()
+    return t, g, list(common)
+
+
+def calculate_specificity(trait_vec: np.ndarray, gene_vec: np.ndarray) -> float:
+    if trait_vec is None or gene_vec is None or trait_vec.size == 0:
+        return np.nan
+    tn = np.sum((trait_vec == 0) & (gene_vec == 0))
+    fp = np.sum((trait_vec == 0) & (gene_vec == 1))
+    denom = tn + fp
+    if denom == 0:
+        return np.nan
+    return float(tn / denom)
+
+
+def count_convergence(tree_newick: str, phenotype_map: dict, gene_map: dict) -> int:
+    if Tree is None:
+        warnings.warn("ete3 not installed; convergence count skipped", RuntimeWarning)
+        return np.nan
+    t = _load_tree(tree_newick)
+
+    for node in t.traverse("postorder"):
+        if node.is_leaf():
+            node.p_set = {phenotype_map.get(node.name, 0)}
+            node.g_set = {gene_map.get(node.name, 0)}
+        else:
+            child_p = [c.p_set for c in node.children]
+            inter_p = set.intersection(*child_p)
+            node.p_set = inter_p if inter_p else set.union(*child_p)
+
+            child_g = [c.g_set for c in node.children]
+            inter_g = set.intersection(*child_g)
+            node.g_set = inter_g if inter_g else set.union(*child_g)
+
+    events = 0
+    for node in t.traverse("preorder"):
+        if node.is_root():
+            continue
+        p_curr = list(node.p_set)[0]
+        p_parent = list(node.up.p_set)[0]
+        g_curr = list(node.g_set)[0]
+        g_parent = list(node.up.g_set)[0]
+        if (p_curr != p_parent) and (g_curr != g_parent) and (p_curr == g_curr):
+            events += 1
+    return int(events)
+
+
+def calculate_dosage_z_score(copy_vec: np.ndarray, trait_vec: np.ndarray) -> float:
+    if copy_vec is None or trait_vec is None or copy_vec.size == 0:
+        return np.nan
+    high_cn = (copy_vec > 2).astype(int)
+    if np.sum(high_cn) < 5:
+        return np.nan
+    # simple z = correlation scaled
+    centered = high_cn - high_cn.mean()
+    t_center = trait_vec - trait_vec.mean()
+    denom = np.sqrt(np.sum(centered**2) * np.sum(t_center**2))
+    if denom == 0:
+        return np.nan
+    r = np.sum(centered * t_center) / denom
+    return float(r * np.sqrt(len(high_cn)))
+
+
+def calculate_loco_stability(tree_newick: str, trait_map: pd.Series, gene_map: pd.Series, min_clade_size: int = 5) -> float:
+    if Tree is None:
+        return np.nan
+    t = _load_tree(tree_newick)
+    base_t, base_g, _ = _align_vectors(trait_map, gene_map)
+    if base_t is None:
+        return np.nan
+    # baseline sign
+    base_r = np.corrcoef(base_t, base_g)[0, 1] if base_t.size > 2 else np.nan
+    keep = 0
+    total = 0
+    for child in t.get_children():
+        leaves = [lf.name for lf in child.iter_leaves()]
+        if len(leaves) < min_clade_size:
+            continue
+        mask_trait = trait_map.drop(index=leaves, errors="ignore")
+        mask_gene = gene_map.drop(index=leaves, errors="ignore")
+        tt, gg, _ = _align_vectors(mask_trait, mask_gene)
+        if tt is None or tt.size < 4:
+            continue
+        r = np.corrcoef(tt, gg)[0, 1] if tt.size > 2 else np.nan
+        if np.isnan(r) or np.isnan(base_r):
+            continue
+        total += 1
+        if np.sign(r) == np.sign(base_r):
+            keep += 1
+    if total == 0:
+        return np.nan
+    return float(keep / total)
+
+
+def calculate_bridge_impact(z_weighted: float | None, z_unweighted: float | None) -> float:
+    if z_weighted is None or z_unweighted is None:
+        return np.nan
+    if not (np.isfinite(z_weighted) and np.isfinite(z_unweighted)):
+        return np.nan
+    return float(abs(float(z_weighted) - float(z_unweighted)))
+
+
+def _fitch_states(tree, state_map: dict):
+    """Assign Fitch parsimony sets for a binary state map; returns sets per node name."""
+    for node in tree.postorder_node_iter():
+        if node.is_leaf():
+            node.state_set = {int(state_map.get(node.taxon.label, 0))}
+        else:
+            child_sets = [c.state_set for c in node.child_node_iter()]
+            inter = set.intersection(*child_sets)
+            node.state_set = inter if inter else set.union(*child_sets)
+    return tree
+
+
+def _collect_gains(tree):
+    gains = set()
+    for node in tree.preorder_node_iter():
+        if hasattr(node, "is_root") and callable(node.is_root):
+            is_root = node.is_root()
+        else:
+            is_root = (node.parent_node is None)
+        if is_root:
+            continue
+        curr = list(node.state_set)[0]
+        parent = list(node.parent_node.state_set)[0]
+        if parent == 0 and curr == 1:
+            gains.add(node.taxon.label if node.is_leaf() else node.label or getattr(node, "taxon", None) or str(id(node)))
+    return gains
+
+
+def evaluate_temporal_concordance(tree_newick: str, trait_map: dict, gene_map: dict, target_branches: list[str]):
+    if not target_branches:
+        return np.nan, "NA"
+    t = dendropy.Tree.get(path=str(tree_newick), schema="newick", preserve_underscores=True)
+    _fitch_states(t, trait_map)
+    trait_gains = _collect_gains(t)
+    _fitch_states(t, gene_map)
+    gene_gains = _collect_gains(t)
+
+    def ancestors(node):
+        anc = set()
+        while node.parent_node is not None:
+            node = node.parent_node
+            if node.taxon:
+                anc.add(node.taxon.label)
+            elif node.label:
+                anc.add(node.label)
+        return anc
+
+    def descendants(node):
+        return {lf.taxon.label for lf in node.leaf_node_iter() if lf.taxon}
+
+    best_score = 0.0
+    best_class = "Clade-Linked"
+
+    for tgt_name in target_branches:
+        node = t.find_node_with_label(tgt_name) or t.find_node_with_taxon_label(tgt_name)
+        if node is None:
+            continue
+        name_set = {node.taxon.label} if node.taxon else {tgt_name}
+        if gene_gains & name_set:
+            score, cls = 1.0, "Synchronous"
+        elif ancestors(node) & gene_gains:
+            score, cls = 0.75, "Pre-adaptation"
+        elif descendants(node) & gene_gains:
+            score, cls = 0.5, "Consolidation"
+        else:
+            score, cls = 0.0, "Clade-Linked"
+        if score > best_score:
+            best_score, best_class = score, cls
+    if best_score == 0.0 and best_class == "Clade-Linked":
+        return np.nan, best_class
+    return best_score, best_class
+
+
+def compute_rf_importance(trait_vec: pd.Series, presence_lookup: dict, og_list: list[str]):
+    try:
+        from xgboost import XGBClassifier
+    except Exception:
+        return None
+    if trait_vec.empty:
+        return None
+    species = trait_vec.index
+    mat = []
+    valid_ogs = []
+    for og in og_list:
+        ser = presence_lookup.get(og)
+        if ser is None:
+            continue
+        ser = ser.reindex(species).fillna(0)
+        mat.append(ser.to_numpy())
+        valid_ogs.append(og)
+    if not mat:
+        return None
+    X = np.vstack(mat).T  # species x genes
+    y = trait_vec.to_numpy().astype(int)
+    if X.shape[0] < 5 or X.shape[1] < 2:
+        return None
+    model = XGBClassifier(
+        max_depth=3,
+        n_estimators=200,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=1.0,
+        eval_metric="logloss",
+        n_jobs=1,
+    )
+    model.fit(X, y)
+    importance = model.get_booster().get_score(importance_type="gain")
+    scores = {og: importance.get(f"f{i}", 0.0) for i, og in enumerate(valid_ogs)}
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    rank_map = {og: i + 1 for i, (og, _) in enumerate(ranked)}
+    return rank_map
+
+
+def assign_modules(top_hits: pd.DataFrame, presence_lookup: dict, species_col: str = "Species") -> pd.Series:
+    # Minimal Jaccard clustering: genes with identical presence vectors share an id.
+    signatures = {}
+    module_ids = []
+    next_id = 1
+    for og in top_hits["orthogroup_id"]:
+        vec = tuple(presence_lookup.get(og, []))
+        if vec in signatures:
+            module_ids.append(signatures[vec])
+        else:
+            signatures[vec] = next_id
+            module_ids.append(next_id)
+            next_id += 1
+    return pd.Series(module_ids, index=top_hits.index, name="module_id")
+
+
+def _extract_calibrator_for_mode(cal_obj: dict | None, mode: str | None) -> dict | None:
+    """Return the calibrator entry (z/p arrays) matching a given test_mode."""
+
+    if cal_obj is None or not isinstance(cal_obj, dict):
+        return None
+
+    def _resolve(candidate: object) -> dict | None:
+        if not isinstance(candidate, dict):
+            return None
+        if {"z", "p"}.issubset(candidate.keys()):
+            return candidate
+        entry = candidate.get(mode) if mode else None
+        if isinstance(entry, dict):
+            return entry
+        return None
+
+    for key in ("mode_calibrators", "calibrators", "calibrator"):
+        entry = _resolve(cal_obj.get(key))
+        if entry is not None:
+            return entry
+    return _resolve(cal_obj)
+
+
+def main(args: argparse.Namespace) -> None:
+    hits = pd.read_csv(args.top_hits)
+    tree_path = args.tree
+    trait = load_trait(args.phenotype, args.phenotype_column, args.species_column)
+
+    presence_lookup = {}
+    copy_lookup = {}
+    if args.genotypes:
+        geno = load_genotypes(args.genotypes, species_col=args.species_column,
+                              og_col=args.og_column, presence_col=args.presence_column, copy_col=args.copy_column)
+        for og, sub in geno.groupby(args.og_column):
+            sub_idx = sub.set_index(args.species_column)
+            presence_lookup[og] = sub_idx[args.presence_column]
+            copy_lookup[og] = sub_idx[args.copy_column]
+    else:
+        og_ids = hits[args.og_column].unique()
+        presence_lookup, copy_lookup = build_lookup_from_gene_trees(
+            og_ids, args.gene_tree_dir, args.species_list, args.presence_column, args.copy_column
+        )
+
+    # optional calibrator for lambda quantile
+    calibrator_obj = None
+    if args.calibrator and Path(args.calibrator).exists():
+        obj = json.loads(Path(args.calibrator).read_text())
+        calibrator_obj = obj
+
+    target_branches = []
+    if args.target_branches:
+        target_branches = [t.strip() for t in args.target_branches.split(",") if t.strip()]
+
+    # RF importance (Tier 3) precompute once
+    rf_rank_map = compute_rf_importance(trait, presence_lookup, list(hits[args.og_column].unique()))
+
+    out_rows = []
+    for row in hits.itertuples(index=False):
+        og = getattr(row, "orthogroup_id") if hasattr(row, "orthogroup_id") else getattr(row, "OG", None)
+        test_mode = getattr(row, "test_mode", "presence_absence")
+        gene_presence = presence_lookup.get(og)
+        gene_copy = copy_lookup.get(og)
+        spec_val = np.nan
+        conv_val = np.nan
+        loco_val = np.nan
+        dosage_val = np.nan
+        lambda_quant = np.nan
+        bridge_impact = np.nan
+        temp_score = np.nan
+        temp_class = "NA"
+
+        if gene_presence is not None:
+            t_vec, g_vec, species = _align_vectors(trait, gene_presence)
+            if t_vec is not None:
+                spec_val = calculate_specificity(t_vec, g_vec) if test_mode in ("presence_absence", "copy_number") else np.nan
+                conv_val = count_convergence(tree_path, trait.to_dict(), gene_presence.to_dict()) if test_mode in ("presence_absence", "copy_number") else np.nan
+                loco_val = calculate_loco_stability(tree_path, trait, gene_presence)
+                if target_branches and test_mode in ("presence_absence", "copy_number"):
+                    temp_score, temp_class = evaluate_temporal_concordance(tree_path, trait.to_dict(), gene_presence.to_dict(), target_branches)
+        if gene_copy is not None and test_mode == "presence_absence":
+            t_vec, c_vec, _ = _align_vectors(trait, gene_copy)
+            dosage_val = calculate_dosage_z_score(c_vec, t_vec)
+
+        # lambda quantile requires null z column if provided
+        if calibrator_obj is not None:
+            cal_entry = _extract_calibrator_for_mode(calibrator_obj, test_mode)
+            if cal_entry and cal_entry.get("z") and cal_entry.get("p"):
+                zgrid = cal_entry.get("z")
+                pgrid = cal_entry.get("p")
+                try:
+                    lambda_quant = float(
+                        np.interp(
+                            getattr(row, "z_score", np.nan),
+                            zgrid,
+                            pgrid,
+                            left=pgrid[0],
+                            right=pgrid[-1],
+                        )
+                    )
+                except Exception:
+                    lambda_quant = np.nan
+
+        if hasattr(row, "z_score_weighted") and hasattr(row, "z_score_unweighted"):
+            bridge_impact = calculate_bridge_impact(getattr(row, "z_score_weighted"), getattr(row, "z_score_unweighted"))
+
+        rec = row._asdict() if hasattr(row, "_asdict") else dict(row)
+        rec.update(
+            {
+                "n_independent_events": conv_val,
+                "specificity": spec_val,
+                "bridge_weight_impact": bridge_impact,
+                "loco_stability": loco_val,
+                "lambda_null_quantile": lambda_quant,
+                "dosage_z_score": dosage_val,
+                "rf_importance_rank": (rf_rank_map.get(og) if rf_rank_map else np.nan),
+                "temporal_concordance": temp_score,
+                "event_classification": temp_class,
+            }
+        )
+        out_rows.append(rec)
+
+    out_df = pd.DataFrame(out_rows)
+    # assign rank based on calibrated p if available else z_score magnitude
+    if "p_val_calibrated" in out_df.columns:
+        out_df = out_df.sort_values("p_val_calibrated", ascending=True).reset_index(drop=True)
+    elif "z_score" in out_df.columns:
+        out_df = out_df.sort_values("z_score", ascending=False, key=lambda s: np.abs(s)).reset_index(drop=True)
+    out_df.insert(0, "rank", np.arange(1, len(out_df) + 1))
+    try:
+        out_df["module_id"] = assign_modules(hits, presence_lookup)
+    except Exception:
+        out_df["module_id"] = np.nan
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(args.out, index=False)
+    print(f"wrote {len(out_df)} rows to {args.out}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Verify top orthogroup candidates with phylogenetic heuristics")
+    p.add_argument("--top-hits", required=True, dest="top_hits")
+    p.add_argument("--tree", required=True, help="Species tree in Newick format")
+    p.add_argument("--genotypes", required=False, default=None, help="Optional long or wide genotype table; if omitted, presence/copy are parsed from gene trees")
+    p.add_argument("--phenotype", required=True, help="Phenotype table with Species and a binary column")
+    p.add_argument("--phenotype-column", default="phenotype")
+    p.add_argument("--species-column", default="Species")
+    p.add_argument("--og-column", default="orthogroup_id")
+    p.add_argument("--presence-column", default="presence")
+    p.add_argument("--copy-column", default="copy_number")
+    p.add_argument("--gene-tree-dir", default=".", help="Directory containing <OG>_tree.txt files (used when --genotypes not supplied)")
+    p.add_argument("--species-list", default="species_names.txt", help="Species list for tree-derived predictors")
+    p.add_argument("--calibrator", default=None, help="Calibrator JSON from calibration stage for lambda quantile")
+    p.add_argument("--target-branches", default=None, help="Comma-separated list of target branch labels for temporal concordance")
+    p.add_argument("--out", default="top_candidates_rich.csv")
+    return p
+
+
+if __name__ == "__main__":
+    warnings.filterwarnings("ignore", category=UserWarning)
+    main(build_parser().parse_args())

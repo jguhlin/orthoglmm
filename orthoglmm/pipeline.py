@@ -8,151 +8,39 @@ import random as pyrandom
 import jax
 import jax.numpy as jnp
 from jax import random
-import numpyro
-import numpyro.distributions as dist
 import numpy as np
 from typing import Literal
 import pandas as pd
 import dendropy
 from collections import Counter
-from numpyro.infer import SVI, Trace_ELBO, Predictive
-from numpyro.infer.autoguide import AutoNormal, AutoLowRankMultivariateNormal, AutoGuideList
-from numpyro import handlers
-from numpyro.infer.initialization import init_to_value
 from orthoglmm.permutation import derive_clade_blocks, permute_within_blocks
+from orthoglmm.pipeline_io import (
+    _ensure_finite,
+    load_busco_vector,
+    load_data,
+    compute_bridge_weights,
+    prepare_trait_inputs,
+    load_count_matrix,
+    matrix_to_predictors,
+)
+from orthoglmm.pipeline_models import (
+    _smoothed_tail_probs,
+    run_svi,
+    gene_model_logistic,
+    gene_model_poisson,
+    gene_model_nb,
+    gene_model_zinb,
+    phenotype_model_logistic,
+    phenotype_model_logistic_null,
+    _refine_beta_variance,
+)
 
-# -----------------------------------------------------------------------------
-# Parallel node test worker context (initialized per process)
-# -----------------------------------------------------------------------------
-
-_NODE_WORKER_CTX: dict | None = None
-
-def _node_worker_init(y_arr, L_arr, mvn_jitter_val, step_size, svi_steps, svi_min_steps,
-                      svi_early_stop, svi_window, svi_tol, grad_clip, threads, base_seed: int | None = None):
-    """Initializer for ProcessPool workers: configure JAX CPU threads and stash arrays."""
-    import os as _os
-    import jax as _jax
-    import jax.numpy as _jnp
-    try:
-        _os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
-        # Enable Eigen multithreading in XLA CPU backend and set explicit thread budget
-        t = int(threads) if threads and int(threads) > 0 else 1
-        prev = _os.environ.get("XLA_FLAGS", "").strip()
-        eigen_flags = "--xla_cpu_multi_thread_eigen=true"
-        _os.environ["XLA_FLAGS"] = (prev + (" " if prev else "") + eigen_flags).strip()
-        _os.environ.setdefault("OMP_NUM_THREADS", str(t))
-        _os.environ.setdefault("JAX_NUM_THREADS", str(t))
-        _jax.config.update("jax_platform_name", "cpu")
-    except Exception:
-        pass
-    global _NODE_WORKER_CTX
-    _NODE_WORKER_CTX = {
-        "y_subset": _jnp.array(y_arr),
-        "L_P_subset": _jnp.array(L_arr),
-        "mvn_jitter": float(mvn_jitter_val),
-        "step_size": float(step_size),
-        "svi_steps": int(svi_steps),
-        "svi_min_steps": int(svi_min_steps),
-        "svi_early_stop": bool(svi_early_stop),
-        "svi_window": int(svi_window),
-        "svi_tol": float(svi_tol),
-        "grad_clip": float(grad_clip),
-        "base_seed": int(base_seed) if base_seed is not None else None,
-    }
-
-def _node_worker_eval(node_id: int, mask_bool: np.ndarray, init_locs: dict | None, posterior_samples: int):
-    """Evaluate one node test inside a worker process. Returns a small JSON-serializable dict."""
-    global _NODE_WORKER_CTX
-    if _NODE_WORKER_CTX is None:
-        return {"ok": False, "error": "worker not initialized"}
-    clade = jnp.array(mask_bool.astype(np.int32))
-    try:
-        # Derive deterministic per-node seeds if requested
-        rng_init = random.PRNGKey(0)
-        rng_pred = random.PRNGKey(1)
-        if _NODE_WORKER_CTX.get("base_seed") is not None:
-            base = int(_NODE_WORKER_CTX["base_seed"]) ^ (node_id * 0x9E3779B1)
-            rng_init = random.PRNGKey(base & 0xFFFFFFFF)
-            rng_pred = random.PRNGKey((base ^ 0x85EBCA6B) & 0xFFFFFFFF)
-        posterior_node, final_elbo_node, conv_node = run_svi(
-            phenotype_model_logistic,
-            _NODE_WORKER_CTX["y_subset"],
-            clade,
-            _NODE_WORKER_CTX["L_P_subset"],
-            _NODE_WORKER_CTX["mvn_jitter"],
-            num_steps=_NODE_WORKER_CTX["svi_steps"],
-            step_size=_NODE_WORKER_CTX["step_size"],
-            posterior_samples=int(posterior_samples),
-            return_sites=["beta_gene", "phylo_var"],
-            enable_early_stop=_NODE_WORKER_CTX["svi_early_stop"],
-            window=_NODE_WORKER_CTX["svi_window"],
-            tol=_NODE_WORKER_CTX["svi_tol"],
-            min_steps=_NODE_WORKER_CTX["svi_min_steps"],
-            grad_clip_norm=_NODE_WORKER_CTX["grad_clip"],
-            init_locs=init_locs,
-            rng_key_init=rng_init,
-            rng_key_predictive=rng_pred,
-        )
-        beta_samples = jnp.asarray(posterior_node["beta_gene"]).reshape(-1)
-        beta_mean = float(jnp.mean(beta_samples))
-        beta_sd = float(jnp.std(beta_samples))
-        phylo_var_mean = float(jnp.mean(posterior_node["phylo_var"]))
-        ci_low, ci_high = jnp.percentile(beta_samples, jnp.array([2.5, 97.5]))
-        or_samples = jnp.exp(beta_samples)
-        or_mean = float(jnp.mean(or_samples))
-        or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
-        pr_gt0, pr_lt0 = _smoothed_tail_probs(beta_samples)
-        z_beta = float(abs(beta_mean) / max(beta_sd, 1e-8))
-        return {
-            "ok": True,
-            "beta_mean": beta_mean,
-            "beta_sd": beta_sd,
-            "beta_ci": (float(ci_low), float(ci_high)),
-            "phylo_var_mean": phylo_var_mean,
-            "or_mean": or_mean,
-            "or_ci": (float(or_low), float(or_high)),
-            "pr_gt0": pr_gt0,
-            "pr_lt0": pr_lt0,
-            "stat_abs_beta": abs(beta_mean),
-            "stat_z_beta": z_beta,
-            "conv": conv_node,
-            "final_elbo": float(conv_node.get("final_loss", 0.0)),
-        }
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+from orthoglmm.pipeline_nodes import _node_worker_init, _node_worker_eval
 
 # -----------------------------------------------------------------------------
 # Utility functions
 # -----------------------------------------------------------------------------
 
-
-def _ensure_finite(name, array):
-    """Raise a ``ValueError`` if ``array`` contains NaN or infinite values."""
-    arr = jnp.asarray(array)
-    if not bool(jnp.isfinite(arr).all()):
-        raise ValueError(f"{name} contains NaN or infinite values")
-
-
-def _smoothed_tail_probs(samples):
-    arr = jnp.asarray(samples)
-    n = int(arr.size)
-    if n <= 0:
-        return 0.5, 0.5
-    gt = float(jnp.sum(arr > 0))
-    lt = float(jnp.sum(arr < 0))
-    eq = float(n - gt - lt)
-    denom = float(n + 1.0)
-    pr_gt0 = (gt + 0.5 * eq + 0.5) / denom
-    pr_lt0 = (lt + 0.5 * eq + 0.5) / denom
-    eps = 1e-6
-    pr_gt0 = float(np.clip(pr_gt0, eps, 1.0 - eps))
-    pr_lt0 = float(np.clip(pr_lt0, eps, 1.0 - eps))
-    total = pr_gt0 + pr_lt0
-    if total <= 0.0:
-        return 0.5, 0.5
-    pr_gt0 /= total
-    pr_lt0 /= total
-    return pr_gt0, pr_lt0
 
 # Allow this script to be executed directly or as a module
 if __package__ is None or __package__ == "":
@@ -161,206 +49,6 @@ if __package__ is None or __package__ == "":
     from orthoglmm.reconciliation import reconcile_and_count_events
 else:
     from .reconciliation import reconcile_and_count_events
-
-
-def load_busco_vector(
-    busco_file: str,
-    species_list: list[str],
-    species_col: str = "Species",
-    value_col: str = "Complete",
-    normalize: bool = True,
-):
-    """Load BUSCO completeness vector aligned to a species list.
-
-    Parameters are intentionally flexible because BUSCO exports are often tab- or
-    comma-delimited depending on upstream tooling.
-    """
-
-    if not busco_file:
-        return None
-    df = pd.read_csv(busco_file, sep=None, engine="python")
-    if species_col not in df.columns or value_col not in df.columns:
-        raise ValueError(f"BUSCO file missing required columns: {species_col}, {value_col}")
-    mapping = dict(zip(df[species_col].astype(str), df[value_col].astype(float)))
-    values = []
-    for sp in species_list:
-        values.append(mapping.get(sp, np.nan))
-    arr = np.array(values, dtype=float)
-    if normalize and np.nanmax(arr) > 1.5:  # likely percentages 0-100
-        arr = arr / 100.0
-    return arr
-
-
-def load_data(
-    species_list_file,
-    cov_matrix_file,
-    phenotype_file,
-    phenotype_column,
-    drop_missing_phenotypes: bool = True,
-    busco_file: str | None = None,
-    return_busco: bool = False,
-    busco_column: str | None = None,
-    covariate_columns: list[str] | None = None,
-):
-    """Loads all the necessary data for the analysis.
-
-    If ``drop_missing_phenotypes`` is True, species with ambiguous/absent phenotype
-    annotations are removed (and the covariance and species list are filtered to match).
-    When ``busco_file`` is provided and ``return_busco`` is True, the aligned BUSCO
-    completeness vector is returned as the 4th element of the tuple.
-    """
-    species_list = np.loadtxt(species_list_file, dtype=str).tolist()
-    n_species = len(species_list)
-    # Load as float32 to reduce memory/compile pressure
-    P_reg = jnp.array(np.loadtxt(cov_matrix_file), dtype=jnp.float32)
-    # Ensure exact symmetry to avoid MVN numerical issues due to tiny asymmetries
-    P_reg = 0.5 * (P_reg + P_reg.T)
-    _ensure_finite("covariance matrix", P_reg)
-    if P_reg.shape[0] != n_species:
-        raise ValueError(
-            "Mismatch between species list and covariance matrix dimensions."
-        )
-
-    # Check for positive definiteness
-    try:
-        eigvals = jnp.linalg.eigvalsh(P_reg)
-        if jnp.any(eigvals <= 0):
-            warnings.warn(
-                f"Covariance matrix from {cov_matrix_file} is not positive definite. Smallest eigenvalue: {jnp.min(eigvals)}",
-                UserWarning,
-            )
-    except jnp.linalg.LinAlgError:
-        warnings.warn(
-            f"Could not compute eigenvalues for covariance matrix from {cov_matrix_file}. It may be ill-conditioned.",
-            UserWarning,
-        )
-
-    pheno_df = pd.read_csv(phenotype_file, sep=None, engine="python")
-    pheno_df.columns = pheno_df.columns.str.strip()
-
-    def to_binary_or_nan(x):
-        val = str(x).strip().lower()
-        pos = {"yes", "eusocial", "1", "1.0", "true"}
-        neg = {"no", "solitary", "0", "0.0", "false"}
-        missing = {"", "na", "nan", "none", "unknown"}
-        if val in pos:
-            return 1
-        if val in neg:
-            return 0
-        if val in missing:
-            return np.nan
-        # Unrecognized: treat as missing to avoid biasing toward 0
-        return np.nan
-
-    if phenotype_column not in pheno_df.columns:
-        raise ValueError(f"Phenotype column '{phenotype_column}' not found in {phenotype_file}")
-
-    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(to_binary_or_nan)
-    pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
-    mask = ~pheno_df_aligned["pheno_binary"].isna()
-    if drop_missing_phenotypes:
-        # Filter species list and covariance to observed phenotypes only
-        kept_idx = np.where(mask.values)[0]
-        if kept_idx.size == 0:
-            raise ValueError("No species with non-missing phenotype after filtering.")
-        species_list = [species_list[i] for i in kept_idx]
-        P_reg = P_reg[jnp.array(kept_idx)][:, jnp.array(kept_idx)]
-        pheno_vals = pheno_df_aligned["pheno_binary"].values[kept_idx]
-    else:
-        # If not dropping, impute missing with NaN sentinel and raise later if used
-        pheno_vals = pheno_df_aligned["pheno_binary"].values
-    y_phenotype = jnp.array(pheno_vals, dtype=jnp.int32)
-    _ensure_finite("phenotype vector", y_phenotype)
-    busco_vec = None
-    if busco_column:
-        col_norm = {c.lower().strip(): c for c in pheno_df.columns}
-        key = busco_column.lower().strip()
-        if key not in col_norm:
-            raise ValueError(f"BUSCO column '{busco_column}' not found in phenotype file")
-        busco_vec = pheno_df.set_index("Species").reindex(species_list)[col_norm[key]].to_numpy()
-        # Normalize if likely percentage
-        if np.nanmax(busco_vec) > 1.5:
-            busco_vec = busco_vec / 100.0
-
-    elif busco_file:
-        busco_vec = load_busco_vector(busco_file, species_list)
-        if drop_missing_phenotypes and busco_vec is not None:
-            busco_vec = busco_vec[: len(species_list)]
-
-    cov_mat = None
-    cov_names: list[str] = []
-    if covariate_columns:
-        cov_cols_clean = [c.strip() for c in covariate_columns]
-        pheno_lower = {c.lower().strip(): c for c in pheno_df.columns}
-        mats = []
-        for col in cov_cols_clean:
-            if col.lower() not in pheno_lower:
-                raise ValueError(f"Covariate column '{col}' not found in phenotype file")
-            cname = pheno_lower[col.lower()]
-            cov_names.append(cname)
-            mats.append(pheno_df.set_index("Species").reindex(species_list)[cname].to_numpy(dtype=float))
-        cov_mat = np.column_stack(mats) if mats else None
-
-    if return_busco:
-        return species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names
-    return species_list, P_reg, y_phenotype
-
-
-def compute_bridge_weights(y_trait, phylo_cov, scale: float = 5.0, r2_disable: float = 0.95):
-    """Light wrapper around ``solver.get_bridge_weights`` with safe fallback.
-
-    Returns a NumPy array of weights (all 1.0 on error).
-    """
-
-    try:
-        from orthoglmm.solver import get_bridge_weights as _gbw
-
-        return np.asarray(_gbw(np.asarray(y_trait, float), np.asarray(phylo_cov, float), scale=scale, r2_disable=r2_disable))
-    except Exception:
-        return np.ones_like(np.asarray(y_trait, float))
-
-
-def prepare_trait_inputs(
-    species_list_file: str,
-    cov_matrix_file: str,
-    phenotype_file: str,
-    phenotype_column: str,
-    *,
-    drop_missing_phenotypes: bool = True,
-    busco_column: str | None = None,
-    covariate_columns: list[str] | None = None,
-    bridge_scale: float = 5.0,
-    bridge_r2_disable: float = 0.95,
-):
-    """Convenience wrapper to load trait data, covariates, and bridge weights.
-
-    Returns a dict containing species_list, covariance, phenotype vector, optional
-    BUSCO vector, covariate matrix, covariate names, and bridge weights suitable
-    for passing to the ridge solver.
-    """
-
-    species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names = load_data(
-        species_list_file,
-        cov_matrix_file,
-        phenotype_file,
-        phenotype_column,
-        drop_missing_phenotypes=drop_missing_phenotypes,
-        busco_column=busco_column,
-        covariate_columns=covariate_columns,
-        return_busco=True,
-    )
-
-    bridge_weights = compute_bridge_weights(np.asarray(y_phenotype, float), np.asarray(P_reg, float), scale=bridge_scale, r2_disable=bridge_r2_disable)
-
-    return {
-        "species_list": species_list,
-        "phylo_cov": np.asarray(P_reg, float),
-        "phenotype": np.asarray(y_phenotype, float),
-        "busco": None if busco_vec is None else np.asarray(busco_vec, float),
-        "covariates": cov_mat,
-        "covariate_names": cov_names,
-        "bridge_weights": bridge_weights,
-    }
 
 
 def _leaf_label(leaf) -> str:
@@ -424,11 +112,24 @@ def generate_predictors_from_tree(gene_tree, species_list):
         return base
 
     species_in_tree = []
+    n_mapped = 0
     for leaf in gene_tree.leaf_node_iter():
         nm = _leaf_label(leaf)
-        species_in_tree.append(_normalize_species_name(nm))
+        norm = _normalize_species_name(nm)
+        species_in_tree.append(norm)
+        if norm in species_list:
+            n_mapped += 1
 
     species_counts = Counter(species_in_tree)
+    # If nothing maps back to the provided species list, warn early – this usually
+    # indicates a label/normalization mismatch between gene trees and species_list.
+    if species_in_tree and n_mapped == 0:
+        warnings.warn(
+            "Gene tree leaves did not match any entries in species_list after normalization; "
+            "check naming conventions for gene tree tips and species_list.",
+            UserWarning,
+        )
+
     x_presence = jnp.array(
         [1 if sp in species_counts else 0 for sp in species_list], dtype=jnp.int32
     )
@@ -453,470 +154,8 @@ def generate_reconciliation_predictors(species_tree_file, gene_tree_file, specie
     return x_duplications, x_losses
 
 
-def run_svi(
-    model,
-    *args,
-    num_steps=4000,
-    step_size=0.001,
-    posterior_samples=5000,
-    window=50,
-    tol=1e-3,
-    return_sites=None,
-    enable_early_stop=True,
-    min_steps=200,
-    init_locs: dict | None = None,
-    grad_clip_norm: float = 1.0,
-    rng_key_init=None,
-    rng_key_predictive=None,
-    vi_guide: str = "meanfield",
-    model_family: str = "",
-    likelihood_power: float = 1.0,
-    elbo_name: str = "trace",
-    elbo_alpha: float = 0.5,
-):
-    """Run SVI with optional early stopping and return posterior and convergence info.
 
-    vi_guide: 'meanfield' or 'lowrank:k' (k=int) to control guide structure.
-    model_family: label like 'logistic','poisson','nb','zinb' (informational only).
-    likelihood_power: scale factor in (0,1] for observed likelihood terms.
-    elbo_name: 'trace' or 'renyi' (if available), elbo_alpha for Renyi.
-    """
-
-    def _is_global(site):
-        nm = site.get("name", "")
-        return nm in {"intercept", "beta_pheno", "phylo_var", "overdisp_alpha", "intercept_zi", "beta_zi"}
-
-    def _build_guide(guide_spec: str, mdl):
-        base_meanfield = AutoNormal(mdl, init_loc_fn=init_to_value(values=init_locs)) if init_locs else AutoNormal(mdl)
-        if isinstance(guide_spec, str) and guide_spec.startswith("lowrank:"):
-            try:
-                k = int(str(guide_spec).split(":", 1)[1])
-            except Exception:
-                k = 8
-            global_names = ["intercept", "beta_pheno", "phylo_var", "overdisp_alpha", "intercept_zi", "beta_zi"]
-            global_model = handlers.block(mdl, expose=global_names)
-            local_model = handlers.block(mdl, hide=global_names)
-            gl = AutoLowRankMultivariateNormal(global_model, rank=max(1, int(k)))
-            lf = AutoNormal(local_model, init_loc_fn=init_to_value(values=init_locs)) if init_locs else AutoNormal(local_model)
-            ag = AutoGuideList(mdl)
-            ag.append(gl)
-            ag.append(lf)
-            return ag
-        return base_meanfield
-
-    scaled_model = handlers.scale(scale=float(likelihood_power))(model) if float(likelihood_power) != 1.0 else model
-    guide = _build_guide(vi_guide, scaled_model)
-
-    # ELBO selection
-    loss_obj = Trace_ELBO()
-    if elbo_name == "renyi":
-        try:
-            from numpyro.infer import RenyiELBO  # type: ignore
-            loss_obj = RenyiELBO(alpha=float(elbo_alpha))
-        except Exception:
-            loss_obj = Trace_ELBO()
-    # Prefer optax with gradient clipping when available; fall back to Adam
-    try:
-        import optax  # type: ignore
-        from numpyro.optim import optax_to_numpyro as _optax_wrap
-        _opt = optax.chain(
-            optax.clip_by_global_norm(max(1e-8, float(grad_clip_norm))),
-            optax.adam(step_size),
-        )
-        optimizer = _optax_wrap(_opt)
-    except Exception:
-        optimizer = numpyro.optim.Adam(step_size=step_size)
-    svi = SVI(scaled_model, guide, optimizer, loss=loss_obj)
-
-    # Deterministic per-call RNGs
-    rng_init = rng_key_init if rng_key_init is not None else random.PRNGKey(0)
-    if not enable_early_stop:
-        # Fully compiled SVI loop for speed (no Python step loop)
-        run_res = svi.run(rng_init, int(num_steps), *args, progress_bar=False)
-        params = run_res.params
-        losses_np = np.asarray(run_res.losses, dtype=float)
-        final_elbo = float(losses_np[-1]) if len(losses_np) else float("nan")
-        convergence_info = {
-            "elbo_trajectory": losses_np.tolist(),
-            "stabilization_iter": None,
-            "stalled": False,
-            "steps_run": int(num_steps),
-        }
-    else:
-        # Python loop with early stopping
-        state = svi.init(rng_init, *args)
-        losses = []
-        stabilization_iter = None
-        final_steps = int(num_steps)
-        for i in range(int(num_steps)):
-            state, loss = svi.update(state, *args)
-            loss_f = float(loss)
-            losses.append(loss_f)
-            if (i + 1) >= max(int(min_steps), int(window)):
-                improvement = losses[-int(window)] - losses[-1]
-                if improvement < float(tol):
-                    stabilization_iter = i + 1
-                    final_steps = i + 1
-                    break
-        losses_np = np.array(losses, dtype=float)
-        if not np.isfinite(losses_np).all():
-            raise ValueError(
-                "Non-finite values encountered in ELBO trajectory; check data and priors for numerical issues."
-            )
-        final_elbo = float(losses_np[-1])
-        stalled = False
-        if len(losses_np) >= int(window):
-            stalled = (losses_np[-int(window)] - losses_np[-1]) < float(tol)
-            if stalled and stabilization_iter is None:
-                stabilization_iter = len(losses_np)
-        convergence_info = {
-            "elbo_trajectory": losses_np.tolist(),
-            "stabilization_iter": stabilization_iter,
-            "stalled": stalled,
-            "steps_run": final_steps,
-        }
-
-    rng_pred = rng_key_predictive if rng_key_predictive is not None else random.PRNGKey(1)
-    posterior = Predictive(
-        guide,
-        params=(params if not enable_early_stop else svi.get_params(state)),
-        num_samples=int(posterior_samples),
-        return_sites=return_sites,
-    )(rng_pred, *args)
-    return posterior, final_elbo, {
-        **convergence_info,
-        "final_loss": final_elbo,
-        "loss_trajectory": losses_np.tolist(),
-    }
-
-
-# --- Model Definitions ---
-
-
-def gene_model_logistic(y_gene, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
-    """Models gene presence (y_gene) as a function of a phenotype (x_pheno)."""
-    n_species = y_gene.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    # Flexible prior on the slope
-    if beta_cfg and beta_cfg.get("type") == "gaussian":
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
-    elif beta_cfg and beta_cfg.get("type") == "hs":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
-    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
-        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
-    else:
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfCauchy(1.0))
-    # Non-centered parameterization avoiding per-step Cholesky.
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    mu = intercept + x_pheno * beta_pheno + phylo_effects
-    numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_gene)
-
-
-def gene_model_poisson(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
-    """Models gene counts (y_counts) as a function of a phenotype (x_pheno)."""
-    n_species = y_counts.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    if beta_cfg and beta_cfg.get("type") == "gaussian":
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
-    elif beta_cfg and beta_cfg.get("type") == "hs":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
-    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
-        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
-    else:
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    # Use HalfNormal for more stable tails vs HalfCauchy
-    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
-    # Non-centered parameterization avoiding per-step Cholesky.
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    log_rate = intercept + x_pheno * beta_pheno + phylo_effects
-    # Clamp the log-rate to avoid exp overflow and non-finite ELBO values
-    rate = jnp.exp(jnp.clip(log_rate, -20.0, 20.0))
-    numpyro.sample("y", dist.Poisson(rate), obs=y_counts)
-
-
-def gene_model_nb(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
-    """Negative Binomial (Gamma-Poisson) PMM for counts with overdispersion.
-
-    NB2 parameterization via Gamma-Poisson mixture: Var = mu + alpha * mu^2.
-    """
-    n_species = y_counts.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    if beta_cfg and beta_cfg.get("type") == "gaussian":
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
-    elif beta_cfg and beta_cfg.get("type") == "hs":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
-    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
-        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
-    else:
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
-    # Non-centered parameterization avoiding per-step Cholesky.
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    log_mu = intercept + x_pheno * beta_pheno + phylo_effects
-    mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
-    # Overdispersion via concentration k ~ Gamma for stability; expose alpha=1/k as deterministic
-    k_conc = numpyro.sample("overdisp_concentration", dist.Gamma(2.0, 1.0))
-    numpyro.deterministic("overdisp_alpha", 1.0 / (k_conc + 1e-8))
-    numpyro.sample("y", dist.NegativeBinomial2(mean=mu, concentration=k_conc), obs=y_counts)
-
-
-def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict | None = None):
-    """Zero-Inflated Negative Binomial with phylogenetic random effects on the count mean.
-
-    - Count component: NB2 with mean mu = exp(intercept + beta*x + phylo_effects) and overdispersion alpha.
-    - Zero-inflation component: pi = logistic(intercept_zi + beta_zi*x); no phylo RE in zero part for stability.
-
-    For obs provided, we compute the exact mixture log-likelihood via numpyro.factor (no discrete z).
-    For generative draws (obs=None), we sample z ~ Bernoulli(pi) and y_nb ~ NB, then set y = 0 if z=1 else y_nb.
-    """
-    n = y_counts.shape[0] if y_counts is not None else x_pheno.shape[0]
-    # Count mean with phylogenetic random effects
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    if beta_cfg and beta_cfg.get("type") == "gaussian":
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, float(beta_cfg.get("sd", 0.5))))
-    elif beta_cfg and beta_cfg.get("type") == "hs":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * lam, 1e-6, 10.0)))
-    elif beta_cfg and beta_cfg.get("type") == "hs-reg":
-        tau = numpyro.sample("hs_tau", dist.HalfCauchy(1.0))
-        lam = numpyro.sample("hs_lambda", dist.HalfCauchy(1.0))
-        c2 = numpyro.sample("hs_c2", dist.InverseGamma(2.0, 8.0))
-        scale_reg = jnp.sqrt((c2 * lam**2) / (c2 + (tau**2) * (lam**2)))
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, jnp.clip(tau * scale_reg, 1e-6, 10.0)))
-    else:
-        beta_pheno = numpyro.sample("beta_pheno", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    log_mu = intercept + x_pheno * beta_pheno + phylo_effects
-    mu = jnp.exp(jnp.clip(log_mu, -20.0, 20.0))
-    # Overdispersion via concentration k ~ Gamma for stability; expose alpha deterministically
-    k_conc = numpyro.sample("overdisp_concentration", dist.Gamma(2.0, 1.0))
-    numpyro.deterministic("overdisp_alpha", 1.0 / (k_conc + 1e-8))
-    # Zero-inflation component (no RE for stability)
-    # Shrink ZI slope under null to reduce false inflation
-    intercept_zi = numpyro.sample("intercept_zi", dist.Normal(0, 3.0))
-    beta_zi = numpyro.sample("beta_zi", dist.Normal(0, 0.5))
-    pi = jax.nn.sigmoid(intercept_zi + beta_zi * x_pheno)
-
-    if y_counts is None:
-        # Generative branch: sample z and NB2(mean=mu, concentration=k), then materialize y
-        z = numpyro.sample("z", dist.Bernoulli(probs=pi))
-        y_nb = numpyro.sample("y_nb", dist.NegativeBinomial2(mean=mu, concentration=k_conc))
-        y = jnp.where(z == 1, 0, y_nb)
-        numpyro.deterministic("y", y)
-    else:
-        # Observed branch: compute mixture log-likelihood directly
-        y = y_counts
-        nb = dist.NegativeBinomial2(mean=mu, concentration=k_conc)
-        nb_lp = nb.log_prob(y)
-        # Stable mixture log-likelihood via logaddexp
-        is_zero = (y == 0)
-        log1m_pi = jnp.log1p(-pi)
-        log_p_zero = jnp.logaddexp(jnp.log(pi), log1m_pi + nb.log_prob(jnp.zeros_like(y)))
-        log_p_pos = log1m_pi + nb_lp
-        loglik = jnp.where(is_zero, log_p_zero, log_p_pos)
-        numpyro.factor("y_loglik", jnp.sum(loglik))
-
-
-def phenotype_model_logistic(y_pheno, x_gene, L_P, jitter: float = 1e-3):
-    """Models a phenotype (y_pheno) as a function of a gene predictor (x_gene)."""
-    n_species = y_pheno.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene = numpyro.sample("beta_gene", dist.Normal(0, 1.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
-    # Non-centered parameterization avoiding per-step Cholesky.
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    mu = intercept + x_gene * beta_gene + phylo_effects
-    numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
-
-
-def phenotype_model_logistic_null(y_pheno, L_P, jitter: float = 1e-3):
-    """Intercept + phylogenetic random effect logistic model (no predictor).
-
-    Used to simulate phenotype replicates under H0 for parametric canary tests.
-    """
-    n_species = y_pheno.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    phylo_var = numpyro.sample("phylo_var", dist.HalfNormal(1.0))
-    eps1 = numpyro.sample("eps1", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2 = numpyro.sample("eps2", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects = jnp.sqrt(phylo_var + 1e-12) * (L_P @ eps1) + jnp.sqrt(jitter + 1e-12) * eps2
-    mu = intercept + phylo_effects
-    numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
-
-
-def pmm_logistic_random_slope(y_pheno, x_gene, L_P, jitter: float = 1e-3):
-    """Bayesian PMM with phylogenetic random slopes for a binary outcome."""
-    n_species = y_pheno.shape[0]
-    intercept = numpyro.sample("intercept", dist.Normal(0, 5.0))
-    beta_gene_mean = numpyro.sample("beta_gene_mean", dist.Normal(0, 1.0))
-    phylo_var_intercept = numpyro.sample("phylo_var_intercept", dist.HalfNormal(1.0))
-    # Non-centered parameterization for intercept effect.
-    eps1_i = numpyro.sample("eps1_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2_i = numpyro.sample("eps2_intercept", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects_intercept = jnp.sqrt(phylo_var_intercept + 1e-12) * (L_P @ eps1_i) + jnp.sqrt(jitter + 1e-12) * eps2_i
-    phylo_var_slope = numpyro.sample("phylo_var_slope", dist.HalfNormal(1.0))
-    # Non-centered parameterization for slope effect.
-    eps1_s = numpyro.sample("eps1_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    eps2_s = numpyro.sample("eps2_slope", dist.Normal(0, 1).expand([n_species]).to_event(1))
-    phylo_effects_slope = jnp.sqrt(phylo_var_slope + 1e-12) * (L_P @ eps1_s) + jnp.sqrt(jitter + 1e-12) * eps2_s
-    # Random-slope formulation: slope varies by species around global mean
-    beta_gene_per_species = beta_gene_mean + phylo_effects_slope
-    mu = intercept + x_gene * beta_gene_per_species + phylo_effects_intercept
-    numpyro.sample("y", dist.BernoulliLogits(mu), obs=y_pheno)
-
-# -----------------------------------------------------------------------------
-# Result helpers for clearer naming and interpretability
-# -----------------------------------------------------------------------------
-
-def _add_logistic_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv):
-    beta = posterior[beta_key]
-    mean = float(jnp.mean(beta))
-    sd = float(jnp.std(beta))
-    ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
-    or_point = float(jnp.exp(mean))
-    or_samples = jnp.exp(beta)
-    or_mean = float(jnp.mean(or_samples))
-    or_low, or_high = jnp.percentile(or_samples, jnp.array([2.5, 97.5]))
-    phylo_var_mean = float(jnp.mean(posterior[phylo_var_key]))
-    pr_gt0, pr_lt0 = _smoothed_tail_probs(beta)
-    bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
-
-    # Backwards-compatible flat keys
-    results[f"{old_prefix}_effect"] = mean
-    results[f"{old_prefix}_ci_low"] = float(ci_low)
-    results[f"{old_prefix}_ci_high"] = float(ci_high)
-    results[f"{old_prefix}_phylo_var"] = phylo_var_mean
-    results[f"{old_prefix}_final_elbo"] = conv.get("final_loss", None)
-    results[f"{old_prefix}_convergence"] = conv
-
-    # New structured, human-readable key
-    results[new_key] = {
-        "description": desc,
-        "family": "logistic",
-        "effect_logit": mean,
-        "beta_sd": sd,
-        "ci_logit": [float(ci_low), float(ci_high)],
-        "odds_ratio": or_mean,
-        "odds_ratio_point": or_point,
-        "ci_or": [float(or_low), float(or_high)],
-        "phylo_var_mean": phylo_var_mean,
-        "post_pr_gt0": pr_gt0,
-        "post_pr_lt0": pr_lt0,
-        "bayes_two_sided": bayes_two_sided,
-        "convergence": conv,
-        # Canary-friendly continuous statistics
-        "stat_abs_beta": abs(mean),
-        "stat_z_beta": (abs(mean) / max(sd, 1e-8)),
-    }
-
-
-def _add_poisson_result(results, old_prefix, new_key, desc, posterior, beta_key, phylo_var_key, conv, family_label: str = "poisson"):
-    beta = posterior[beta_key]
-    mean = float(jnp.mean(beta))
-    sd = float(jnp.std(beta))
-    ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
-    rr_point = float(jnp.exp(mean))
-    rr_samples = jnp.exp(beta)
-    rr_mean = float(jnp.mean(rr_samples))
-    rr_low, rr_high = jnp.percentile(rr_samples, jnp.array([2.5, 97.5]))
-    phylo_var_mean = float(jnp.mean(posterior[phylo_var_key]))
-    overdisp_mean = None
-    if "overdisp_alpha" in posterior:
-        try:
-            overdisp_mean = float(jnp.mean(posterior["overdisp_alpha"]))
-        except Exception:
-            overdisp_mean = None
-    pr_gt0, pr_lt0 = _smoothed_tail_probs(beta)
-    bayes_two_sided = float(2 * min(pr_gt0, pr_lt0))
-
-    results[f"{old_prefix}_effect"] = mean
-    results[f"{old_prefix}_ci_low"] = float(ci_low)
-    results[f"{old_prefix}_ci_high"] = float(ci_high)
-    results[f"{old_prefix}_phylo_var"] = phylo_var_mean
-    results[f"{old_prefix}_final_elbo"] = conv.get("final_loss", None)
-    results[f"{old_prefix}_convergence"] = conv
-
-    results[new_key] = {
-        "description": desc,
-        "family": family_label,
-        "effect_log_rate": mean,
-        "beta_sd": sd,
-        "ci_log_rate": [float(ci_low), float(ci_high)],
-        "rate_ratio": rr_mean,
-        "rate_ratio_point": rr_point,
-        "ci_rate_ratio": [float(rr_low), float(rr_high)],
-        "phylo_var_mean": phylo_var_mean,
-        "overdisp_alpha_mean": overdisp_mean,
-        "post_pr_gt0": pr_gt0,
-        "post_pr_lt0": pr_lt0,
-        "bayes_two_sided": bayes_two_sided,
-        "convergence": conv,
-        # Canary-friendly continuous statistics
-        "stat_abs_beta": abs(mean),
-        "stat_z_beta": (abs(mean) / max(sd, 1e-8)),
-    }
-
-def _refine_beta_variance(model, model_args_tuple, vi_means: dict, beta_name: str = "beta_pheno", likelihood_power: float = 1.0) -> float:
-    """Approximate stdev(beta) via Laplace on the scalar beta, conditioning other sites at VI means.
-
-    Returns standard deviation estimate (>=0) or NaN on failure.
-    """
-    try:
-        cond = dict(vi_means)
-        scaled_model = handlers.scale(scale=float(likelihood_power))(model) if float(likelihood_power) != 1.0 else model
-
-        def neg_log_post_beta(b):
-            cond[beta_name] = jnp.asarray(b)
-            tr = handlers.trace(handlers.condition(scaled_model, data=cond)).get_trace(*model_args_tuple)
-            lp = 0.0
-            for site in tr.values():
-                if site.get("type") == "sample":
-                    lp = lp + jnp.sum(site.get("log_prob", 0.0))
-            return -lp
-
-        b0 = float(vi_means.get(beta_name, 0.0))
-        h = jax.hessian(lambda bb: neg_log_post_beta(bb))(jnp.asarray(b0))
-        h_val = float(h)
-        if not np.isfinite(h_val) or h_val <= 0:
-            return float("nan")
-        var = 1.0 / (h_val + 1e-4)
-        return float(np.sqrt(var))
-    except Exception:
-        return float("nan")
-
-
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run phylogenetic analysis for a single orthogroup."
     )
@@ -932,6 +171,13 @@ def main():
     )
     parser.add_argument(
         "--orthogroup_id", required=True, help="ID of the orthogroup to process."
+    )
+    parser.add_argument(
+        "--count_matrix",
+        default=None,
+        help="Optional gene-family-by-species count matrix (first column IDs, other columns species). "
+             "When set, presence/copy-number predictors are taken from this matrix instead of a gene tree, "
+             "and node tests / reconciliation-based counts are disabled.",
     )
     parser.add_argument(
         "--gene_tree_dir",
@@ -1194,6 +440,34 @@ def main():
         default=0.0,
         help="For second pass = laplace, minimum |z| to keep a node (0 = none).",
     )
+    return parser
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    """Programmatic entrypoint for pipeline execution.
+
+    Accepts an argparse Namespace (or anything with __dict__) and rebuilds an
+    argv list so the existing main() flow is reused. This keeps a single code
+    path for parsing presets and orchestrating the run while exposing a clean
+    call for libraries/Nextflow wrappers.
+    """
+
+    def to_flag(name: str) -> str:
+        return f"--{name.replace('_', '-')}"
+
+    argv: list[str] = []
+    for key, val in vars(args).items():
+        flag = to_flag(key)
+        if isinstance(val, bool):
+            argv.append(flag if val else f"--no-{flag.lstrip('-')}")
+        else:
+            argv.extend([flag, str(val)])
+    return main(argv)
+
+
+def main(argv: list[str] | None = None):
+    argv = argv or sys.argv[1:]
+    parser = build_parser()
     parser.add_argument(
         "--node-vmap-screen",
         default=False,
@@ -1341,7 +615,7 @@ def main():
         default=50,
         help="When not a TTY, print a progress line every N completed node tests.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Apply presets (only for flags the user did not set explicitly)
     def _argv_has(*names: str) -> bool:
@@ -1437,84 +711,143 @@ def main():
             json.dump(error_result, fh, default=float)
         sys.exit(1)
 
-    gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
-    try:
-        gene_tree = dendropy.Tree.get(
-            path=gene_tree_file, schema="newick", preserve_underscores=True
-        )
-    except Exception as e:
-        error_result = {
-            "orthogroup_id": args.orthogroup_id,
-            "error": f"Error loading gene tree: {e}",
-        }
-        # Also report to stderr for visibility in logs
-        print(
-            f"[{args.orthogroup_id}] Error loading gene tree {gene_tree_file}: {e}",
-            file=sys.stderr,
-        )
-        with open(output_file, "w") as fh:
-            json.dump(error_result, fh, default=float)
-        sys.exit(1)
+    # Build presence/copy-number predictors either from a gene tree (default) or
+    # from a user-supplied count matrix (matrix mode).
+    x_duplications = None
+    x_losses = None
+    predictor_source = "tree"
+    if getattr(args, "count_matrix", None):
+        try:
+            family_ids, counts = load_count_matrix(args.count_matrix, species_list)
+            try:
+                idx = family_ids.index(args.orthogroup_id)
+            except ValueError:
+                raise ValueError(
+                    f"Orthogroup_id '{args.orthogroup_id}' not found as a row in count matrix {args.count_matrix}"
+                )
+            x_presence, x_copynumber = matrix_to_predictors(counts[idx, :])
+            _ensure_finite("gene presence vector (matrix)", x_presence)
+            _ensure_finite("gene copy number vector (matrix)", x_copynumber)
+            predictor_source = "matrix"
+            # Matrix mode intentionally disables node tests and reconciliation-based
+            # duplication/loss predictors; see MIGRATION_PATH.md.
+            args.run_node_tests = False
+        except Exception as e:
+            error_result = {
+                "orthogroup_id": args.orthogroup_id,
+                "error": f"Error loading predictors from count matrix: {e}",
+            }
+            print(
+                f"[{args.orthogroup_id}] Error loading predictors from count matrix {args.count_matrix}: {e}",
+                file=sys.stderr,
+            )
+            with open(output_file, "w") as fh:
+                json.dump(error_result, fh, default=float)
+            sys.exit(1)
+    else:
+        gene_tree_file = os.path.join(args.gene_tree_dir, f"{args.orthogroup_id}_tree.txt")
+        try:
+            gene_tree = dendropy.Tree.get(
+                path=gene_tree_file, schema="newick", preserve_underscores=True
+            )
+        except Exception as e:
+            error_result = {
+                "orthogroup_id": args.orthogroup_id,
+                "error": f"Error loading gene tree: {e}",
+            }
+            # Also report to stderr for visibility in logs
+            print(
+                f"[{args.orthogroup_id}] Error loading gene tree {gene_tree_file}: {e}",
+                file=sys.stderr,
+            )
+            with open(output_file, "w") as fh:
+                json.dump(error_result, fh, default=float)
+            sys.exit(1)
 
-    try:
-        x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
-        _ensure_finite("gene presence vector", x_presence)
-        _ensure_finite("gene copy number vector", x_copynumber)
-        x_duplications, x_losses = generate_reconciliation_predictors(
-            args.species_tree, gene_tree_file, species_list
-        )
-        if x_duplications is not None:
-            _ensure_finite("duplication counts", x_duplications)
-        if x_losses is not None:
-            _ensure_finite("loss counts", x_losses)
-    except Exception as e:
-        error_result = {
-            "orthogroup_id": args.orthogroup_id,
-            "error": f"Error generating predictors: {e}",
-        }
-        print(
-            f"[{args.orthogroup_id}] Error generating predictors: {e}",
-            file=sys.stderr,
-        )
-        with open(output_file, "w") as fh:
-            json.dump(error_result, fh, default=float)
-        sys.exit(1)
+        try:
+            x_presence, x_copynumber = generate_predictors_from_tree(gene_tree, species_list)
+            _ensure_finite("gene presence vector", x_presence)
+            _ensure_finite("gene copy number vector", x_copynumber)
+            x_duplications, x_losses = generate_reconciliation_predictors(
+                args.species_tree, gene_tree_file, species_list
+            )
+            if x_duplications is not None:
+                _ensure_finite("duplication counts", x_duplications)
+            if x_losses is not None:
+                _ensure_finite("loss counts", x_losses)
+        except Exception as e:
+            error_result = {
+                "orthogroup_id": args.orthogroup_id,
+                "error": f"Error generating predictors: {e}",
+            }
+            print(
+                f"[{args.orthogroup_id}] Error generating predictors: {e}",
+                file=sys.stderr,
+            )
+            with open(output_file, "w") as fh:
+                json.dump(error_result, fh, default=float)
+            sys.exit(1)
 
     if x_presence is None or int(jnp.sum(x_presence)) == 0:
         error_result = {
             "orthogroup_id": args.orthogroup_id,
-            "error": "No species with gene present in tree.",
+            "error": "No species with gene present in predictors.",
         }
         # Also report to stderr for visibility in logs
         print(
-            f"[{args.orthogroup_id}] No species with gene present in tree.",
+            f"[{args.orthogroup_id}] No species with gene present in predictors.",
             file=sys.stderr,
         )
         with open(output_file, "w") as fh:
             json.dump(error_result, fh, default=float)
         sys.exit(1)
 
-    results = {"orthogroup_id": args.orthogroup_id, "schema_version": 2}
+    results = {
+        "orthogroup_id": args.orthogroup_id,
+        "schema_version": 2,
+        "predictor_source": predictor_source,
+    }
 
     # Optional: load isotonic calibration mapping for z_beta -> p
     _iso_presence = None
     _iso_copynum = None
+
+    def _extract_iso(block: dict | None) -> tuple[list[float], list[float]] | None:
+        if not isinstance(block, dict):
+            return None
+        z = list(map(float, block.get("z", [])))
+        p = list(map(float, block.get("p", [])))
+        if not z or not p:
+            return None
+        return (z, p)
+
     try:
         if getattr(args, "calibration_file", None):
             import json as _json
+
             with open(args.calibration_file, "r") as _fh:
                 _cal = _json.load(_fh)
+
             if isinstance(_cal, dict) and _cal.get("stat") == "z_beta":
-                if isinstance(_cal.get("presence"), dict):
-                    _iso_presence = (
-                        list(map(float, _cal["presence"].get("z", []))),
-                        list(map(float, _cal["presence"].get("p", []))),
-                    )
-                if isinstance(_cal.get("copynumber"), dict):
-                    _iso_copynum = (
-                        list(map(float, _cal["copynumber"].get("z", []))),
-                        list(map(float, _cal["copynumber"].get("p", []))),
-                    )
+                modes = _cal.get("modes", {}) if isinstance(_cal.get("modes"), dict) else {}
+
+                def _lookup(key: str, aliases: list[str]):
+                    block = _cal.get(key)
+                    if block:
+                        return block
+                    for alias in aliases:
+                        if alias in _cal:
+                            return _cal[alias]
+                    for alias in aliases + [key]:
+                        if alias in modes:
+                            return modes[alias]
+                    return None
+
+                presence_block = _lookup("presence", ["presence_absence"])
+                copynum_block = _lookup("copynumber", ["copy", "copy_number"])
+                _iso_presence = _extract_iso(presence_block)
+                _iso_copynum = _extract_iso(copynum_block)
+
                 results["calibration"] = {
                     "file": str(args.calibration_file),
                     "stat": "z_beta",
@@ -1998,63 +1331,6 @@ def main():
         except Exception as e:
             results["loss_enrichment_error"] = str(e)
 
-    # --- Gene Effect Tests (phenotype ~ gene) ---
-    try:
-        posterior_rs, final_elbo_rs, conv_rs = run_svi(
-            pmm_logistic_random_slope,
-            y_phenotype,
-            x_presence,
-            L_P,
-            args.mvn_jitter,
-            num_steps=args.svi_steps,
-            step_size=args.svi_step_size,
-            posterior_samples=args.posterior_samples,
-            enable_early_stop=args.svi_early_stop,
-            window=args.svi_early_window,
-            tol=args.svi_early_tol,
-            min_steps=args.svi_min_steps,
-            grad_clip_norm=args.grad_clip_norm,
-            return_sites=[
-                "beta_gene_mean",
-                "phylo_var_slope",
-                "phylo_var_intercept",
-            ],
-            rng_key_init=random.PRNGKey(_mix_seed(seed_base, 8)),
-            rng_key_predictive=random.PRNGKey(_mix_seed(seed_base, 9)),
-        )
-        # Back-compat flat keys
-        results["pa_rs_effect"] = float(jnp.mean(posterior_rs["beta_gene_mean"]))
-        results["pa_rs_ci_low"], results["pa_rs_ci_high"] = jnp.percentile(
-            posterior_rs["beta_gene_mean"], jnp.array([2.5, 97.5])
-        )
-        results["pa_rs_slope_variance"] = float(
-            jnp.mean(posterior_rs["phylo_var_slope"])
-        )
-        results["pa_rs_intercept_variance"] = float(
-            jnp.mean(posterior_rs["phylo_var_intercept"])
-        )
-        results["pa_rs_final_elbo"] = conv_rs.get("final_loss", None)
-        results["pa_rs_convergence"] = conv_rs
-
-        # New structured, human-readable key
-        beta = posterior_rs["beta_gene_mean"]
-        mean = float(jnp.mean(beta))
-        ci_low, ci_high = jnp.percentile(beta, jnp.array([2.5, 97.5]))
-        results["phenotype_vs_gene_random_slope"] = {
-            "description": "Phenotype ~ gene presence with phylogenetic random slopes (logistic PMM)",
-            "family": "logistic",
-            "effect_logit": mean,
-            "ci_logit": [float(ci_low), float(ci_high)],
-            "slope_variance": float(jnp.mean(posterior_rs["phylo_var_slope"])),
-            "intercept_variance": float(jnp.mean(posterior_rs["phylo_var_intercept"])),
-            "convergence": conv_rs,
-        }
-    except Exception as e:
-        import traceback as _tb
-        print(f"[{args.orthogroup_id}] Random-slope error: {e}", file=sys.stderr)
-        _tb.print_exc(file=sys.stderr)
-        results["pa_rs_error"] = str(e)
-
     # Effect-type annotations for quick interpretation
     def _label_from_block(block: dict | None, scale: str) -> str | None:
         if not isinstance(block, dict):
@@ -2080,7 +1356,6 @@ def main():
     labels = {}
     labels["presence"] = _label_from_block(results.get("gene_presence_enrichment"), "logit")
     labels["copynumber"] = _label_from_block(results.get("gene_copynumber_enrichment"), "log")
-    labels["random_slope"] = _label_from_block(results.get("phenotype_vs_gene_random_slope"), "logit")
     results["labels"] = labels
 
     # --- Canary null tests (opt-in via --run-canary-null) ---
