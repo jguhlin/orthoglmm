@@ -19,35 +19,44 @@ from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
 from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix
 
 
-def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold: float, rho: float, pad_length: int | None):
-    t = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
-    species_list = list(prep["species_list"])
-    x_presence, x_copynumber = generate_predictors_from_tree(t, species_list)
+def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
+    """Decide whether to switch to PC covariates based on effective sample size."""
 
-    use_pc = False
     pcs = prep.get("pc_covariates", None)
-    if pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < neff_threshold:
-        use_pc = True
+    return bool(pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < neff_threshold)
 
-    rows = []
+
+def _solve_for_predictors(
+    *,
+    orthogroup_id: str,
+    predictors: tuple[np.ndarray, np.ndarray],
+    prep: dict,
+    ridge_lambda: float,
+    neff_threshold: float,
+    rho: float,
+    pad_length: int | None,
+    predictor_source: str,
+):
+    """Run ridge models for a single (presence, copy) predictor pair."""
+
+    x_presence, x_copynumber = predictors
+    use_pc = _use_pc_fallback(prep, neff_threshold)
+    pcs = prep.get("pc_covariates", None)
+    base_covs = prep.get("covariates")
+    extra_covs = pcs if use_pc else base_covs
+    if use_pc and base_covs is not None:
+        extra_covs = np.column_stack([base_covs, pcs])
+
+    x_pheno, covs = assemble_design_matrix(
+        prep["phenotype"],
+        busco_completeness=prep.get("busco"),
+        extra_covariates=extra_covs,
+    )
+
     pad_target = pad_length if pad_length and pad_length > 0 else int(len(prep["phenotype"]))
-    for test_mode, y_vec, family in (
-        ("presence_absence", x_presence, "bernoulli"),
-        ("copy_number", x_copynumber, "poisson"),
-    ):
-        base_covs = prep.get("covariates")
-        extra_covs = base_covs
-        if use_pc:
-            extra_covs = pcs if base_covs is None else np.column_stack([base_covs, pcs])
+    weights_used = None if use_pc else prep.get("bridge_weights")
 
-        x_pheno, covs = assemble_design_matrix(
-            prep["phenotype"],
-            busco_completeness=prep.get("busco"),
-            extra_covariates=extra_covs,
-        )
-
-        # Weighted (bridge) run unless using PC fallback
-        weights_used = None if use_pc else prep.get("bridge_weights")
+    def _solve_response(y_vec, family):
         res_w = solve_glmm_robust(
             x_pheno,
             np.asarray(y_vec, float),
@@ -61,8 +70,7 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
             pad_to_n=pad_target,
         )
 
-        # Unweighted comparator for bridge impact (only when bridge applied)
-        res_uw = solve_glmm_robust(
+        res_uw = res_w if use_pc else solve_glmm_robust(
             x_pheno,
             np.asarray(y_vec, float),
             prep["phylo_cov"],
@@ -73,13 +81,20 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
             neff_threshold=neff_threshold,
             rho_blend=rho,
             pad_to_n=pad_target,
-        ) if not use_pc else res_w
+        )
+        return res_w, res_uw
 
+    rows = []
+    for test_mode, y_vec, family in (
+        ("presence_absence", x_presence, "bernoulli"),
+        ("copy_number", x_copynumber, "poisson"),
+    ):
+        res_w, res_uw = _solve_response(y_vec, family)
         rows.append(
             {
-                "orthogroup_id": tree_path.name.replace("_tree.txt", ""),
+                "orthogroup_id": orthogroup_id,
                 "test_mode": test_mode,
-                "predictor_source": "tree",
+                "predictor_source": predictor_source,
                 "solver_model": ("pc_ridge" if use_pc else res_w.get("method", "weighted_ridge")),
                 "beta": res_w.get("beta"),
                 "se": res_w.get("se_beta"),
@@ -98,6 +113,23 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
             }
         )
     return rows
+
+
+def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold: float, rho: float, pad_length: int | None):
+    t = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
+    species_list = list(prep["species_list"])
+    predictors = generate_predictors_from_tree(t, species_list)
+
+    return _solve_for_predictors(
+        orthogroup_id=tree_path.name.replace("_tree.txt", ""),
+        predictors=predictors,
+        prep=prep,
+        ridge_lambda=ridge_lambda,
+        neff_threshold=neff_threshold,
+        rho=rho,
+        pad_length=pad_length,
+        predictor_source="tree",
+    )
 
 
 def main(args: argparse.Namespace) -> None:
@@ -130,86 +162,26 @@ def main(args: argparse.Namespace) -> None:
             f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
         )
 
-    all_rows = []
+    all_rows: list[dict] = []
     tree_paths: list[Path] = []
     n_families = 0
     if getattr(args, "count_matrix", None):
         family_ids, counts = load_count_matrix(args.count_matrix, prep["species_list"], sep=args.count_matrix_sep)
         n_families = len(family_ids)
-        pad_target = args.pad_length if args.pad_length and args.pad_length > 0 else int(len(prep["phenotype"]))
         for fam_id, row in zip(family_ids, counts):
-            x_presence, x_copynumber = matrix_to_predictors(row)
-
-            use_pc = False
-            pcs = prep.get("pc_covariates", None)
-            if pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < args.neff_threshold:
-                use_pc = True
-
-            pad_target_local = pad_target
-            for test_mode, y_vec, family in (
-                ("presence_absence", x_presence, "bernoulli"),
-                ("copy_number", x_copynumber, "poisson"),
-            ):
-                base_covs = prep.get("covariates")
-                extra_covs = base_covs
-                if use_pc:
-                    extra_covs = pcs if base_covs is None else np.column_stack([base_covs, pcs])
-
-                x_pheno, covs = assemble_design_matrix(
-                    prep["phenotype"],
-                    busco_completeness=prep.get("busco"),
-                    extra_covariates=extra_covs,
-                )
-
-                weights_used = None if use_pc else prep.get("bridge_weights")
-                res_w = solve_glmm_robust(
-                    x_pheno,
-                    np.asarray(y_vec, float),
-                    prep["phylo_cov"],
-                    covariates=covs,
-                    weights=weights_used,
-                    family=family,
+            predictors = matrix_to_predictors(row)
+            all_rows.extend(
+                _solve_for_predictors(
+                    orthogroup_id=fam_id,
+                    predictors=predictors,
+                    prep=prep,
                     ridge_lambda=args.ridge_lambda,
                     neff_threshold=args.neff_threshold,
-                    rho_blend=args.rho_blend,
-                    pad_to_n=pad_target_local,
+                    rho=args.rho_blend,
+                    pad_length=args.pad_length,
+                    predictor_source="matrix",
                 )
-
-                res_uw = solve_glmm_robust(
-                    x_pheno,
-                    np.asarray(y_vec, float),
-                    prep["phylo_cov"],
-                    covariates=covs,
-                    weights=None,
-                    family=family,
-                    ridge_lambda=args.ridge_lambda,
-                    neff_threshold=args.neff_threshold,
-                    rho_blend=args.rho_blend,
-                    pad_to_n=pad_target_local,
-                ) if not use_pc else res_w
-
-                all_rows.append(
-                    {
-                        "orthogroup_id": fam_id,
-                        "test_mode": test_mode,
-                        "predictor_source": "matrix",
-                        "solver_model": ("pc_ridge" if use_pc else res_w.get("method", "weighted_ridge")),
-                        "beta": res_w.get("beta"),
-                        "se": res_w.get("se_beta"),
-                        "z_score": res_w.get("z_beta"),
-                        "wald_p": res_w.get("wald_p"),
-                        "converged": res_w.get("converged"),
-                        "n_eff": res_w.get("n_eff"),
-                        "rho_used": res_w.get("rho_used"),
-                        "z_score_weighted": res_w.get("z_beta"),
-                        "z_score_unweighted": res_uw.get("z_beta"),
-                        "bridge_applied": bool(weights_used is not None),
-                        "solver_method": res_w.get("solver_method"),
-                        "solver_iterations": res_w.get("solver_iterations"),
-                        "solver_condition": res_w.get("solver_condition"),
-                        "response_transform": res_w.get("transform"),
-                    }
-                )
+            )
     else:
         if args.gene_tree_list:
             with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
@@ -220,7 +192,9 @@ def main(args: argparse.Namespace) -> None:
         if not tree_paths:
             raise ValueError("No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs.")
         for p in tree_paths:
-            all_rows.extend(run_on_tree(p, prep, args.ridge_lambda, args.neff_threshold, args.rho_blend, args.pad_length))
+            all_rows.extend(
+                run_on_tree(p, prep, args.ridge_lambda, args.neff_threshold, args.rho_blend, args.pad_length)
+            )
 
     out_csv = Path(args.out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
