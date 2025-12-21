@@ -1,6 +1,7 @@
 # CLI Reference
 
 All commands are installed once you run `pixi install`. Use `--help` for the authoritative flag list; this page summarizes the most common switches.
+For full command examples, see [Examples](examples.md).
 
 ## `scripts/prepare_data.py`
 | Flag | Purpose |
@@ -44,6 +45,12 @@ Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.
 - `orthoglmm-tools evaluate-null ...` – summarize null suite uniformity.
 - `orthoglmm-tools summarize-og ...` – pretty-print per-OG JSON.
 - `orthoglmm-tools build-node-calibrator ...` – pool node-level null z-scores and build isotonic calibrators.
+- `orthoglmm-tools prep-tree ...` – alias/prune/graft species trees to match a species list.
+- `orthoglmm-tools tree-batch-rename ...` – batch rename/prune tips across gene/species trees.
+- `orthoglmm-tools tree-sweep-run ...` – run deterministic sweeps across alternative species trees.
+- `orthoglmm-tools tree-sweep-summary ...` – summarize concordance across tree/covariance runs.
+- `orthoglmm-tools trait-evolution ...` – fit continuous trait evolution models (BM/OU/EB/etc) via R.
+- `orthoglmm-tools residualize-trait ...` – regress or SMA-residualize phenotypes against covariates.
 - `pixi run bench-laplace` – micro-benchmark deterministic solver speed.
 - `python -m orthoglmm.qq_plots --input ...` – generate QQ plots and λGC tables.
 - `python scripts/summarize_candidates.py` – render PDF/Markdown summaries per candidate list.

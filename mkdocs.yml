@@ -27,6 +27,7 @@ nav:
       - Deterministic: workflows/deterministic.md
       - Bayesian: workflows/bayesian.md
       - Nextflow: workflows/nextflow.md
+  - Examples: examples.md
   - CLI Reference: cli-reference.md
   - Nulls & Calibration: nulls-and-calibration.md
   - Verification & QC: verification.md

@@ -12,15 +12,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Iterable, Tuple, List, Dict
+from typing import Iterable, List
 
 import numpy as np
 import pandas as pd
-from orthoglmm.nulls import (
-    isotonic_decreasing_fit,
-    mid_p_upper,
-    build_calibrator_from_null_dirs,
-)
 
 
 # ------------------------------ evaluate-null ------------------------------
@@ -101,6 +96,8 @@ def cmd_evaluate_null(args: argparse.Namespace) -> None:
 
 
 def cmd_build_calibrator(args: argparse.Namespace) -> None:
+    from orthoglmm.nulls import build_calibrator_from_null_dirs
+
     out = build_calibrator_from_null_dirs([Path(args.null_dir)])
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(f"Wrote calibrator to {args.out}")
@@ -124,6 +121,714 @@ def cmd_summarize_og(args: argparse.Namespace) -> None:
         raise SystemExit(f"Failed to read JSON: {e}")
     txt = _sr.summarize(obj, alpha=args.alpha, emp_alpha=args.emp_alpha, markdown=args.markdown, metrics_csv=args.metrics_csv)
     print(txt)
+
+
+# ---------------------------- tree-sweep-summary ---------------------------
+
+def _resolve_col(df: pd.DataFrame, candidates: Iterable[str]) -> str | None:
+    for col in candidates:
+        if col in df.columns:
+            return col
+    return None
+
+
+def _load_sweep_table(
+    path: Path,
+    *,
+    id_col: str,
+    test_col: str | None,
+    test_value: str | None,
+    z_col: str | None,
+) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    if id_col not in df.columns:
+        raise SystemExit(f"{path}: missing id column '{id_col}'")
+    if test_col and test_value:
+        if test_col not in df.columns:
+            raise SystemExit(f"{path}: missing test column '{test_col}'")
+        df = df[df[test_col].astype(str) == str(test_value)].copy()
+    z_pick = z_col or _resolve_col(df, ["z_beta", "z_score", "z", "stat_z_beta"])
+    if not z_pick:
+        raise SystemExit(f"{path}: could not find a z column; pass --z-col")
+    out = df[[id_col, z_pick]].copy()
+    out.columns = [id_col, "z"]
+    out["z"] = pd.to_numeric(out["z"], errors="coerce")
+    out = out.dropna(subset=["z"])
+    return out
+
+
+def _top_k_overlap(a: pd.Series, b: pd.Series, k: int) -> float:
+    if k <= 0:
+        return float("nan")
+    top_a = set(a.abs().nlargest(k).index)
+    top_b = set(b.abs().nlargest(k).index)
+    if not top_a or not top_b:
+        return float("nan")
+    denom = float(min(k, len(top_a), len(top_b)))
+    if denom <= 0:
+        return float("nan")
+    return len(top_a & top_b) / denom
+
+
+def cmd_tree_sweep_summary(args: argparse.Namespace) -> None:
+    paths = [Path(p) for p in args.stats]
+    if len(paths) < 2:
+        raise SystemExit("Provide at least two stats CSVs to compare.")
+    labels = args.labels or [p.stem for p in paths]
+    if len(labels) != len(paths):
+        raise SystemExit("labels length must match stats files.")
+
+    test_col = args.test_col
+    if not test_col:
+        sample_df = pd.read_csv(paths[0], nrows=5)
+        test_col = _resolve_col(sample_df, ["test_mode", "test"])
+
+    tables = []
+    for p in paths:
+        tbl = _load_sweep_table(
+            p,
+            id_col=args.id_col,
+            test_col=test_col,
+            test_value=args.test,
+            z_col=args.z_col,
+        )
+        tables.append(tbl)
+
+    ref = tables[0].set_index(args.id_col)
+    rows = []
+    for label, tbl in zip(labels[1:], tables[1:]):
+        cur = tbl.set_index(args.id_col)
+        merged = ref.join(cur, how="inner", lsuffix="_ref", rsuffix="_cur")
+        merged = merged.dropna()
+        n_shared = int(merged.shape[0])
+        if n_shared == 0:
+            rows.append(
+                {
+                    "ref": labels[0],
+                    "other": label,
+                    "n_shared": 0,
+                    "pearson_z": float("nan"),
+                    "spearman_z": float("nan"),
+                    "sign_concordance": float("nan"),
+                    "topk_overlap": float("nan"),
+                }
+            )
+            continue
+        z_ref = merged["z_ref"]
+        z_cur = merged["z_cur"]
+        pearson = float(z_ref.corr(z_cur, method="pearson"))
+        spearman = float(z_ref.corr(z_cur, method="spearman"))
+        sign_conc = float((np.sign(z_ref) == np.sign(z_cur)).mean())
+        topk = _top_k_overlap(z_ref, z_cur, args.top_k)
+        rows.append(
+            {
+                "ref": labels[0],
+                "other": label,
+                "n_shared": n_shared,
+                "pearson_z": pearson,
+                "spearman_z": spearman,
+                "sign_concordance": sign_conc,
+                "topk_overlap": topk,
+            }
+        )
+
+    out_df = pd.DataFrame(rows)
+    if args.out:
+        Path(args.out).write_text(out_df.to_csv(index=False))
+        print(f"Wrote sweep summary to {args.out}")
+    else:
+        print(out_df.to_string(index=False))
+
+
+# ------------------------------- prep-tree -------------------------------
+
+def _read_species_list(path: Path) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    out = []
+    for ln in lines:
+        s = ln.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _parse_cols(value: str | None) -> tuple[str, str] | None:
+    if not value:
+        return None
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if len(parts) != 2:
+        raise SystemExit(f"Expected two comma-separated columns, got: {value}")
+    return parts[0], parts[1]
+
+
+def _load_mapping(
+    path: Path,
+    *,
+    cols: tuple[str, str] | None,
+    casefold: bool,
+    left_candidates: Iterable[str],
+    right_candidates: Iterable[str],
+) -> tuple[dict[str, str], tuple[str, str]]:
+    df = pd.read_csv(path, sep=None, engine="python")
+    if df.shape[1] < 2:
+        raise SystemExit(f"{path}: mapping file must have at least two columns")
+    if cols is None:
+        left = _resolve_col(df, left_candidates)
+        right = _resolve_col(df, right_candidates)
+        if left is None or right is None:
+            left = df.columns[0]
+            right = df.columns[1]
+    else:
+        left, right = cols
+        if left not in df.columns or right not in df.columns:
+            raise SystemExit(f"{path}: missing mapping columns {left}, {right}")
+
+    mapping: dict[str, str] = {}
+    for _, row in df.iterrows():
+        src = str(row[left]).strip()
+        dst = str(row[right]).strip()
+        if not src or not dst:
+            continue
+        key = src.casefold() if casefold else src
+        if key in mapping and mapping[key] != dst:
+            raise SystemExit(f"{path}: conflicting mapping for '{src}' -> '{mapping[key]}' vs '{dst}'")
+        mapping[key] = dst
+    return mapping, (left, right)
+
+
+def _load_genus_map(
+    path: Path,
+    *,
+    cols: tuple[str, str] | None,
+    casefold: bool,
+) -> tuple[dict[str, str], tuple[str, str]]:
+    return _load_mapping(
+        path,
+        cols=cols,
+        casefold=casefold,
+        left_candidates=("species", "taxon", "name"),
+        right_candidates=("genus",),
+    )
+
+
+def _infer_genus(name: str, genus_map: dict[str, str] | None, seps: list[str], casefold: bool) -> str:
+    key = name.casefold() if casefold else name
+    if genus_map and key in genus_map:
+        return genus_map[key]
+    for sep in seps:
+        if sep and sep in name:
+            return name.split(sep)[0]
+    parts = name.split()
+    return parts[0] if parts else ""
+
+
+def cmd_prep_tree(args: argparse.Namespace) -> None:
+    import dendropy
+
+    species_input = _read_species_list(Path(args.species_list))
+    if not species_input:
+        raise SystemExit("Species list is empty.")
+
+    alias_map: dict[str, str] = {}
+    alias_cols_used: tuple[str, str] | None = None
+    if args.alias_map:
+        alias_map, alias_cols_used = _load_mapping(
+            Path(args.alias_map),
+            cols=_parse_cols(args.alias_cols),
+            casefold=args.alias_casefold,
+            left_candidates=("alias", "from", "old", "source", "input"),
+            right_candidates=("canonical", "to", "new", "target", "output"),
+        )
+
+    def _apply_alias(name: str) -> str:
+        if not alias_map:
+            return name
+        key = name.casefold() if args.alias_casefold else name
+        return alias_map.get(key, name)
+
+    species_canonical = [_apply_alias(s) for s in species_input]
+    seen = set()
+    dupes: list[str] = []
+    for s in species_canonical:
+        if s in seen:
+            if s not in dupes:
+                dupes.append(s)
+        else:
+            seen.add(s)
+    if dupes:
+        raise SystemExit(f"Species list contains duplicates after aliasing: {sorted(dupes)[:5]}")
+
+    tree = dendropy.Tree.get(path=str(args.tree), schema="newick", preserve_underscores=True)
+    tree_tip_original: dict[str, str] = {}
+    for leaf in tree.leaf_node_iter():
+        if leaf.taxon is not None and leaf.taxon.label is not None:
+            orig = str(leaf.taxon.label)
+        else:
+            orig = str(getattr(leaf, "label", "") or "")
+        canon = _apply_alias(orig)
+        if leaf.taxon is not None:
+            leaf.taxon.label = canon
+        else:
+            leaf.label = canon
+        tree_tip_original[canon] = orig
+
+    tree_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+    if len(tree_labels) != len(set(tree_labels)):
+        raise SystemExit("Tree tips contain duplicates after aliasing; fix alias map or tree labels.")
+
+    target_set = set(species_canonical)
+    tree_labels_before = set(tree_labels)
+
+    pruned_labels: list[str] = []
+    if args.prune_extras:
+        to_prune = []
+        for leaf in tree.leaf_node_iter():
+            label = leaf.taxon.label if leaf.taxon is not None else None
+            if label and label not in target_set:
+                pruned_labels.append(label)
+                if leaf.taxon is not None:
+                    to_prune.append(leaf.taxon)
+        if to_prune:
+            tree.prune_taxa(to_prune)
+
+    # Recompute labels after pruning
+    tree_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+    tree_label_set = set(tree_labels)
+
+    genus_map: dict[str, str] = {}
+    if args.genus_map:
+        genus_map, _ = _load_genus_map(
+            Path(args.genus_map),
+            cols=_parse_cols(args.genus_cols),
+            casefold=args.genus_casefold,
+        )
+
+    genus_seps = [s for s in (args.genus_sep or "_").split(",") if s.strip()]
+    if " " not in genus_seps:
+        genus_seps.append(" ")
+
+    missing = [s for s in species_canonical if s not in tree_label_set]
+    grafted: dict[str, str] = {}
+    dropped: dict[str, str] = {}
+
+    if args.graft_missing and missing:
+        genus_to_nodes: dict[str, list[dendropy.Node]] = {}
+        for leaf in tree.leaf_node_iter():
+            label = leaf.taxon.label if leaf.taxon is not None else None
+            if not label:
+                continue
+            genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
+            genus_to_nodes.setdefault(genus, []).append(leaf)
+        for genus, nodes in genus_to_nodes.items():
+            nodes.sort(key=lambda n: (n.taxon.label if n.taxon else ""))
+
+        donor_idx: dict[str, int] = {}
+
+        for sp in missing:
+            genus = _infer_genus(sp, genus_map, genus_seps, args.genus_casefold)
+            donors = genus_to_nodes.get(genus) or []
+            if not donors:
+                dropped[sp] = "no_genus_match"
+                continue
+            if args.donor_policy == "cycle":
+                idx = donor_idx.get(genus, 0)
+                donor = donors[idx % len(donors)]
+                donor_idx[genus] = idx + 1
+            else:
+                donor = donors[0]
+            parent = donor.parent_node
+            branch_len = args.graft_branch_length
+            if branch_len is None:
+                branch_len = donor.edge_length if donor.edge_length is not None else 1.0
+            taxon = tree.taxon_namespace.require_taxon(label=sp)
+            new_node = dendropy.Node(taxon=taxon, edge_length=float(branch_len))
+            if parent is None:
+                new_root = dendropy.Node()
+                tree.seed_node = new_root
+                new_root.add_child(donor)
+                new_root.add_child(new_node)
+            else:
+                parent.add_child(new_node)
+            grafted[sp] = donor.taxon.label if donor.taxon else ""
+
+    # Final labels
+    final_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+    final_set = set(final_labels)
+
+    if args.require_complete:
+        missing_after = [s for s in species_canonical if s not in final_set]
+        if missing_after:
+            raise SystemExit(f"Missing species after graft/prune: {missing_after[:5]}")
+
+    if args.species_order == "tree":
+        species_out = final_labels
+    else:
+        species_out = [s for s in species_canonical if s in final_set]
+
+    Path(args.out_species_list).write_text("\n".join(species_out) + "\n", encoding="utf-8")
+    tree.write(path=str(args.out_tree), schema="newick", suppress_rooting=True)
+
+    report_path = Path(args.report) if args.report else Path(args.out_tree).with_suffix(".report.csv")
+    rows: list[dict] = []
+    for orig, canon in zip(species_input, species_canonical):
+        genus = _infer_genus(canon, genus_map, genus_seps, args.genus_casefold)
+        if canon in grafted:
+            action = "grafted"
+            donor = grafted[canon]
+        elif canon in final_set:
+            action = "matched"
+            donor = ""
+        else:
+            action = "dropped_no_genus_match" if canon in dropped else "dropped_graft_disabled"
+            donor = ""
+        rows.append(
+            {
+                "record_type": "species_list",
+                "input_name": orig,
+                "canonical_name": canon,
+                "genus": genus,
+                "in_tree_before": canon in tree_labels_before,
+                "in_tree_after": canon in final_set,
+                "action": action,
+                "donor": donor,
+            }
+        )
+
+    for label in pruned_labels:
+        genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
+        rows.append(
+            {
+                "record_type": "tree_tip",
+                "input_name": tree_tip_original.get(label, label),
+                "canonical_name": label,
+                "genus": genus,
+                "in_tree_before": True,
+                "in_tree_after": False,
+                "action": "pruned",
+                "donor": "",
+            }
+        )
+
+    if report_path.suffix.lower() == ".json":
+        payload = {
+            "species": [r for r in rows if r.get("record_type") == "species_list"],
+            "pruned_tips": [r for r in rows if r.get("record_type") == "tree_tip"],
+            "alias_map": {"path": args.alias_map, "cols": alias_cols_used},
+            "genus_map": {"path": args.genus_map, "cols": _parse_cols(args.genus_cols)},
+            "summary": {
+                "n_species_input": len(species_input),
+                "n_species_output": len(species_out),
+                "n_pruned": len(pruned_labels),
+                "n_grafted": len(grafted),
+                "n_dropped": len([r for r in rows if r.get("action", "").startswith("dropped")]),
+            },
+        }
+        report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    else:
+        pd.DataFrame(rows).to_csv(report_path, index=False)
+
+    print(f"Wrote tree: {args.out_tree}")
+    print(f"Wrote species list: {args.out_species_list}")
+    print(f"Wrote report: {report_path}")
+
+
+# ---------------------------- tree-batch-rename ----------------------------
+
+def _iter_tree_paths(tree_glob: str | None, tree_list: str | None) -> list[Path]:
+    import glob
+
+    if tree_list:
+        lines = Path(tree_list).read_text(encoding="utf-8").splitlines()
+        paths = [Path(ln.strip()) for ln in lines if ln.strip()]
+    elif tree_glob:
+        paths = [Path(p) for p in glob.glob(tree_glob)]
+    else:
+        raise SystemExit("Provide --tree-glob or --tree-list.")
+    if not paths:
+        raise SystemExit("No trees found.")
+    return sorted(paths)
+
+
+def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
+    import dendropy
+
+    alias_map, alias_cols_used = _load_mapping(
+        Path(args.alias_map),
+        cols=_parse_cols(args.alias_cols),
+        casefold=args.alias_casefold,
+        left_candidates=("alias", "from", "old", "source", "input"),
+        right_candidates=("canonical", "to", "new", "target", "output"),
+    )
+
+    keep_set = None
+    if args.species_list:
+        keep_set = set(_read_species_list(Path(args.species_list)))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict] = []
+    for tree_path in _iter_tree_paths(args.tree_glob, args.tree_list):
+        tree = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
+        labels_before = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+        renamed = 0
+        for leaf in tree.leaf_node_iter():
+            if leaf.taxon is None or leaf.taxon.label is None:
+                continue
+            orig = str(leaf.taxon.label)
+            key = orig.casefold() if args.alias_casefold else orig
+            new = alias_map.get(key, orig)
+            if new != orig:
+                renamed += 1
+                leaf.taxon.label = new
+        labels_after = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+        if len(labels_after) != len(set(labels_after)):
+            raise SystemExit(f"{tree_path}: duplicate tip labels after renaming")
+
+        pruned = 0
+        if keep_set is not None:
+            to_prune = []
+            for leaf in tree.leaf_node_iter():
+                if leaf.taxon is None:
+                    continue
+                if leaf.taxon.label not in keep_set:
+                    to_prune.append(leaf.taxon)
+            pruned = len(to_prune)
+            if to_prune:
+                tree.prune_taxa(to_prune)
+        labels_final = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+
+        suffix = args.suffix or ""
+        out_name = tree_path.stem + suffix + tree_path.suffix
+        out_path = out_dir / out_name
+        if out_path.exists() and not args.overwrite:
+            raise SystemExit(f"{out_path} exists; use --overwrite to replace.")
+        tree.write(path=str(out_path), schema="newick", suppress_rooting=True)
+
+        rows.append(
+            {
+                "tree": str(tree_path),
+                "out_tree": str(out_path),
+                "n_tips_before": len(labels_before),
+                "n_tips_after": len(labels_final),
+                "n_renamed": renamed,
+                "n_pruned": pruned,
+                "alias_map": str(args.alias_map),
+                "alias_cols": ",".join(alias_cols_used),
+            }
+        )
+
+    if args.report:
+        report_path = Path(args.report)
+        pd.DataFrame(rows).to_csv(report_path, index=False)
+        print(f"Wrote report: {report_path}")
+
+
+# ----------------------------- tree-sweep-run -----------------------------
+
+def _iter_tree_inputs(args: argparse.Namespace) -> list[tuple[str, str]]:
+    trees = []
+    if args.tree_list:
+        lines = Path(args.tree_list).read_text(encoding="utf-8").splitlines()
+        trees = [ln.strip() for ln in lines if ln.strip()]
+    else:
+        trees = list(args.trees or [])
+    if not trees:
+        raise SystemExit("Provide --trees or --tree-list.")
+    labels = args.labels or [Path(t).stem for t in trees]
+    if len(labels) != len(trees):
+        raise SystemExit("labels length must match trees.")
+    return list(zip(trees, labels))
+
+
+def _create_relatedness_matrix(tree_path: str, output_matrix: str, output_species: str) -> None:
+    try:
+        from create_phylo_relatedness_matrix import create_relatedness_matrix
+    except Exception as exc:
+        raise SystemExit(f"Failed to import create_phylo_relatedness_matrix: {exc}")
+    create_relatedness_matrix(tree_path, output_matrix, output_species)
+
+
+def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
+    import importlib.util
+
+    def _load_module(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise SystemExit(f"Unable to load module from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    prep_mod = _load_module("prepare_data", repo_root / "scripts" / "prepare_data.py")
+    ridge_mod = _load_module("run_ridge_solver", repo_root / "scripts" / "run_ridge_solver.py")
+    calibrate_mod = _load_module("calibrate", repo_root / "scripts" / "calibrate.py")
+
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    if args.run_calibrate and args.out_format == "parquet":
+        raise SystemExit("Calibration requires CSV output; use --out-format csv or both.")
+
+    for tree_path, label in _iter_tree_inputs(args):
+        run_dir = out_root / label
+        if run_dir.exists() and not args.overwrite:
+            raise SystemExit(f"{run_dir} exists; use --overwrite to reuse.")
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        cov_path = run_dir / "covariance_matrix.txt"
+        species_path = run_dir / "species_names.txt"
+        _create_relatedness_matrix(tree_path, str(cov_path), str(species_path))
+
+        prep_prefix = run_dir / "prep"
+        prep_args = argparse.Namespace(
+            species_list=str(species_path),
+            cov_matrix=str(cov_path),
+            phenotype_file=args.phenotype_file,
+            phenotype_column=args.phenotype_column,
+            covariate_columns=args.covariate_columns,
+            busco_column=args.busco_column,
+            keep_missing=args.keep_missing,
+            bridge_scale=args.bridge_scale,
+            bridge_r2_disable=args.bridge_r2_disable,
+            pc_k=args.pc_k,
+            out_prefix=str(prep_prefix),
+        )
+        prep_mod.main(prep_args)
+
+        stats_csv = run_dir / "genome_wide_stats.csv"
+        meta_json = run_dir / "genome_wide_meta.json"
+        solver_args = argparse.Namespace(
+            prep_npz=str(prep_prefix) + ".npz",
+            gene_tree_glob=args.gene_tree_glob,
+            gene_tree_list=args.gene_tree_list,
+            count_matrix=args.count_matrix,
+            count_matrix_sep=args.count_matrix_sep,
+            ridge_lambda=args.ridge_lambda,
+            neff_threshold=args.neff_threshold,
+            rho_blend=args.rho_blend,
+            pad_length=args.pad_length,
+            out_csv=str(stats_csv),
+            out_format=args.out_format,
+            out_meta=str(meta_json),
+        )
+        ridge_mod.main(solver_args)
+
+        if args.run_calibrate:
+            cal_args = argparse.Namespace(
+                genome_wide=str(stats_csv),
+                prep_npz=str(prep_prefix) + ".npz",
+                n_null=args.n_null,
+                top_n=args.top_n,
+                null_batch_size=args.null_batch_size,
+                skip_null_parquet=args.skip_null_parquet,
+                null_mode=args.null_mode,
+                null_mix=args.null_mix,
+                species_tree=tree_path,
+                clade_blocks=args.clade_blocks,
+                clade_noise=args.clade_noise,
+                seed=args.seed,
+                out_prefix=str(run_dir / "calibrated"),
+            )
+            calibrate_mod.main(cal_args)
+
+        print(f"[tree-sweep-run] finished {label}")
+
+
+# ------------------------ trait-evolution-diagnostics -----------------------
+
+def cmd_trait_evolution(args: argparse.Namespace) -> None:
+    import shutil
+    import subprocess
+
+    rscript = args.rscript or shutil.which("Rscript")
+    if not rscript:
+        raise SystemExit("Rscript not found in PATH; install R or pass --rscript.")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "trait_evolution_diagnostics.R"
+    if not script_path.exists():
+        raise SystemExit(f"Missing script: {script_path}")
+
+    cmd = [
+        rscript,
+        str(script_path),
+        "--tree",
+        args.tree,
+        "--phenotype-csv",
+        args.phenotype_csv,
+        "--species-column",
+        args.species_column,
+        "--trait-column",
+        args.trait_column,
+        "--out-csv",
+        args.out_csv,
+    ]
+    if args.out_json:
+        cmd.extend(["--out-json", args.out_json])
+    subprocess.run(cmd, check=True)
+
+
+# --------------------------- residualize-trait ------------------------------
+
+def _log10_safe(arr: np.ndarray) -> np.ndarray:
+    arr = np.asarray(arr, dtype=float)
+    return np.log10(arr)
+
+
+def cmd_residualize_trait(args: argparse.Namespace) -> None:
+    df = pd.read_csv(args.input_csv)
+    cols = [args.trait_column] + list(args.covariate_columns)
+    missing_cols = [c for c in cols if c not in df.columns]
+    if missing_cols:
+        raise SystemExit(f"Missing columns: {missing_cols}")
+
+    sub = df[cols].copy()
+    sub = sub.apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    sub = sub[mask]
+    if sub.empty:
+        raise SystemExit("No rows left after dropping missing values.")
+
+    y = sub[args.trait_column].to_numpy(dtype=float)
+    X = sub[list(args.covariate_columns)].to_numpy(dtype=float)
+
+    if args.log10_trait:
+        if np.any(y <= 0):
+            raise SystemExit("Trait has non-positive values; cannot log10.")
+        y = _log10_safe(y)
+    if args.log10_covariates:
+        if np.any(X <= 0):
+            raise SystemExit("Covariates have non-positive values; cannot log10.")
+        X = _log10_safe(X)
+
+    method = args.method
+    if method == "sma":
+        if X.shape[1] != 1:
+            raise SystemExit("SMA requires exactly one covariate.")
+        x = X[:, 0]
+        x_mean = float(np.mean(x))
+        y_mean = float(np.mean(y))
+        sx = float(np.std(x, ddof=1))
+        sy = float(np.std(y, ddof=1))
+        if sx == 0 or sy == 0:
+            raise SystemExit("Cannot compute SMA with zero variance.")
+        r = float(np.corrcoef(x, y)[0, 1])
+        slope = float(np.sign(r) * (sy / sx))
+        intercept = float(y_mean - slope * x_mean)
+        y_hat = intercept + slope * x
+    else:
+        X_design = np.column_stack([np.ones(len(y)), X])
+        coef, *_ = np.linalg.lstsq(X_design, y, rcond=None)
+        y_hat = X_design @ coef
+
+    resid = y - y_hat
+    out_col = args.out_column or f"{args.trait_column}_resid"
+    df[out_col] = np.nan
+    df.loc[sub.index, out_col] = resid
+    df.to_csv(args.out_csv, index=False)
+    print(f"Wrote residualized trait to {args.out_csv} (column: {out_col})")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -155,6 +860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_node.add_argument("--json-glob", type=str, required=True, help="Glob of JSON result files containing node_canary_null")
     p_node.add_argument("--out", type=Path, required=True)
     def _cmd(args: argparse.Namespace) -> None:
+        from orthoglmm.nulls import isotonic_decreasing_fit
+
         import glob, json
         zs: List[float] = []
         for path in glob.glob(args.json_glob):
@@ -192,6 +899,111 @@ def build_parser() -> argparse.ArgumentParser:
         Path(args.out).write_text(json.dumps(out, indent=2))
         print(f"Wrote node calibrator to {args.out} (n={zs.size}, steps={len(out['node']['z'])})")
     p_node.set_defaults(func=_cmd)
+
+    p_sweep = sub.add_parser("tree-sweep-summary", help="Summarize concordance across multiple tree/covariance runs")
+    p_sweep.add_argument("--stats", nargs="+", required=True, help="Stats CSVs from different trees/covariances")
+    p_sweep.add_argument("--labels", nargs="*", default=None, help="Optional labels matching --stats")
+    p_sweep.add_argument("--id-col", default="orthogroup_id")
+    p_sweep.add_argument("--test-col", default=None, help="Override test column (default: auto-detect test_mode/test)")
+    p_sweep.add_argument("--test", default=None, help="Filter to a specific test name (e.g., presence, copynumber)")
+    p_sweep.add_argument("--z-col", default=None, help="Override z column (default: auto-detect z_beta/z_score/z)")
+    p_sweep.add_argument("--top-k", type=int, default=1000)
+    p_sweep.add_argument("--out", default=None)
+    p_sweep.set_defaults(func=cmd_tree_sweep_summary)
+
+    p_prep = sub.add_parser("prep-tree", help="Alias, prune, and graft a species tree to match a species list")
+    p_prep.add_argument("--species-list", required=True, help="Path to species list (one per line).")
+    p_prep.add_argument("--tree", required=True, help="Path to species tree (Newick).")
+    p_prep.add_argument("--out-tree", required=True, help="Output path for pruned/grafted tree.")
+    p_prep.add_argument("--out-species-list", required=True, help="Output path for updated species list.")
+    p_prep.add_argument("--alias-map", default=None, help="CSV/TSV mapping file for alias -> canonical names.")
+    p_prep.add_argument("--alias-cols", default=None, help="Mapping columns as 'alias,canonical'.")
+    p_prep.add_argument("--alias-casefold", action="store_true", help="Case-fold alias keys when matching.")
+    p_prep.add_argument("--genus-map", default=None, help="Optional CSV/TSV mapping file for species -> genus.")
+    p_prep.add_argument("--genus-cols", default=None, help="Genus map columns as 'species,genus'.")
+    p_prep.add_argument("--genus-casefold", action="store_true", help="Case-fold genus map keys when matching.")
+    p_prep.add_argument("--genus-sep", default="_", help="Comma-separated genus separators (default: '_').")
+    p_prep.add_argument("--prune-extras", action=argparse.BooleanOptionalAction, default=True, help="Prune tree tips not in species list.")
+    p_prep.add_argument("--graft-missing", action=argparse.BooleanOptionalAction, default=True, help="Graft missing species by genus match.")
+    p_prep.add_argument("--graft-branch-length", type=float, default=None, help="Branch length for grafted tips (default: donor length or 1.0).")
+    p_prep.add_argument("--donor-policy", choices=["first", "cycle"], default="cycle", help="Donor selection policy within genus.")
+    p_prep.add_argument("--species-order", choices=["input", "tree"], default="input", help="Order of output species list.")
+    p_prep.add_argument("--report", default=None, help="Optional report path (.csv or .json).")
+    p_prep.add_argument("--require-complete", action="store_true", help="Fail if any species remain missing after grafting.")
+    p_prep.set_defaults(func=cmd_prep_tree)
+
+    p_batch = sub.add_parser("tree-batch-rename", help="Rename/prune tips across many trees using a mapping table")
+    p_batch.add_argument("--tree-glob", default=None, help="Glob of tree paths to process.")
+    p_batch.add_argument("--tree-list", default=None, help="Text file with tree paths (one per line).")
+    p_batch.add_argument("--alias-map", required=True, help="CSV/TSV mapping file for alias -> canonical names.")
+    p_batch.add_argument("--alias-cols", default=None, help="Mapping columns as 'alias,canonical'.")
+    p_batch.add_argument("--alias-casefold", action="store_true", help="Case-fold alias keys when matching.")
+    p_batch.add_argument("--species-list", default=None, help="Optional species list to prune tips.")
+    p_batch.add_argument("--out-dir", required=True, help="Output directory for renamed trees.")
+    p_batch.add_argument("--suffix", default="_renamed", help="Suffix to append before extension.")
+    p_batch.add_argument("--overwrite", action="store_true", help="Overwrite existing outputs.")
+    p_batch.add_argument("--report", default=None, help="Optional CSV report path.")
+    p_batch.set_defaults(func=cmd_tree_batch_rename)
+
+    p_sweep_run = sub.add_parser("tree-sweep-run", help="Run deterministic sweeps across multiple species trees")
+    p_sweep_run.add_argument("--trees", nargs="*", default=None, help="List of species trees (Newick).")
+    p_sweep_run.add_argument("--tree-list", default=None, help="Text file of tree paths (one per line).")
+    p_sweep_run.add_argument("--labels", nargs="*", default=None, help="Optional labels matching trees.")
+    p_sweep_run.add_argument("--out-dir", default="tree_sweep", help="Output directory root.")
+    p_sweep_run.add_argument("--overwrite", action="store_true", help="Allow reusing existing per-tree directories.")
+
+    p_sweep_run.add_argument("--phenotype-file", required=True)
+    p_sweep_run.add_argument("--phenotype-column", required=True)
+    p_sweep_run.add_argument("--covariate-columns", nargs="*", default=None)
+    p_sweep_run.add_argument("--busco-column", default=None)
+    p_sweep_run.add_argument("--keep-missing", action="store_true")
+    p_sweep_run.add_argument("--bridge-scale", type=float, default=5.0)
+    p_sweep_run.add_argument("--bridge-r2-disable", type=float, default=0.95)
+    p_sweep_run.add_argument("--pc-k", type=int, default=5)
+
+    group = p_sweep_run.add_mutually_exclusive_group(required=True)
+    group.add_argument("--gene-tree-glob", default=None, help="Glob for *_tree.txt files.")
+    group.add_argument("--gene-tree-list", default=None, help="Text file with one gene tree path per line.")
+    group.add_argument("--count-matrix", default=None, help="Gene-by-species count matrix.")
+    p_sweep_run.add_argument("--count-matrix-sep", default=None)
+    p_sweep_run.add_argument("--ridge-lambda", type=float, default=0.05)
+    p_sweep_run.add_argument("--rho-blend", type=float, default=0.9)
+    p_sweep_run.add_argument("--neff-threshold", type=float, default=15.0)
+    p_sweep_run.add_argument("--pad-length", type=int, default=None)
+    p_sweep_run.add_argument("--out-format", choices=["csv", "parquet", "both"], default="csv")
+
+    p_sweep_run.add_argument("--run-calibrate", action=argparse.BooleanOptionalAction, default=True)
+    p_sweep_run.add_argument("--n-null", type=int, default=200000)
+    p_sweep_run.add_argument("--top-n", type=int, default=2000)
+    p_sweep_run.add_argument("--null-batch-size", type=int, default=10000)
+    p_sweep_run.add_argument("--skip-null-parquet", action="store_true")
+    p_sweep_run.add_argument("--null-mode", choices=["pagel", "iid", "clade", "mix"], default="pagel")
+    p_sweep_run.add_argument("--null-mix", default=None)
+    p_sweep_run.add_argument("--clade-blocks", type=int, default=16)
+    p_sweep_run.add_argument("--clade-noise", type=float, default=0.1)
+    p_sweep_run.add_argument("--seed", type=int, default=0)
+    p_sweep_run.set_defaults(func=cmd_tree_sweep_run)
+
+    p_trait = sub.add_parser("trait-evolution", help="Fit continuous-trait evolution models via R (geiger/phytools).")
+    p_trait.add_argument("--tree", required=True)
+    p_trait.add_argument("--phenotype-csv", required=True)
+    p_trait.add_argument("--species-column", default="Species")
+    p_trait.add_argument("--trait-column", required=True)
+    p_trait.add_argument("--out-csv", required=True)
+    p_trait.add_argument("--out-json", default=None)
+    p_trait.add_argument("--rscript", default=None)
+    p_trait.set_defaults(func=cmd_trait_evolution)
+
+    p_resid = sub.add_parser("residualize-trait", help="Residualize a trait against covariates (OLS or SMA).")
+    p_resid.add_argument("--input-csv", required=True)
+    p_resid.add_argument("--trait-column", required=True)
+    p_resid.add_argument("--covariate-columns", nargs="+", required=True)
+    p_resid.add_argument("--method", choices=["ols", "sma"], default="ols")
+    p_resid.add_argument("--log10-trait", action="store_true")
+    p_resid.add_argument("--log10-covariates", action="store_true")
+    p_resid.add_argument("--out-csv", required=True)
+    p_resid.add_argument("--out-column", default=None)
+    p_resid.set_defaults(func=cmd_residualize_trait)
 
     return p
 
