@@ -1,0 +1,278 @@
+"""CLI for dating trait origins on phylogenetic trees.
+
+This script estimates when traits first appeared on phylogenetic trees,
+using node age calculation and ancestral state reconstruction.
+
+Input:
+- Species tree in Newick format
+- Trait mapping (species -> trait values)
+- Optional fossil calibrations (node -> ages in MYA)
+
+Output:
+- Trait origin node and age
+- Ancestral state reconstructions
+- Summary statistics
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from orthoglmm.dating import (
+    calculate_node_ages,
+    find_trait_origin_node,
+    reconstruct_ancestral_states,
+    date_trait_origin,
+    DatingResult,
+)
+
+
+def load_trait_mapping(trait_file: str, trait_column: str | None = None) -> dict[str, float]:
+    """Load trait mapping from CSV or TSV file.
+
+    Parameters
+    ----------
+    trait_file : str
+        Path to trait file (CSV/TSV).
+    trait_column : str, optional
+        Name of column containing trait values.
+        If not provided, uses the second column.
+
+    Returns
+    -------
+    dict
+        Mapping from species names to trait values.
+    """
+    path = Path(trait_file)
+    if not path.exists():
+        raise FileNotFoundError(f"Trait file not found: {trait_file}")
+
+    # Detect separator
+    if path.suffix == ".tsv" or path.suffix == ".txt":
+        sep = "\t"
+    else:
+        sep = ","
+
+    # Read file
+    df = pd.read_csv(path, sep=sep)
+
+    # Determine columns
+    if len(df.columns) < 2:
+        raise ValueError(f"Trait file must have at least 2 columns: {trait_file}")
+
+    species_col = df.columns[0]
+    if trait_column is None:
+        trait_col = df.columns[1]
+    else:
+        if trait_column not in df.columns:
+            raise ValueError(f"Trait column '{trait_column}' not found in {trait_file}")
+        trait_col = trait_column
+
+    # Create mapping
+    trait_map = dict(zip(df[species_col].astype(str), df[trait_col]))
+
+    return trait_map
+
+
+def load_calibrations(cal_file: str) -> dict[str, float]:
+    """Load fossil calibrations from JSON or CSV file.
+
+    Parameters
+    ----------
+    cal_file : str
+        Path to calibrations file.
+
+    Returns
+    -------
+    dict
+        Mapping from node labels to ages in MYA.
+    """
+    path = Path(cal_file)
+    if not path.exists():
+        raise FileNotFoundError(f"Calibration file not found: {cal_file}")
+
+    if path.suffix == ".json":
+        with open(path, "r") as f:
+            calibrations = json.load(f)
+    else:
+        # CSV/TSV format
+        sep = "\t" if path.suffix in [".tsv", ".txt"] else ","
+        df = pd.read_csv(path, sep=sep)
+
+        if len(df.columns) < 2:
+            raise ValueError(f"Calibration file must have at least 2 columns: {cal_file}")
+
+        calibrations = dict(zip(df.iloc[:, 0].astype(str), df.iloc[:, 1].astype(float)))
+
+    return calibrations
+
+
+def main(args: argparse.Namespace) -> None:
+    """Main entry point for dating CLI."""
+
+    # Load trait mapping
+    print(f"Loading trait mapping from: {args.trait_file}")
+    trait_map = load_trait_mapping(args.trait_file, args.trait_column)
+    print(f"  Loaded {len(trait_map)} species")
+
+    # Count species with trait
+    n_with_trait = sum(1 for v in trait_map.values() if float(v) > 0.5)
+    print(f"  Species with trait: {n_with_trait}/{len(trait_map)}")
+
+    # Load calibrations if provided
+    calibrations = None
+    if args.calibrations:
+        print(f"Loading fossil calibrations from: {args.calibrations}")
+        calibrations = load_calibrations(args.calibrations)
+        print(f"  Loaded {len(calibrations)} calibration points")
+
+    # Run dating analysis
+    print(f"\nRunning dating analysis on tree: {args.tree}")
+    print(f"  Method: {args.method}")
+    print(f"  Age unit: {'MYA (absolute)' if calibrations else 'relative'}")
+
+    result = date_trait_origin(
+        tree_newick=args.tree,
+        trait_map=trait_map,
+        calibration_dict=calibrations,
+        method=args.method,
+    )
+
+    # Print results
+    print(f"\n{'='*60}")
+    print("TRAIT ORIGIN RESULTS")
+    print(f"{'='*60}")
+
+    print(f"\nOrigin Information:")
+    print(f"  Origin node: {result.origin_node}")
+    print(f"  Origin age: {result.origin_age:.2f} {result.origin_age_unit}")
+    print(f"  Species in originating clade: {len(result.species_in_clade)}")
+    print(f"  Species with trait: {result.n_species_with_trait}/{result.n_species_total}")
+
+    if result.species_in_clade:
+        print(f"\n  Species in clade:")
+        for species in sorted(result.species_in_clade):
+            print(f"    - {species}")
+
+    # Print calibration info
+    if result.calibration_info:
+        print(f"\nCalibration Information:")
+        print(f"  Number of calibration points: {result.calibration_info.get('n_calibrations', 'N/A')}")
+        print(f"  R²: {result.calibration_info.get('r_squared', 'N/A'):.3f}")
+        print(f"  Scaling: age = {result.calibration_info.get('slope', 'N/A'):.2f} * distance + {result.calibration_info.get('intercept', 'N/A'):.2f}")
+
+    # Print ancestral states for internal nodes
+    if args.show_ancestral:
+        print(f"\nAncestral States (internal nodes):")
+        for node_id, state_info in sorted(result.ancestral_states.items()):
+            if node_id.startswith("internal") or node_id not in trait_map:
+                state = state_info["state"]
+                if isinstance(state, list):
+                    state_str = f"[{','.join(map(str, state))}]"
+                else:
+                    state_str = str(state)
+                print(f"  {node_id}: {state_str}")
+
+    # Save results
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Create output data
+    output_data = {
+        "origin_node": result.origin_node,
+        "origin_age": float(result.origin_age),
+        "origin_age_unit": result.origin_age_unit,
+        "n_species_with_trait": result.n_species_with_trait,
+        "n_species_total": result.n_species_total,
+        "species_in_clade": sorted(result.species_in_clade),
+        "calibration_info": result.calibration_info,
+    }
+
+    # Save JSON
+    json_path = out_path.with_suffix(".json")
+    with open(json_path, "w") as f:
+        json.dump(output_data, f, indent=2)
+    print(f"\nSaved results to: {json_path}")
+
+    # Save ancestral states to CSV
+    if args.save_ancestral:
+        ancestral_rows = []
+        for node_id, state_info in result.ancestral_states.items():
+            state = state_info["state"]
+            if isinstance(state, list):
+                state_str = ",".join(map(str, state))
+                certainty = 0.0
+            else:
+                state_str = str(state)
+                certainty = state_info.get("certainty", 1.0)
+
+            ancestral_rows.append({
+                "node": node_id,
+                "state": state_str,
+                "certainty": certainty,
+            })
+
+        ancestral_df = pd.DataFrame(ancestral_rows)
+        ancestral_path = out_path.parent / f"{out_path.stem}_ancestral.csv"
+        ancestral_df.to_csv(ancestral_path, index=False)
+        print(f"Saved ancestral states to: {ancestral_path}")
+
+    print(f"\n{'='*60}")
+    print("Dating analysis complete!")
+    print(f"{'='*60}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build argument parser for dating CLI."""
+    p = argparse.ArgumentParser(
+        description="Date trait origins on phylogenetic trees",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--tree", required=True, help="Species tree in Newick format")
+    p.add_argument(
+        "--trait-file",
+        required=True,
+        help="Trait mapping file (CSV/TSV with species and trait columns)",
+    )
+    p.add_argument(
+        "--trait-column",
+        default=None,
+        help="Name of trait column (uses second column if not specified)",
+    )
+    p.add_argument(
+        "--calibrations",
+        default=None,
+        help="Fossil calibrations file (JSON or CSV with node->age mapping)",
+    )
+    p.add_argument(
+        "--method",
+        choices=["fitch", "ml"],
+        default="fitch",
+        help="Ancestral state reconstruction method",
+    )
+    p.add_argument(
+        "--output",
+        default="trait_origins.json",
+        help="Output path for results (JSON format)",
+    )
+    p.add_argument(
+        "--save-ancestral",
+        action="store_true",
+        help="Save ancestral states to CSV",
+    )
+    p.add_argument(
+        "--show-ancestral",
+        action="store_true",
+        help="Print ancestral states to stdout",
+    )
+
+    return p
+
+
+if __name__ == "__main__":
+    main(build_parser().parse_args())

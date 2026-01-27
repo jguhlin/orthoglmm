@@ -24,6 +24,17 @@ except Exception:  # pragma: no cover - optional dependency
 from orthoglmm.nulls import lambda_null_quantile
 from orthoglmm.pipeline import generate_predictors_from_tree
 
+# Dating functionality (optional)
+try:
+    from orthoglmm.dating import (
+        calculate_node_ages,
+        find_trait_origin_node,
+        reconstruct_ancestral_states,
+    )
+    DATING_AVAILABLE = True
+except ImportError:
+    DATING_AVAILABLE = False
+
 
 def _load_tree(path: str) -> "Tree":
     if Tree is None:
@@ -390,6 +401,55 @@ def main(args: argparse.Namespace) -> None:
     # RF importance (Tier 3) precompute once
     rf_rank_map = compute_rf_importance(trait, presence_lookup, list(hits[args.og_column].unique()))
 
+    # Dating analysis (optional)
+    dating_data = {}
+    node_ages = None
+    trait_origin = None
+    calibrations = None
+
+    if getattr(args, 'calculate_dating', False) and DATING_AVAILABLE:
+        print("Calculating dating information...")
+        try:
+            # Load calibrations if provided
+            if getattr(args, 'calibrations', None) and Path(args.calibrations).exists():
+                with open(args.calibrations, 'r') as f:
+                    if args.calibrations.endswith('.json'):
+                        calibrations = json.load(f)
+                    else:
+                        # CSV format
+                        cal_df = pd.read_csv(args.calibrations)
+                        calibrations = dict(zip(cal_df.iloc[:, 0], cal_df.iloc[:, 1]))
+
+            # Calculate node ages
+            node_ages = calculate_node_ages(
+                tree_path,
+                calibration_dict=calibrations,
+                method="sum"
+            )
+
+            # Find trait origin
+            trait_map = trait.to_dict()
+            origin_node, origin_age, species_set = find_trait_origin_node(
+                tree_path,
+                trait_map,
+                node_ages=node_ages,
+                method="fitch"
+            )
+
+            dating_data = {
+                "trait_origin_node": origin_node,
+                "trait_origin_age": origin_age,
+                "trait_origin_age_unit": "MYA" if calibrations else "relative",
+                "species_in_origin_clade": sorted(species_set),
+            }
+
+            print(f"  Trait origin node: {origin_node}")
+            print(f"  Trait origin age: {origin_age:.2f} {'MYA' if calibrations else 'relative units'}")
+
+        except Exception as e:
+            warnings.warn(f"Failed to calculate dating: {e}")
+            dating_data = {}
+
     out_rows = []
     for row in hits.itertuples(index=False):
         og = getattr(row, "orthogroup_id") if hasattr(row, "orthogroup_id") else getattr(row, "OG", None)
@@ -451,6 +511,11 @@ def main(args: argparse.Namespace) -> None:
                 "rf_importance_rank": (rf_rank_map.get(og) if rf_rank_map else np.nan),
                 "temporal_concordance": temp_score,
                 "event_classification": temp_class,
+                # Dating fields (if calculated)
+                "trait_origin_node": dating_data.get("trait_origin_node"),
+                "trait_origin_age": dating_data.get("trait_origin_age"),
+                "trait_origin_age_unit": dating_data.get("trait_origin_age_unit"),
+                "species_in_origin_clade": ",".join(dating_data.get("species_in_origin_clade", [])),
             }
         )
         out_rows.append(rec)
@@ -487,6 +552,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--species-list", default="species_names.txt", help="Species list for tree-derived predictors")
     p.add_argument("--calibrator", default=None, help="Calibrator JSON from calibration stage for lambda quantile")
     p.add_argument("--target-branches", default=None, help="Comma-separated list of target branch labels for temporal concordance")
+    p.add_argument(
+        "--calculate-dating",
+        action="store_true",
+        help="Calculate trait origin dating information (adds columns: trait_origin_node, trait_origin_age, etc.)"
+    )
+    p.add_argument(
+        "--calibrations",
+        default=None,
+        help="Fossil calibrations for absolute dating (JSON or CSV with node->age mapping in MYA)"
+    )
     p.add_argument("--out", default="top_candidates_rich.csv")
     return p
 

@@ -13,11 +13,7 @@ from jax import random
 import numpyro
 import numpyro.distributions as dist
 from numpyro.infer import SVI, Trace_ELBO, Predictive
-from numpyro.infer.autoguide import (
-    AutoNormal,
-    AutoLowRankMultivariateNormal,
-    AutoGuideList,
-)
+from numpyro.infer.autoguide import AutoNormal, AutoLowRankMultivariateNormal
 from numpyro import handlers
 from numpyro.infer.initialization import init_to_value
 
@@ -90,22 +86,8 @@ def run_svi(
                 k = int(str(guide_spec).split(":", 1)[1])
             except Exception:
                 k = 8
-            global_names = [
-                "intercept",
-                "beta_pheno",
-                "phylo_var",
-                "overdisp_alpha",
-                "intercept_zi",
-                "beta_zi",
-            ]
-            global_model = handlers.block(mdl, expose=global_names)
-            local_model = handlers.block(mdl, hide=global_names)
-            gl = AutoLowRankMultivariateNormal(global_model, rank=max(1, int(k)))
-            lf = AutoNormal(local_model, init_loc_fn=init_to_value(values=init_locs)) if init_locs else AutoNormal(local_model)
-            ag = AutoGuideList(mdl)
-            ag.append(gl)
-            ag.append(lf)
-            return ag
+            # Use a single low-rank guide over the full model for robustness.
+            return AutoLowRankMultivariateNormal(mdl, rank=max(1, int(k)))
         return base_meanfield
 
     scaled_model = handlers.scale(scale=float(likelihood_power))(model) if float(likelihood_power) != 1.0 else model
