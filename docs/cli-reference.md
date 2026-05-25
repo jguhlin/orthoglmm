@@ -48,6 +48,7 @@ Key options:
 - `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
 - Tree mode: `--gene-tree-glob` or `--gene-tree-list`.
 - Matrix mode (no trees): `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`.
+- Checkpointing: `--checkpoint-every` writes to `checkpoints/<out_stem>.checkpoint.csv` by default; use `--checkpoint-path` to override. `--resume` can still read the older sibling `<out>.checkpoint.csv` path with a warning.
 
 ## `scripts/calibrate.py`
 | Flag | Purpose |
@@ -60,6 +61,9 @@ Key options:
 | `--null-mode` | `pagel` (default), `iid`, `clade`, or `mix`. |
 | `--species-tree` | Required for `clade` nulls. |
 | `--solver-null-ogs`, `--solver-null-perms`, `--solver-null-scheme` | Controls solver-statistic calibration via null reruns. `--solver-null-scheme phylo_matched` auto-selects liability-threshold nulls for binary traits and rank-matched nulls otherwise. |
+| `--solver-null-task` | `full` runs end-to-end; `fit` writes null z shards; `apply` loads precomputed null z shards and emits calibrated outputs. |
+| `--solver-null-chunk-index`, `--solver-null-n-chunks` | Deterministically split null solver tasks for SLURM arrays when using `--solver-null-task fit`. |
+| `--solver-null-output`, `--solver-null-input` | Null z shard output/input. Use `.parquet` when PyArrow is available or `.csv` for a dependency-light path. |
 | `--solver-null-binning` | `auto`, `global`, or `matched`; matched bins calibrate OGs against representative null OGs with similar prevalence/count structure. |
 | `--solver-presence-bins`, `--solver-copy-bins`, `--solver-reps-per-bin` | Controls representative OG bins for matched solver calibration. |
 | `--solver-null-min-pool` | Minimum null z count required for bin-specific empirical calibration or legacy global isotonic fitting. |
@@ -68,7 +72,7 @@ Key options:
 | `--out-prefix` | Prefix for genome-wide/top/calibrator outputs. |
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
 
-This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus mode-matched null reruns. The legacy `parametric` backend remains available for diagnostics only.
+This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus mode-matched null reruns. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
 
 ## `orthoglmm-calibrate`
 Legacy helper that builds a calibrator JSON from precomputed `NULL_*.json` files.
@@ -82,7 +86,7 @@ Legacy helper that builds a calibrator JSON from precomputed `NULL_*.json` files
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
 
 ## `orthoglmm-pipeline`
-Options mirror the argparse definitions in `orthoglmm/pipeline.py`: `--vi-guide-presence`, `--vi-guide-counts`, `--svi-steps`, `--run-node-tests`, `--run-canary-null`, etc. See [Bayesian workflow](workflows/bayesian.md).
+Legacy candidate-level workflow. Options mirror the argparse definitions in `orthoglmm/pipeline.py`: `--vi-guide-presence`, `--vi-guide-counts`, `--svi-steps`, `--run-node-tests`, `--run-canary-null`, etc. See [Bayesian workflow](workflows/bayesian.md).
 
 ## `orthoglmm-merge-parquet`
 Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.

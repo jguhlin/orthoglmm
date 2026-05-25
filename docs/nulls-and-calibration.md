@@ -33,8 +33,20 @@ where \(B\) is the number of batches and \(M\) the batch size (i.e., total null 
 
 Isotonic regression fits a monotone mapping \(f(|z|) = p\) via the pool-adjacent-violators algorithm so that calibrated \(p_j = f(|z_j|)\) respects the ordering of \(|z|\). When the pooled null is too small, the solver-permutation backend should fall back to empirical mid-p values rather than fitting an unstable isotonic curve.
 
-## Chunked Parquet output
-The intended long-term format is `*_null_chunks.parquet` containing streamed null solver statistics for auditing. Use `orthoglmm-merge-parquet` to recombine shards from multiple runs.
+## Chunked null-solver output
+Large solver-permutation jobs can be split into two phases:
+
+```bash
+python scripts/calibrate.py ... --solver-null-task fit \
+  --solver-null-n-chunks 20 --solver-null-chunk-index "${SLURM_ARRAY_TASK_ID}" \
+  --solver-null-output "null_${SLURM_ARRAY_TASK_ID}.parquet"
+
+python scripts/calibrate.py ... --solver-null-task apply \
+  --solver-null-input 'null_*.parquet' \
+  --out-prefix calibrated
+```
+
+Use `.parquet` when PyArrow is available, or `.csv` for a dependency-light path. Each shard includes a settings hash; `apply` refuses shards generated under incompatible calibration settings.
 
 ## Per-mode metadata
 The calibrator JSON now records every test mode independently:

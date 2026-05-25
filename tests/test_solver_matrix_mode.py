@@ -61,6 +61,8 @@ def test_solver_matrix_mode_runs_and_emits_rows(tmp_path: Path):
         str(out_csv),
         "--out-meta",
         str(out_meta),
+        "--checkpoint-every",
+        "2",
     ]
     proc = subprocess.run(cmd, cwd=str(Path.cwd()), capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -76,4 +78,6 @@ def test_solver_matrix_mode_runs_and_emits_rows(tmp_path: Path):
     for col in ["beta", "se", "z_score"]:
         assert col in df.columns
         assert np.all(np.isfinite(df[col].astype(float)))
-
+    assert (tmp_path / "checkpoints" / "stats.checkpoint.csv").exists()
+    assert not (tmp_path / "stats.checkpoint.csv").exists()
+    assert df.duplicated(["orthogroup_id", "test_mode"]).sum() == 0

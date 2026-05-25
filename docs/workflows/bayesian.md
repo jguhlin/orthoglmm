@@ -1,6 +1,6 @@
 # Bayesian / Variational Workflow
 
-The legacy NumPyro pipeline remains available through `orthoglmm-pipeline` or Nextflow `--mode legacy`. Use it when you need full posterior summaries, node-level tests, or to cross-check Laplace hits.
+The NumPyro/SVI pipeline is a **legacy, candidate-level workflow**. It remains available through `orthoglmm-pipeline` or Nextflow `--mode legacy` for posterior summaries, node-level tests, or cross-checking deterministic hits. Do not use it as the recommended genome-wide discovery backend; use the deterministic workflow plus solver-permutation calibration for that.
 
 ## Key stages
 1. **Trait preparation** via `orthoglmm.pipeline_io.prepare_trait_inputs` (called internally) mirrors the deterministic prep, including BUSCO scaling and covariate standardization.

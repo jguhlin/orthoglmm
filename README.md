@@ -16,9 +16,9 @@ For a complete production workflow (multiple phenotypes, hundreds of thousands o
 | Backend | Script | Best for |
 |---------|--------|----------|
 | **Deterministic ridge/Laplace** | `scripts/run_ridge_solver.py` | Genome-wide screening (fast, reproducible) |
-| **Bayesian SVI (NumPyro)** | `orthoglmm/pipeline.py` | Deep-dives on individual candidates (posteriors, node tests) |
+| **Legacy Bayesian SVI (NumPyro)** | `orthoglmm/pipeline.py` | Candidate-level deep dives only (posteriors, node tests) |
 
-The deterministic solver is the recommended production path. It runs in seconds per OG versus minutes for SVI, and the solver-permutation calibration produces well-calibrated p-values.
+The deterministic solver is the recommended production path for genome-wide scans. The SVI path is retained for legacy analyses and candidate-level posterior checks; do not use it as the primary high-throughput discovery backend.
 
 ## Deterministic Pipeline (Recommended)
 
@@ -83,7 +83,7 @@ When phylogenetic signal is strong, the default `rho=0.0` (full phylogenetic cov
 
 ## Bayesian SVI Pipeline
 
-For per-OG deep dives with posterior distributions, credible intervals, and node-level tests:
+Legacy/candidate-level only. Use this for per-OG deep dives with posterior distributions, credible intervals, and node-level tests after deterministic screening:
 
 ```bash
 pixi run orthoglmm-pipeline \

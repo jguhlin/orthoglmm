@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
 from orthoglmm.pipeline import prepare_trait_inputs
 from orthoglmm.nulls import estimate_pagels_lambda
+from orthoglmm.provenance import write_provenance
 from orthoglmm.solver import calculate_neff_from_cov
 
 
@@ -69,6 +71,15 @@ def main(args: argparse.Namespace) -> None:
     }
     out_meta = Path(args.out_prefix + "_meta.json")
     out_meta.write_text(json.dumps(meta, indent=2))
+    out_prov = Path(args.out_prefix + "_provenance.json")
+    write_provenance(
+        out_prov,
+        repo_root=Path(__file__).resolve().parents[1],
+        argv=sys.argv,
+        inputs=[args.species_list, args.cov_matrix, args.phenotype_file],
+        outputs=[out_npz, out_meta],
+        extra={"stage": "prepare_data", "meta": meta},
+    )
     print(f"Wrote {out_npz} and {out_meta}")
 
 

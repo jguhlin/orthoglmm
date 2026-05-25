@@ -6,7 +6,7 @@ This page walks through every top-level module/script so you can find the right 
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver + pipeline CLIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
-| `orthoglmm/pipeline.py` | Legacy CLI orchestrator for the Bayesian SVI path. |
+| `orthoglmm/pipeline.py` | Legacy candidate-level Bayesian SVI CLI; not the recommended genome-wide discovery path. |
 | `orthoglmm/pipeline_io.py` | Trait/covariate loaders, BUSCO scaling, manifest parsing. |
 | `orthoglmm/pipeline_models.py` | NumPyro model definitions, SVI runner, guide builders. |
 | `orthoglmm/pipeline_nodes.py` | Node-level tests, permutation blocks, posterior sampling helpers. |
@@ -20,6 +20,7 @@ This page walks through every top-level module/script so you can find the right 
 | `scripts/prepare_data.py` | Generates `prep.npz` bundles from phenotype/covariate CSVs. |
 | `scripts/run_ridge_solver.py` | Batch runner around `orthoglmm.solver`. |
 | `scripts/calibrate.py` | Production genome-wide calibration script used by the deterministic DAG and Nextflow. |
+| `orthoglmm/provenance.py` | Shared provenance writer for production CLIs. |
 | `scripts/verify_candidates.py` | Specificity/dosage helper functions + CLI used by tests. |
 | `scripts/summarize_candidates.py` | Formats hit summaries/plots for downstream analysis. |
 | `scripts/bench_laplace.py` | Benchmark harness for deterministic solver throughput. |

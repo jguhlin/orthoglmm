@@ -282,6 +282,130 @@ def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path
     assert "bins" in cal_payload["modes"]["presence_absence"]
 
 
+def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
+    prep_path = tmp_path / "prep.npz"
+    np.savez(
+        prep_path,
+        species_list=np.array(["A_a", "B_b", "C_c", "D_d"], dtype=str),
+        phylo_cov=np.eye(4, dtype=float),
+        phenotype=np.array([1.0, 0.0, 1.0, 0.0], dtype=float),
+        busco=np.array([]),
+        covariates=np.empty((4, 0)),
+        bridge_weights=np.ones(4, dtype=float),
+        pc_covariates=np.empty((4, 0)),
+        n_eff=np.array([4.0], dtype=float),
+    )
+    gw = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG1", "OG2", "OG2", "OG3", "OG3"],
+            "test_mode": [
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+            ],
+            "z_score": [0.2, 0.3, 0.8, 0.4, 1.0, 0.7],
+            "wald_p": [0.8, 0.7, 0.4, 0.6, 0.3, 0.5],
+        }
+    )
+    gw_path = tmp_path / "genome.csv"
+    gw.to_csv(gw_path, index=False)
+    count_path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG3"],
+            "A_a": [1, 1, 0],
+            "B_b": [0, 1, 1],
+            "C_c": [0, 0, 2],
+            "D_d": [0, 0, 3],
+        }
+    ).to_csv(count_path, sep="\t", index=False)
+
+    common = [
+        sys.executable,
+        str(_CALIBRATE_PATH),
+        "--genome-wide",
+        str(gw_path),
+        "--prep-npz",
+        str(prep_path),
+        "--calibration-backend",
+        "solver_permutation",
+        "--count-matrix",
+        str(count_path),
+        "--solver-null-scheme",
+        "phylo_matched",
+        "--solver-null-binning",
+        "matched",
+        "--solver-null-ogs",
+        "3",
+        "--solver-null-perms",
+        "2",
+        "--solver-null-min-pool",
+        "1",
+        "--solver-presence-bins",
+        "3",
+        "--solver-copy-bins",
+        "2",
+        "--solver-reps-per-bin",
+        "1",
+        "--rho-blend",
+        "1.0",
+        "--seed",
+        "9",
+    ]
+    full_prefix = tmp_path / "full"
+    proc = subprocess.run([*common, "--out-prefix", str(full_prefix)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+    shard0 = tmp_path / "null0.csv"
+    shard1 = tmp_path / "null1.csv"
+    for idx, shard in enumerate([shard0, shard1]):
+        proc = subprocess.run(
+            [
+                *common,
+                "--solver-null-task",
+                "fit",
+                "--solver-null-n-chunks",
+                "2",
+                "--solver-null-chunk-index",
+                str(idx),
+                "--solver-null-output",
+                str(shard),
+                "--out-prefix",
+                str(tmp_path / f"fit{idx}"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert shard.exists()
+
+    apply_prefix = tmp_path / "apply"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "apply",
+            "--solver-null-input",
+            str(tmp_path / "null*.csv"),
+            "--out-prefix",
+            str(apply_prefix),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    full_df = pd.read_csv(tmp_path / "full_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
+    apply_df = pd.read_csv(tmp_path / "apply_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
+    np.testing.assert_allclose(full_df["p_val_calibrated"], apply_df["p_val_calibrated"], equal_nan=True)
+    assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(set(pd.read_csv(shard1)["task_index"]))
+
+
 def test_pooled_null_calibration_is_monotone_when_pool_is_large():
     obs_z = np.array([0.1, 0.5, 1.0, 2.0], dtype=float)
     null_z = np.array([-1.5, -0.4, 0.2, 0.3, 0.8, 1.7, -2.1, 0.0, 0.6, -0.9], dtype=float)

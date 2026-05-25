@@ -30,11 +30,13 @@ Two input modes:
 - Preferred current backend: explicitly pass `--calibration-backend solver_permutation`.
 - Always pass the backend explicitly because the CLI default remains legacy `parametric` for compatibility.
 - Target draws: `--solver-null-ogs` / `--solver-null-perms` control the number of null solver reruns rather than raw phenotype-value draws.
-- Batches: `--null-batch-size 10000` remains the chunking knob for streamed null work.
+- Chunking: for large jobs, run `--solver-null-task fit` across a SLURM array with `--solver-null-n-chunks` / `--solver-null-chunk-index`, then run `--solver-null-task apply --solver-null-input 'null_*.parquet'` (or `.csv`) to emit the calibrated CSV/JSON outputs.
 - Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` is the best current operational backend, though larger null benchmarks still show presence/absence instability.
 - Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. After reviewing QQ plots, copy the JSON to the repo root as `calibrator_zbeta.json` so `run_orthogroups.sh`, Nextflow, and `orthoglmm/concat_results.py` automatically pass `--calibration-file calibrator_zbeta.json`.
 - Use `--null-mode mix --null-mix pagel,iid` for diagnostic experiments only; production calibration should target null solver statistics.
 - `orthoglmm-calibrate` is currently the legacy null-suite builder. Use it only when you already have `NULL_*.json` files and want to build a standalone isotonic calibrator JSON.
+
+All three deterministic production scripts write `*_provenance.json`. If the source tree is dirty, they warn and snapshot the diff next to the provenance file rather than failing the run.
 
 ## Verify & summarize
 - `orthoglmm-filter-verify` consumes the calibrated CSV, species tree, and optional branch whitelist.

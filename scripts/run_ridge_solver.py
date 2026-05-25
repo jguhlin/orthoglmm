@@ -11,6 +11,7 @@ import glob
 from pathlib import Path
 import json
 import queue
+import sys
 import threading
 import time
 
@@ -19,6 +20,7 @@ import dendropy
 
 from orthoglmm.pipeline import generate_predictors_from_tree
 from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
+from orthoglmm.provenance import write_provenance
 from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix, find_optimal_rho
 
 
@@ -152,6 +154,7 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
 
 
 def main(args: argparse.Namespace) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
     prep_npz = np.load(args.prep_npz, allow_pickle=True)
     prep = {k: prep_npz[k] for k in prep_npz.files}
     prep["species_list"] = prep["species_list"].tolist()
@@ -228,17 +231,22 @@ def main(args: argparse.Namespace) -> None:
         _log_thread.start()
 
         _t_loop_start = time.time()
-        _ckpt_path = Path(args.out_csv).with_suffix(".checkpoint.csv") if args.checkpoint_every > 0 else None
+        _ckpt_path = _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
         _ckpt_written = 0
         # Resume from checkpoint: load previously-completed OG rows and skip them.
         _done_ogs: set[str] = set()
-        if args.resume and _ckpt_path is not None and _ckpt_path.exists():
+        if args.resume and _ckpt_path is not None:
             import pandas as _pd
-            _resume_df = _pd.read_csv(_ckpt_path)
-            all_rows.extend(_resume_df.to_dict("records"))
-            _done_ogs = set(_resume_df["orthogroup_id"].astype(str).unique())
-            _ckpt_written = len(all_rows)
-            print(f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_ckpt_path}")
+            _resume_path = _find_resume_checkpoint(args, _ckpt_path)
+            if _resume_path is not None:
+                _resume_df = _pd.read_csv(_resume_path)
+            else:
+                _resume_df = None
+            if _resume_df is not None:
+                all_rows.extend(_resume_df.to_dict("records"))
+                _done_ogs = set(_resume_df["orthogroup_id"].astype(str).unique())
+                _ckpt_written = len(all_rows)
+                print(f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_resume_path}")
         for _og_i, (fam_id, row) in enumerate(zip(family_ids, counts)):
             if fam_id in _done_ogs:
                 continue
@@ -264,6 +272,7 @@ def main(args: argparse.Namespace) -> None:
                 pass
             if _ckpt_path is not None and len(all_rows) - _ckpt_written >= args.checkpoint_every:
                 import pandas as _pd
+                _ckpt_path.parent.mkdir(parents=True, exist_ok=True)
                 _pd.DataFrame(all_rows).to_csv(_ckpt_path, index=False)
                 _ckpt_written = len(all_rows)
                 try:
@@ -310,8 +319,52 @@ def main(args: argparse.Namespace) -> None:
         "auto_rho": args.auto_rho,
     }
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
+    input_paths = [args.prep_npz]
+    if args.count_matrix:
+        input_paths.append(args.count_matrix)
+    elif args.gene_tree_list:
+        input_paths.append(args.gene_tree_list)
+    else:
+        input_paths.append(args.gene_tree_glob)
+    output_paths = written + [args.out_meta]
+    if args.checkpoint_every > 0:
+        ckpt = _resolve_checkpoint_path(args)
+        if ckpt.exists():
+            output_paths.append(str(ckpt))
+    write_provenance(
+        Path(args.out_meta).with_name(Path(args.out_meta).stem + "_provenance.json"),
+        repo_root=repo_root,
+        argv=sys.argv,
+        inputs=input_paths,
+        outputs=output_paths,
+        extra={"stage": "run_ridge_solver", "meta": meta},
+    )
     target_desc = ", ".join(written) if written else str(out_csv)
     print(f"Wrote {target_desc} ({len(all_rows)} rows)")
+
+
+def _resolve_checkpoint_path(args: argparse.Namespace) -> Path:
+    if getattr(args, "checkpoint_path", None):
+        return Path(args.checkpoint_path)
+    out_csv = Path(args.out_csv)
+    return out_csv.parent / "checkpoints" / f"{out_csv.stem}.checkpoint.csv"
+
+
+def _legacy_checkpoint_path(args: argparse.Namespace) -> Path:
+    return Path(args.out_csv).with_suffix(".checkpoint.csv")
+
+
+def _find_resume_checkpoint(args: argparse.Namespace, preferred: Path) -> Path | None:
+    if preferred.exists():
+        return preferred
+    legacy = _legacy_checkpoint_path(args)
+    if legacy.exists():
+        print(
+            f"WARNING: using legacy sibling checkpoint {legacy}; future checkpoints will be written to {preferred}",
+            file=sys.stderr,
+        )
+        return legacy
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -331,6 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-index", type=int, default=0, help="0-based chunk index for parallel array jobs (requires --n-chunks > 1)")
     p.add_argument("--n-chunks", type=int, default=1, help="Total number of chunks; split count-matrix rows evenly across chunks")
     p.add_argument("--checkpoint-every", type=int, default=500, help="Write a checkpoint CSV every N rows (0=disable); protects against job timeout")
+    p.add_argument("--checkpoint-path", default=None, help="Optional explicit checkpoint CSV path; default writes under ./checkpoints/")
     p.add_argument("--resume", action="store_true", help="If a checkpoint CSV exists, skip OGs already in it and continue from there")
     p.add_argument("--out-csv", default="genome_wide_stats.csv")
     p.add_argument("--out-format", choices=["csv", "parquet", "both"], default="csv", help="Choose CSV, Parquet, or both for the genome-wide stats output")
