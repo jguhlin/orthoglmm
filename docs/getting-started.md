@@ -31,23 +31,33 @@ Outputs `prep.npz` (arrays) and `prep_meta.json` (metadata). BUSCO completeness 
 pixi run python scripts/run_ridge_solver.py \
   --prep-npz prep.npz \
   --gene-tree-glob "data/OG*_tree.txt" \
+  --auto-rho \
   --ridge-lambda 0.05 \
-  --rho-blend 0.9 \
   --out-csv runs/test/genome_wide_stats.csv \
   --out-format both
 ```
-Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `orthoglmm-merge-parquet`.
+`--auto-rho` finds the minimum covariance blending parameter that achieves the target effective sample size, preventing all OGs from falling back to ridge GLM when phylogeny is strong. Use `--rho-blend 0.9` instead if you want manual control. Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `orthoglmm-merge-parquet`.
 
-## 5. Calibrate with Pagel nulls
+## 5. Calibrate against null solver statistics
 ```bash
-pixi run orthoglmm-calibrate \
+pixi run python scripts/calibrate.py \
   --genome-wide runs/test/genome_wide_stats.csv \
   --prep-npz prep.npz \
-  --n-null 200000 \
-  --null-batch-size 10000 \
+  --calibration-backend solver_permutation \
+  --gene-tree-glob 'data/*_tree.txt' \
+  --auto-rho \
+  --solver-null-ogs 400 \
+  --solver-null-perms 200 \
+  --solver-null-scheme phylo_matched \
+  --solver-null-binning matched \
+  --solver-null-min-pool 10 \
   --out-prefix runs/test/calibrated
 ```
-The calibrator splits presence vs. copy-number modes, applies guard scaling when n_eff is small, and streams Pagel λ draws to a Parquet shard (`*_null_chunks.parquet`).
+This is the preferred current calibration command. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `phylo_matched` uses liability-threshold nulls for binary phenotypes and rank-matched Pagel nulls for non-binary phenotypes; matched binning calibrates OGs against representative null OGs with similar prevalence or copy-number structure.
+
+The solver-permutation backend is the best current operational path, but larger null benchmarks still show some presence/absence instability, so calibrated inference should still be treated as provisional rather than fully settled.
+
+`orthoglmm-calibrate` is a separate legacy helper that builds an isotonic calibrator JSON from `NULL_*.json` null-suite outputs. It is not the preferred command for direct genome-wide calibration in the deterministic DAG.
 
 ## 6. Verify candidates
 ```bash

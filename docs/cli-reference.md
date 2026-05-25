@@ -3,6 +3,34 @@
 All commands are installed once you run `pixi install`. Use `--help` for the authoritative flag list; this page summarizes the most common switches.
 For full command examples, see [Examples](examples.md).
 
+Preferred deterministic discovery path:
+`scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py --calibration-backend solver_permutation -> orthoglmm-filter-verify`
+
+## `pixi run pipeline` / `scripts/run_pipeline.py` (one-command pipeline)
+
+Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotypes with recommended defaults.
+
+| Flag | Purpose |
+| --- | --- |
+| `--species-list` | Text file of species IDs. |
+| `--cov-matrix` | Phylogenetic covariance matrix. |
+| `--phenotype-file` | Trait CSV/TSV. |
+| `--phenotype-columns` | One or more phenotype column names (space-separated). |
+| `--gene-tree-glob` / `--gene-tree-list` / `--count-matrix` | Gene data source (pick one). |
+| `--outdir` | Output directory (default: `runs/`). |
+| `--covariate-columns` | Extra covariates from phenotype file. |
+| `--busco-column` | BUSCO completeness column. |
+| `--species-tree` | Species tree (Newick) for clade-block calibration. |
+| `--ridge-lambda` | L2 penalty (default: 0.05). |
+| `--solver-null-ogs` | OGs for null pool (default: 400). |
+| `--solver-null-perms` | Permutations per OG (default: 200). |
+| `--solver-null-scheme` | `phylo_matched` (default), `iid`, `clade`, `liability`, or `rank_match`. |
+| `--solver-null-binning` | `matched` by default in the one-command pipeline. |
+| `--top-n` | Top candidates to report (default: 2000). |
+| `--seed` | Random seed (default: 42). |
+
+Auto-rho and solver-permutation calibration are enabled by default.
+
 ## `scripts/prepare_data.py`
 | Flag | Purpose |
 | --- | --- |
@@ -16,21 +44,39 @@ For full command examples, see [Examples](examples.md).
 
 ## `orthoglmm-laplace` / `scripts/run_ridge_solver.py`
 Key options:
-- Shared: `--prep-npz`, `--ridge-lambda`, `--rho-blend`, `--neff-threshold`, `--out-format`.
+- Shared: `--prep-npz`, `--ridge-lambda`, `--rho-blend`, `--auto-rho`, `--neff-threshold`, `--out-format`.
+- `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
 - Tree mode: `--gene-tree-glob` or `--gene-tree-list`.
 - Matrix mode (no trees): `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`.
 
-## `orthoglmm-calibrate`
+## `scripts/calibrate.py`
 | Flag | Purpose |
 | --- | --- |
 | `--genome-wide` | Solver CSV/Parquet. |
 | `--prep-npz` | Same prep bundle used by the solver. |
+| `--calibration-backend` | Calibration backend. Preferred current value is `solver_permutation`; always pass it explicitly because the CLI default remains legacy `parametric`. |
 | `--n-null` | Number of Pagel-null phenotypes (default 200k). |
 | `--null-batch-size` | Chunk size for streaming draws (default 10k). |
 | `--null-mode` | `pagel` (default), `iid`, `clade`, or `mix`. |
 | `--species-tree` | Required for `clade` nulls. |
+| `--solver-null-ogs`, `--solver-null-perms`, `--solver-null-scheme` | Controls solver-statistic calibration via null reruns. `--solver-null-scheme phylo_matched` auto-selects liability-threshold nulls for binary traits and rank-matched nulls otherwise. |
+| `--solver-null-binning` | `auto`, `global`, or `matched`; matched bins calibrate OGs against representative null OGs with similar prevalence/count structure. |
+| `--solver-presence-bins`, `--solver-copy-bins`, `--solver-reps-per-bin` | Controls representative OG bins for matched solver calibration. |
+| `--solver-null-min-pool` | Minimum null z count required for bin-specific empirical calibration or legacy global isotonic fitting. |
+| `--auto-rho` | Auto-tune rho to match solver (reads from `--solver-meta` or recomputes from prep). |
+| `--solver-meta` | Path to `solver_meta.json` written by `run_ridge_solver.py` (default: `solver_meta.json`). |
 | `--out-prefix` | Prefix for genome-wide/top/calibrator outputs. |
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
+
+This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus mode-matched null reruns. The legacy `parametric` backend remains available for diagnostics only.
+
+## `orthoglmm-calibrate`
+Legacy helper that builds a calibrator JSON from precomputed `NULL_*.json` files.
+
+| Flag | Purpose |
+| --- | --- |
+| `null_dir` | Directory containing null-suite JSON outputs. |
+| `--out` | Output calibrator JSON path. |
 
 ## `orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
