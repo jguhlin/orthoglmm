@@ -615,11 +615,50 @@ def main(argv: list[str] | None = None):
         default=50,
         help="When not a TTY, print a progress line every N completed node tests.",
     )
+    def _normalize_legacy_bool_args(parser_obj: argparse.ArgumentParser, tokens: list[str]) -> list[str]:
+        bool_actions = [
+            action
+            for action in parser_obj._actions
+            if isinstance(action, argparse.BooleanOptionalAction)
+        ]
+        bool_flags = {
+            opt: action
+            for action in bool_actions
+            for opt in action.option_strings
+            if opt.startswith("--") and not opt.startswith("--no-")
+        }
+        normalized: list[str] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            action = bool_flags.get(tok)
+            if action is None:
+                normalized.append(tok)
+                i += 1
+                continue
+
+            if i + 1 < len(tokens):
+                nxt = str(tokens[i + 1]).strip().lower()
+                if nxt in {"true", "1", "yes", "y"}:
+                    normalized.append(tok)
+                    i += 2
+                    continue
+                if nxt in {"false", "0", "no", "n"}:
+                    no_flag = next((opt for opt in action.option_strings if opt.startswith("--no-")), None)
+                    normalized.append(no_flag or tok)
+                    i += 2
+                    continue
+
+            normalized.append(tok)
+            i += 1
+        return normalized
+
+    argv = _normalize_legacy_bool_args(parser, list(argv))
     args = parser.parse_args(argv)
 
     # Apply presets (only for flags the user did not set explicitly)
     def _argv_has(*names: str) -> bool:
-        toks = set(sys.argv[1:])
+        toks = set(argv)
         return any(n in toks for n in names)
 
     def _maybe_set(name: str, value, *flag_names: str):

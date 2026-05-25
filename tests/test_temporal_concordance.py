@@ -1,10 +1,15 @@
 import tempfile
-from importlib.machinery import SourceFileLoader
+import importlib.util
+from pathlib import Path
 
 import numpy as np
 
 
-mod = SourceFileLoader("verify_candidates", "scripts/verify_candidates.py").load_module()
+_MOD_PATH = Path(__file__).resolve().parents[1] / "scripts" / "verify_candidates.py"
+_SPEC = importlib.util.spec_from_file_location("verify_candidates", str(_MOD_PATH))
+assert _SPEC is not None and _SPEC.loader is not None
+mod = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(mod)
 
 
 def _write_tree(newick: str) -> str:

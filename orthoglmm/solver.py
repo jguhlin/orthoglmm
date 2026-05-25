@@ -234,9 +234,10 @@ def _run_firth_refit(
     y_j = jnp.asarray(y_vec, dtype=jnp.float64)
     offset_j = jnp.asarray(offset_vec, dtype=jnp.float64)
     weights_j = jnp.asarray(weights_vec, dtype=jnp.float64)
+    firth_ridge = float(max(opts.firth_ridge_lambda, opts.ridge_lambda))
 
     def loss_fn(beta):
-        return _firth_loss(beta, X_j, y_j, offset_j, weights_j, float(opts.firth_ridge_lambda))
+        return _firth_loss(beta, X_j, y_j, offset_j, weights_j, firth_ridge)
 
     beta0 = jnp.asarray(beta_init, dtype=jnp.float64)
     beta, cov, success, grad_norm, loss_val, n_iter = _solve_firth(
@@ -506,31 +507,37 @@ def solve_ridge_fallback(
     Uses sklearn if available; returns a small dict to keep the contract simple.
     """
 
-    if LogisticRegression is None:
-        return {"error": "sklearn not installed", "method": "fallback_ridge"}
+    x_arr = np.asarray(x_pheno, dtype=float).reshape(-1)
+    y_arr = np.asarray(y, dtype=float).reshape(-1)
+    if x_arr.shape[0] != y_arr.shape[0]:
+        raise ValueError(f"x_pheno length {x_arr.shape[0]} != y length {y_arr.shape[0]}")
 
-    x_vec = np.asarray(x_pheno, dtype=float).reshape(-1, 1)
+    x_vec = x_arr.reshape(-1, 1)
     feature_cols = [x_vec]
     if covariates is not None:
         cov_np = np.asarray(covariates, dtype=float)
         if cov_np.ndim == 1:
             cov_np = cov_np.reshape(-1, 1)
-        if cov_np.shape[0] != len(x_pheno):
-            raise ValueError(f"covariates shape {cov_np.shape} does not match n={len(x_pheno)}")
+        if cov_np.shape[0] != x_arr.shape[0]:
+            raise ValueError(f"covariates shape {cov_np.shape} does not match n={x_arr.shape[0]}")
         feature_cols.append(cov_np)
     X_feat = np.hstack(feature_cols)
 
     sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
+    if sw is not None and sw.shape[0] != x_arr.shape[0]:
+        raise ValueError(f"sample_weight length {sw.shape[0]} does not match n={x_arr.shape[0]}")
     if family == "bernoulli":
+        if LogisticRegression is None:
+            return {"error": "sklearn not installed", "method": "fallback_ridge"}
         C_val = 1.0 / max(ridge_lambda, 1e-4)
         model = LogisticRegression(fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500)
-        model.fit(X_feat, y, sample_weight=sw)
+        model.fit(X_feat, y_arr, sample_weight=sw)
         beta = float(model.coef_[0][0])
         probs = model.predict_proba(X_feat)[:, 1]
         work_w = probs * (1 - probs) + 1e-8
         if sw is not None:
             work_w = work_w * sw
-        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
+        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
         penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
         H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
         try:
@@ -540,14 +547,16 @@ def solve_ridge_fallback(
             se = float("nan")
         n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
     elif family == "poisson":
+        if PoissonRegressor is None:
+            return {"error": "sklearn not installed", "method": "fallback_ridge"}
         model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
-        model.fit(X_feat, y, sample_weight=sw)
+        model.fit(X_feat, y_arr, sample_weight=sw)
         beta = float(model.coef_[0])
         mu = model.predict(X_feat)
         work_w = mu + 1e-8
         if sw is not None:
             work_w = work_w * sw
-        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
+        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
         penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
         H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
         try:
@@ -557,17 +566,16 @@ def solve_ridge_fallback(
             se = float("nan")
         n_iter = int(getattr(model, "n_iter_", 0))
     elif family == "gaussian":
-        y_vec = np.asarray(y, dtype=float)
-        X_design = np.column_stack([np.ones(len(x_pheno)), X_feat])
-        weights = np.ones(len(x_pheno), dtype=float) if sw is None else np.asarray(sw, dtype=float)
+        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
+        weights = np.ones(x_arr.shape[0], dtype=float) if sw is None else np.asarray(sw, dtype=float)
         penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
         W = weights[:, None]
         H = X_design.T @ (W * X_design) + np.diag(penalty_diag)
-        b = X_design.T @ (weights * y_vec)
+        b = X_design.T @ (weights * y_arr)
         coef = np.linalg.solve(H, b)
         beta = float(coef[1])
-        resid = y_vec - X_design @ coef
-        dof = max(len(y_vec) - X_design.shape[1], 1)
+        resid = y_arr - X_design @ coef
+        dof = max(len(y_arr) - X_design.shape[1], 1)
         sigma2 = float(np.sum(weights * resid**2) / dof)
         cov = np.linalg.inv(H)
         se = float(np.sqrt(max(sigma2 * cov[1, 1], 1e-12)))
@@ -678,16 +686,21 @@ def _linear_predictor(params, x_pheno, offset, covariates, L_phylo, mask):
     return alpha + beta * x_pheno + offset + cov_term + u
 
 
-def _grad_hess_metrics(loss_fn, params, jitter: float) -> tuple[float, float, float, bool]:
+def _grad_hess_metrics(loss_fn, params, jitter: float, n_fixed: int = 2) -> tuple[float, float, float, bool]:
     """Return (var_beta, grad_fixed_max, grad_random_max, hess_ok).
 
-    Uses full Hessian when stable; otherwise falls back to fixed-effects (2x2)
-    block inversion as a profile approximation to avoid huge SE inflation.
+    Uses full Hessian when stable; otherwise falls back to Schur complement
+    profile variance (marginalizing over random effects).
+
+    ``n_fixed`` is the number of fixed-effect parameters at the start of
+    ``params`` (alpha, beta, and any covariates).  The remaining entries
+    are treated as random-effect / variance parameters for the Schur
+    complement.
     """
 
     grads = jax.grad(loss_fn)(params)
-    grad_fixed_max = float(jnp.max(jnp.abs(grads[:3])))  # alpha, beta, log_sigma
-    grad_random_max = float(jnp.max(jnp.abs(grads[3:]))) if grads.shape[0] > 3 else 0.0
+    grad_fixed_max = float(jnp.max(jnp.abs(grads[:n_fixed + 1])))  # fixed effects + log_sigma
+    grad_random_max = float(jnp.max(jnp.abs(grads[n_fixed + 1:]))) if grads.shape[0] > n_fixed + 1 else 0.0
 
     H = jax.hessian(loss_fn)(params)
     H_reg = H + jitter * jnp.eye(H.shape[0])
@@ -700,13 +713,17 @@ def _grad_hess_metrics(loss_fn, params, jitter: float) -> tuple[float, float, fl
     except Exception:
         hess_ok = False
 
-    # Profile (fixed-effects block) fallback if full inversion is bad
+    # Profile fallback via Schur complement if full inversion is bad.
+    # S = H_ff - H_fr @ inv(H_rr) @ H_rf gives the marginal variance of
+    # fixed effects after integrating out random effects.
     var_beta_profile = float("nan")
     try:
-        H_fixed = H[:2, :2]
-        H_fixed_reg = H_fixed + jitter * jnp.eye(2)
-        H_fixed_inv = jnp.linalg.inv(H_fixed_reg)
-        var_beta_profile = float(H_fixed_inv[1, 1])
+        H_ff = H_reg[:n_fixed, :n_fixed]
+        H_fr = H_reg[:n_fixed, n_fixed:]
+        H_rr = H_reg[n_fixed:, n_fixed:]
+        S = H_ff - H_fr @ jnp.linalg.solve(H_rr, H_fr.T)
+        S_reg = S + jitter * jnp.eye(S.shape[0])
+        var_beta_profile = float(jnp.linalg.inv(S_reg)[1, 1])
     except Exception:
         pass
 
@@ -942,6 +959,7 @@ def fit_glmm_laplace(
     converged = bool(success or (max_grad_fixed < opts.grad_tol))
 
     hessian_ok = True
+    n_fixed = 2 + n_cov_used  # alpha, beta, gamma_0..gamma_{n_cov-1}
     try:
         H = jax.hessian(loss_fn_final)(best)
         H_reg = H + opts.hessian_jitter * jnp.eye(H.shape[0])
@@ -953,7 +971,20 @@ def fit_glmm_laplace(
         var_beta = float("nan")
 
     if (not np.isfinite(var_beta)) or var_beta <= 0:
-        # Fallback: numerical Hessian on beta-only line search (profiled u) is complex; use finite diff on beta.
+        # Schur complement fallback: marginal variance of fixed effects
+        # after profiling out random effects (log_sigma, u_raw).
+        try:
+            H_ff = H_reg[:n_fixed, :n_fixed]
+            H_fr = H_reg[:n_fixed, n_fixed:]
+            H_rr = H_reg[n_fixed:, n_fixed:]
+            S = H_ff - H_fr @ jnp.linalg.solve(H_rr, H_fr.T)
+            S_reg = S + opts.hessian_jitter * jnp.eye(S.shape[0])
+            var_beta = float(jnp.linalg.inv(S_reg)[1, 1])
+        except Exception:
+            pass
+
+    if (not np.isfinite(var_beta)) or var_beta <= 0:
+        # Last resort: finite-difference second derivative on beta only.
         try:
             eps = 1e-4
             b0 = float(best[1])
@@ -1004,14 +1035,18 @@ def fit_glmm_laplace(
             if firth_res and firth_res.get("success") and firth_res.get("cov") is not None:
                 firth_beta = firth_res["beta"]
                 firth_cov = firth_res["cov"]
-                alpha_hat = float(firth_beta[0])
-                beta_hat = float(firth_beta[1])
-                cov_beta = float(firth_cov[1, 1]) if firth_cov.shape[0] > 1 else float("nan")
-                if np.isfinite(cov_beta) and cov_beta > 0:
-                    se_beta = float(np.sqrt(cov_beta))
-                z_beta = float(beta_hat / se_beta) if np.isfinite(se_beta) and se_beta > 0 else float("nan")
-                wald_p = float(2.0 * jstats.norm.sf(abs(z_beta))) if np.isfinite(z_beta) else float("nan")
-                firth_status = "firth_refit"
+                firth_beta_abs = abs(float(firth_beta[1])) if firth_beta.shape[0] > 1 else float("inf")
+                if np.isfinite(firth_beta_abs) and firth_beta_abs <= abs(beta_hat) + 1e-9:
+                    alpha_hat = float(firth_beta[0])
+                    beta_hat = float(firth_beta[1])
+                    cov_beta = float(firth_cov[1, 1]) if firth_cov.shape[0] > 1 else float("nan")
+                    if np.isfinite(cov_beta) and cov_beta > 0:
+                        se_beta = float(np.sqrt(cov_beta))
+                    z_beta = float(beta_hat / se_beta) if np.isfinite(se_beta) and se_beta > 0 else float("nan")
+                    wald_p = float(2.0 * jstats.norm.sf(abs(z_beta))) if np.isfinite(z_beta) else float("nan")
+                    firth_status = "firth_refit"
+                else:
+                    firth_status = "firth_refit_guarded"
                 max_grad = max(max_grad, float(firth_res.get("grad_norm", 0.0)))
             elif firth_res is not None:
                 firth_status = "firth_failed"

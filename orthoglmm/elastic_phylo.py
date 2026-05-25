@@ -75,14 +75,14 @@ def tree_to_edge_list(
 
     # Assign indices to all nodes via postorder traversal
     node_to_idx = {}
-    nodes_list = []
+    node_obj_to_idx = {}
     for idx, node in enumerate(tree.postorder_node_iter()):
         # For internal nodes without labels, generate an ID
         label = _get_node_label(node)
         if label is None:
             label = f"internal_{idx}"
         node_to_idx[label] = idx
-        nodes_list.append(node)
+        node_obj_to_idx[id(node)] = idx
 
     n_nodes = len(node_to_idx)
     if n_nodes == 0:
@@ -94,14 +94,13 @@ def tree_to_edge_list(
     lengths_list = []
 
     for edge in tree.postorder_edge_iter():
-        parent = edge.head_node
-        child = edge.tail_node
-
-        # Find indices by looking up nodes in our list
-        try:
-            parent_idx = nodes_list.index(parent)
-            child_idx = nodes_list.index(child)
-        except ValueError:
+        parent = edge.tail_node
+        child = edge.head_node
+        if parent is None or child is None or parent is child:
+            continue
+        parent_idx = node_obj_to_idx.get(id(parent))
+        child_idx = node_obj_to_idx.get(id(child))
+        if parent_idx is None or child_idx is None:
             continue
 
         # Get branch length
@@ -181,38 +180,52 @@ def elastic_covariance_from_edges(
     base_lengths_j = jnp.asarray(base_lengths, dtype=jnp.float64)
     log_scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
 
-    # Compute stretched lengths: l = t * exp(theta)
-    stretched_lengths = base_lengths_j * jnp.exp(log_scalars)
-
-    # Convert lengths to weights (inverse, with small epsilon)
-    epsilon = 1e-8
-    weights = 1.0 / (stretched_lengths + epsilon)
-
     # Number of nodes (max index + 1)
     n_nodes = int(jnp.max(jnp.concatenate([rows_j, cols_j]))) + 1
 
-    # Build weighted adjacency matrix
-    # Using scatter_add for sparse accumulation
-    adjacency = jnp.zeros((n_nodes, n_nodes), dtype=jnp.float64)
-    adjacency = adjacency.at[rows_j, cols_j].set(weights)
+    if rows_j.shape[0] % 2 != 0 or cols_j.shape[0] % 2 != 0 or base_lengths_j.shape[0] % 2 != 0:
+        raise ValueError("Bidirectional edge representation must have an even number of rows")
 
-    # Degree matrix (sum of weights per node)
-    degrees = jnp.sum(adjacency, axis=1)
+    # tree_to_edge_list emits [parent->child, child->parent] for each branch.
+    # Collapse each pair so the branch scaling stays symmetric even if the caller
+    # perturbs only one side of a directed pair.
+    parent_idx = np.asarray(rows)[0::2]
+    child_idx = np.asarray(cols)[0::2]
+    branch_lengths = base_lengths_j[0::2]
+    pair_scalars = 0.5 * (log_scalars[0::2] + log_scalars[1::2])
+    stretched_lengths = branch_lengths * jnp.exp(pair_scalars)
 
-    # Graph Laplacian: L = D - A
-    laplacian = jnp.diag(degrees) - adjacency
+    # Brownian-motion covariance on a rooted tree is M diag(l) M^T, where M is
+    # the root-to-node branch-incidence matrix and l are branch lengths.
+    n_branches = parent_idx.shape[0]
+    children_by_parent: dict[int, list[int]] = {}
+    branch_for_child: dict[int, int] = {}
+    child_nodes = set()
+    for branch_idx, (parent, child) in enumerate(zip(parent_idx, child_idx)):
+        p = int(parent)
+        c = int(child)
+        children_by_parent.setdefault(p, []).append(c)
+        branch_for_child[c] = branch_idx
+        child_nodes.add(c)
 
-    # Add jitter to diagonal for numerical stability
-    laplacian_reg = laplacian + jitter * jnp.eye(n_nodes, dtype=jnp.float64)
+    roots = [node for node in range(n_nodes) if node not in child_nodes]
+    if len(roots) != 1:
+        raise ValueError(f"Expected exactly one root in rooted tree, found {roots}")
+    root = roots[0]
 
-    # Covariance is pseudoinverse of Laplacian
-    # For a tree, this is equivalent to the covariance under Brownian motion
-    try:
-        cov = _matrix_pseudoinverse(laplacian_reg)
-    except Exception:
-        # Fallback: use regular inverse with more jitter
-        cov = jnp.linalg.inv(laplacian_reg + 1e-4 * jnp.eye(n_nodes, dtype=jnp.float64))
+    path_matrix = np.zeros((n_nodes, n_branches), dtype=np.float64)
+    stack = [root]
+    while stack:
+        parent = stack.pop()
+        parent_path = path_matrix[parent]
+        for child in children_by_parent.get(parent, []):
+            path_matrix[child] = parent_path.copy()
+            path_matrix[child, branch_for_child[child]] = 1.0
+            stack.append(child)
 
+    M = jnp.asarray(path_matrix, dtype=jnp.float64)
+    cov = (M * stretched_lengths[None, :]) @ M.T
+    cov = cov + jitter * jnp.eye(n_nodes, dtype=jnp.float64)
     return cov
 
 
@@ -231,10 +244,7 @@ def _matrix_pseudoinverse(mat: jax.Array, tol: float = 1e-10) -> jax.Array:
     jax.Array
         Pseudoinverse of matrix.
     """
-    s, u, v = jax.linalg.svd(mat, full_matrices=False)
-    # Invert non-zero singular values
-    s_inv = jnp.where(s > tol, 1.0 / s, 0.0)
-    return v.T @ jnp.diag(s_inv) @ u.T
+    return jnp.linalg.pinv(mat, rtol=tol)
 
 
 # -----------------------------------------------------------------------------

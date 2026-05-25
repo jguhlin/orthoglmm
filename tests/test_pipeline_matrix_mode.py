@@ -43,8 +43,7 @@ def test_pipeline_matrix_mode_runs_without_tree_or_nodes(tmp_path: Path):
         "Trait",
         "--species_tree",
         "SpeciesTree.tre",  # unused in matrix mode
-        "--run-node-tests",
-        "False",
+        "--no-run-node-tests",
         "--svi-steps",
         "200",
         "--posterior-samples",
@@ -61,4 +60,3 @@ def test_pipeline_matrix_mode_runs_without_tree_or_nodes(tmp_path: Path):
     assert rec.get("predictor_source") == "matrix"
     # Node tests should be absent in matrix mode
     assert "node_tests" not in rec
-

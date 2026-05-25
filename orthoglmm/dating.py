@@ -624,15 +624,7 @@ def calculate_elastic_node_ages(
     >>> scalars = kernel.init_scalars()
     >>> ages = calculate_elastic_node_ages(kernel, scalars)
     """
-    # Calculate stretched branch lengths
-    base_lengths = elastic_kernel.base_lengths
-    stretched_lengths = base_lengths * np.exp(log_branch_scalars)
-
-    # Build a temporary tree with stretched lengths
-    # This is tricky - we need to create a Newick string with stretched lengths
-
-    # For now, use a simpler approach: compute distances using stretched lengths
-    # directly on the edge representation
+    stretched_lengths = np.asarray(elastic_kernel.base_lengths, dtype=float) * np.exp(np.asarray(log_branch_scalars, dtype=float))
 
     tree = dendropy.Tree.get(
         path=str(elastic_kernel._tree_path) if hasattr(elastic_kernel, "_tree_path") else "",
@@ -640,6 +632,21 @@ def calculate_elastic_node_ages(
         preserve_underscores=True,
         rooting="force-rooted",
     )
+    branch_nodes = [node for node in tree.postorder_node_iter() if node.parent_node is not None]
+    n_branch_nodes = len(branch_nodes)
+    if stretched_lengths.shape[0] == 2 * n_branch_nodes:
+        per_edge_lengths = stretched_lengths[::2]
+    elif stretched_lengths.shape[0] == n_branch_nodes:
+        per_edge_lengths = stretched_lengths
+    else:
+        per_edge_lengths = np.array(
+            [
+                float(node.edge.length if node.edge and node.edge.length is not None else 0.0)
+                for node in branch_nodes
+            ],
+            dtype=float,
+        )
+    branch_length_by_node = {id(node): float(length) for node, length in zip(branch_nodes, per_edge_lengths)}
 
     # Compute node ages using stretched branch lengths
     node_ages = {}
@@ -648,17 +655,12 @@ def calculate_elastic_node_ages(
         curr = node
 
         while curr.parent_node is not None:
-            # Find the edge from parent to curr
-            # Need to match it to our branch list
-            edge_idx = _find_edge_index(elastic_kernel, curr.parent_node, curr)
-            if edge_idx is not None and edge_idx < len(stretched_lengths):
-                distance += stretched_lengths[edge_idx]
-            else:
-                # Use base length as fallback
+            edge_length = branch_length_by_node.get(id(curr))
+            if edge_length is None:
                 edge_length = curr.edge.length if curr.edge else 0.0
                 if edge_length is None:
                     edge_length = 0.0
-                distance += float(edge_length)
+            distance += float(edge_length)
 
             curr = curr.parent_node
 
@@ -672,14 +674,6 @@ def calculate_elastic_node_ages(
         )
 
     return node_ages
-
-
-def _find_edge_index(kernel, parent_node, child_node):
-    """Find the index of an edge in the elastic kernel's edge lists."""
-    # This is a placeholder - we'd need to match nodes by their position
-    # in the tree_to_edge_list traversal
-    # For now, return None to trigger fallback behavior
-    return None
 
 
 # -----------------------------------------------------------------------------

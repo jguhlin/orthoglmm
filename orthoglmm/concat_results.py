@@ -7,6 +7,9 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import chi2 as _chi2_dist
+
+_CHI2_MEDIAN_1DF = float(_chi2_dist.ppf(0.5, 1))  # ≈ 0.4549364
 
 
 def load_json(path: Path):
@@ -325,7 +328,7 @@ def lambda_gc(df: pd.DataFrame) -> pd.DataFrame:
         if z2.size == 0:
             lam = np.nan
         else:
-            lam = np.median(z2) / 0.456
+            lam = np.median(z2) / _CHI2_MEDIAN_1DF
         rows.append({"test": test, "lambda_gc": lam, "n": int(sub.shape[0])})
     return pd.DataFrame(rows)
 
@@ -336,14 +339,9 @@ def _iso_eval(z: float, mapping: tuple[list[float], list[float]] | None) -> floa
     xs, ys = mapping
     if not xs:
         return None
-    # Step function: p at last x <= z
-    p = ys[0]
-    for xi, yi in zip(xs, ys):
-        if z >= xi:
-            p = yi
-        else:
-            break
-    return float(p)
+    from orthoglmm.nulls import apply_isotonic_calibrator
+    p = apply_isotonic_calibrator(np.array([float(z)]), {"z": np.array(xs), "p": np.array(ys)})
+    return float(p[0])
 
 
 def main():
@@ -412,9 +410,10 @@ def main():
                     return np.nan
                 if not perms:
                     return np.nan
-                # Empirical p: fraction of permuted p <= observed (plus 1 smoothing)
-                c = sum(1 for v in perms if v <= pobs)
-                return (1 + c) / (1 + len(perms))
+                # Empirical mid-p: proper tie handling (consistent with pipeline.py)
+                lt = sum(1 for v in perms if v < pobs)
+                eq = sum(1 for v in perms if v == pobs)
+                return (1 + lt + 0.5 * eq) / (1 + len(perms))
             main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
         except Exception:
             pass
@@ -430,20 +429,16 @@ def main():
                 copy = cal.get('copynumber') or {}
                 px = list(map(float, pres.get('z', []) or [])); py = list(map(float, pres.get('p', []) or []))
                 cx = list(map(float, copy.get('z', []) or [])); cy = list(map(float, copy.get('p', []) or []))
-                def _iso_eval(z, xs, ys):
+                def _iso_eval_inner(z, xs, ys):
                     try:
                         z = float(z)
                     except Exception:
                         return math.nan
                     if not xs or not math.isfinite(z):
                         return math.nan
-                    pval = ys[0]
-                    for xi, yi in zip(xs, ys):
-                        if z >= xi:
-                            pval = yi
-                        else:
-                            break
-                    return float(pval)
+                    from orthoglmm.nulls import apply_isotonic_calibrator
+                    p = apply_isotonic_calibrator(np.array([z]), {"z": np.array(xs), "p": np.array(ys)})
+                    return float(p[0])
                 # If p_calibrated_iso missing or has NaN, fill from mapping
                 if 'p_calibrated_iso' not in main_df.columns:
                     main_df['p_calibrated_iso'] = math.nan
@@ -456,7 +451,7 @@ def main():
                     ]:
                         mask = (main_df['test'] == test_name)
                         zvals = main_df.loc[mask, zcol].abs().astype(float)
-                        filled = [ _iso_eval(z, xs, ys) for z in zvals ]
+                        filled = [ _iso_eval_inner(z, xs, ys) for z in zvals ]
                         # only overwrite where missing
                         cur = main_df.loc[mask, 'p_calibrated_iso']
                         main_df.loc[mask, 'p_calibrated_iso'] = [ c if (isinstance(c,float) and math.isfinite(c)) else f for c,f in zip(cur, filled) ]

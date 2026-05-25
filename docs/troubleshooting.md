@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | `ValueError: Genotype table must have ... Species column` | Passing wide format without species header | Ensure `Species` column exists or pre-melt table. |
 | `low_neff` guard triggered during calibration | Trait has too few informative species | Collect more phenotypes or accept empirical calibration. |
-| Presence QQ deflated / copy QQ inflated | Pooling nulls across modes | Make sure you are running the latest `orthoglmm-calibrate` (per-mode). |
+| Presence QQ deflated / copy QQ inflated | Pooling nulls across modes or using the diagnostic parametric backend as if it were final inference | Keep calibration per mode and prefer explicit `--calibration-backend solver_permutation`; `parametric` is diagnostic-only. |
 | Nextflow task fails with permission error writing cache | Set `PIXI_CACHE_DIR=.pixi/rattler-cache` before running. |
 | BUSCO column missing but flag provided | Column header mismatch | Drop `--busco-column` or fix the CSV header. |
 

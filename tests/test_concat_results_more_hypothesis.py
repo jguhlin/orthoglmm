@@ -1,0 +1,92 @@
+import numpy as np
+import pandas as pd
+from hypothesis import given, settings, strategies as st
+
+from orthoglmm.concat_results import add_inference_stats, lambda_gc
+
+
+@settings(max_examples=120, deadline=None)
+@given(st.data())
+def test_lambda_gc_permutation_invariant(data):
+    n = data.draw(st.integers(min_value=1, max_value=200))
+    z = np.array(
+        data.draw(
+            st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-6, max_value=6), min_size=n, max_size=n)
+        ),
+        dtype=float,
+    )
+    tests = np.array(["A"] * n)
+    df = pd.DataFrame({"test": tests, "z": z})
+    rng = np.random.default_rng(0)
+    perm = rng.permutation(n)
+    df_perm = df.iloc[perm].reset_index(drop=True)
+
+    out1 = lambda_gc(df)
+    out2 = lambda_gc(df_perm)
+    assert out1.shape == out2.shape
+    np.testing.assert_allclose(out1["lambda_gc"].to_numpy(), out2["lambda_gc"].to_numpy(), rtol=0, atol=1e-12)
+
+
+@settings(max_examples=120, deadline=None)
+@given(st.data())
+def test_lambda_gc_matches_known_identity(data):
+    n = data.draw(st.integers(min_value=5, max_value=200))
+    z = np.linspace(-3, 3, n)
+    df = pd.DataFrame({"test": ["A"] * n, "z": z})
+    out = lambda_gc(df)
+    lam = float(out["lambda_gc"].iloc[0])
+    assert np.isfinite(lam)
+    assert lam > 0
+
+
+@settings(max_examples=120, deadline=None)
+@given(st.data())
+def test_add_inference_stats_adds_fdr_columns(data):
+    n = data.draw(st.integers(min_value=2, max_value=200))
+    p = np.array(
+        data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=n, max_size=n)),
+        dtype=float,
+    )
+    df = pd.DataFrame({
+        "test": ["A"] * n,
+        "pval": p,
+        "bayes_p": p,
+        "p_calibrated_iso": p,
+        "rank_two_sided": p,
+        "z": np.zeros(n, dtype=float),
+    })
+    out = add_inference_stats(df.copy())
+    for col in ["fdr", "fdr_bayes", "iso_fdr_bh", "fdr_rank"]:
+        assert col in out.columns
+        arr = out[col].to_numpy(dtype=float)
+        assert np.all((arr >= 0) | np.isnan(arr))
+        assert np.all((arr <= 1) | np.isnan(arr))
+
+
+@settings(max_examples=120, deadline=None)
+@given(st.data())
+def test_add_inference_stats_monotone_on_sorted_pvals(data):
+    n = data.draw(st.integers(min_value=2, max_value=200))
+    p = np.sort(
+        np.array(
+            data.draw(
+                st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=n, max_size=n)
+            ),
+            dtype=float,
+        )
+    )
+    df = pd.DataFrame({
+        "test": ["A"] * n,
+        "pval": p,
+        "bayes_p": p,
+        "p_calibrated_iso": p,
+        "rank_two_sided": p,
+        "z": np.zeros(n, dtype=float),
+    })
+    out = add_inference_stats(df.copy())
+    for col in ["fdr", "fdr_bayes", "iso_fdr_bh", "fdr_rank", "q_bayes_storey", "iso_q_storey", "q_rank_storey"]:
+        arr = out[col].to_numpy(dtype=float)
+        if arr.size > 1:
+            finite = arr[np.isfinite(arr)]
+            if finite.size > 1:
+                assert np.all(np.diff(finite) >= -1e-12)

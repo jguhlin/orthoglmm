@@ -266,9 +266,12 @@ def gene_model_zinb(y_counts, x_pheno, L_P, jitter: float = 1e-3, beta_cfg: dict
         numpyro.sample("y", dist.Delta(jnp.where(z == 1, 0, y_nb)), obs=None)
         return
 
-    log_prob_zero = jnp.log(pi + 1e-9)
     log_prob_nb = dist.NegativeBinomial2(mean=mu, concentration=k_conc).log_prob(y_counts)
-    mixture_log_prob = jnp.logaddexp(log_prob_zero, jnp.log1p(-pi + 1e-9) + log_prob_nb)
+    # Zero-inflation mixture: P(y=0) = pi + (1-pi)*NB(0), P(y>0) = (1-pi)*NB(y)
+    is_zero = (y_counts == 0)
+    log_prob_y0 = jnp.logaddexp(jnp.log(pi + 1e-9), jnp.log1p(-pi + 1e-9) + log_prob_nb)
+    log_prob_y_pos = jnp.log1p(-pi + 1e-9) + log_prob_nb
+    mixture_log_prob = jnp.where(is_zero, log_prob_y0, log_prob_y_pos)
     numpyro.factor("y", jnp.sum(mixture_log_prob))
 
 

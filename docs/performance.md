@@ -1,7 +1,7 @@
 # Performance & Scaling
 
 ## Null suite sizing
-- Default `--n-null 200000` (~400M draws for 2 modes × 100 species) completes in minutes on modern CPUs thanks to streaming JAX batch draws.
+- Legacy `parametric` runs with `--n-null 200000` can complete in minutes on modern CPUs thanks to streaming JAX batch draws, but this is not the target inferential backend. Solver-statistic calibration will be slower because it reruns the deterministic solver under the null.
 - Increase `--null-batch-size` if you have >64 GB RAM; decrease for laptops.
 
 ## Chunked Parquet writing

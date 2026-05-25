@@ -37,3 +37,23 @@ Future additions:
   ```
 - `run_mcmcglmm.R`, `run_cafe.sh` (coming next) to benchmark other frameworks.
 - Notebook/Polars analysis scripts for parity metrics (power, type I error, runtime).
+
+## Calibration benchmark
+To stress the deterministic calibrator under a controlled null, run:
+
+```bash
+pixi run python benchmarks/run_calibration_benchmark.py \
+  --out-dir tmp/calibration_benchmark \
+  --n-species 8 \
+  --n-families 24 \
+  --solver-null-ogs 8 \
+  --solver-null-perms 4 \
+  --rho-blend 0.0
+```
+
+This generates a null count matrix independent of the trait, runs `prepare_data.py`,
+`run_ridge_solver.py`, and `scripts/calibrate.py --calibration-backend solver_permutation`,
+then writes:
+- `benchmark_summary.csv` / `benchmark_summary.json` with lambda and uniformity diagnostics
+- `qq/qq_presence_iso.png` and `qq/qq_copynumber_iso.png`
+- JSON command logs for each stage

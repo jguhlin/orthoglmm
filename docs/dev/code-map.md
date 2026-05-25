@@ -13,13 +13,13 @@ This page walks through every top-level module/script so you can find the right 
 | `orthoglmm/pipeline_cli.py` | Argument parser + `main()` for `orthoglmm-pipeline`. |
 | `orthoglmm/cli.py` | Console script shim that imports `pipeline_cli.main`. |
 | `orthoglmm/cli_filter_verify.py` | CLI wrapper for verification step. |
-| `orthoglmm/cli_calibrate.py` | CLI wrapper for calibrator entry point. |
+| `orthoglmm/cli_calibrate.py` | Legacy CLI wrapper that builds a calibrator JSON from `NULL_*.json` null-suite outputs. |
 | `orthoglmm/nulls.py` | Pagel λ estimation, null draws, isotonic calibration utilities (single source of truth). |
 | `orthoglmm/qq_plots.py` | Command-line QQ plot generator for calibrated stats. |
 | `orthoglmm/tools.py` | Multi-tool CLI (null evaluation, summarize OG JSON, node calibrator builder). |
 | `scripts/prepare_data.py` | Generates `prep.npz` bundles from phenotype/covariate CSVs. |
 | `scripts/run_ridge_solver.py` | Batch runner around `orthoglmm.solver`. |
-| `scripts/calibrate.py` | CLI front-end to `orthoglmm-calibrate` logic. |
+| `scripts/calibrate.py` | Production genome-wide calibration script used by the deterministic DAG and Nextflow. |
 | `scripts/verify_candidates.py` | Specificity/dosage helper functions + CLI used by tests. |
 | `scripts/summarize_candidates.py` | Formats hit summaries/plots for downstream analysis. |
 | `scripts/bench_laplace.py` | Benchmark harness for deterministic solver throughput. |

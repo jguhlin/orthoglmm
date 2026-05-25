@@ -4,7 +4,7 @@ The deterministic path processes one phenotype at a time via four steps:
 
 1. **Prepare (`scripts/prepare_data.py`)** – aligns phenotypes, BUSCO, covariates, bridge weights, and phylogenetic covariance into `prep.npz` + `prep_meta.json`.
 2. **Solve (`scripts/run_ridge_solver.py` or `orthoglmm-laplace`)** – iterates over OG trees **or** rows of a gene-by-species count matrix and solves the ridge GLMM per test mode (presence vs. copy-number) producing `genome_wide_stats.*`.
-3. **Calibrate (`orthoglmm-calibrate`)** – generates Pagel-λ null phenotypes, fits per-mode isotonic calibrators, and outputs calibrated genome-wide CSV + metadata JSON.
+3. **Calibrate (`scripts/calibrate.py`)** – preferred current path: rerun the deterministic solver under matched null phenotypes with `--calibration-backend solver_permutation`, then fit per-mode calibrators against pooled null solver statistics.
 4. **Verify (`orthoglmm-filter-verify`)** – computes specificity/dosage metrics plus QC scores, then optional summaries via `scripts/summarize_candidates.py`.
 
 ## Prepare data (`scripts/prepare_data.py`)
@@ -17,6 +17,7 @@ The deterministic path processes one phenotype at a time via four steps:
 Important knobs:
 - `--ridge-lambda` tunes the L2 penalty (default 0.25) inside the Newton-CG solver.
 - `--rho-blend` blends the phylogenetic covariance: \(\Sigma' = (1-\rho)\Sigma + \rho I\).
+- `--auto-rho` finds the minimum ρ achieving target n_eff via binary search (recommended; overrides `--rho-blend`). The chosen ρ is stored in `solver_meta.json`.
 - `--neff-threshold` triggers PCA fallback when the fitted \(n_{\text{eff}}\) dips below the threshold.
 - `--out-format parquet|csv|both` writes Parquet shards for direct Polars loading. Merge shards later with `orthoglmm-merge-parquet --source-column shard`.
 - Metadata JSON logs `ridge_lambda`, `rho_blend`, and tree counts for reproducibility.
@@ -25,12 +26,15 @@ Two input modes:
 - **Tree mode (default):** use `--gene-tree-glob` or `--gene-tree-list` and supply per-orthogroup gene trees. Presence/copy-number predictors are derived from tip labels; reconciliation-based duplication/loss and node-level tests remain available downstream.
 - **Matrix mode (no trees):** use `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`. Presence is `count>0`, copy number is the raw count per family. This is compatible with calibration and verification, but does not support node tests or reconciliation-based duplication/loss models.
 
-## Calibrate (`orthoglmm-calibrate`)
-- Default draws: `--n-null 200000` using Pagel clade shuffles only (see [Nulls](../nulls-and-calibration.md)).
-- Batches: `--null-batch-size 10000` keeps RAM bounded (~few hundred MB). Null z-scores stream to `_null_chunks.parquet` for auditing.
-- Per-mode guard: if `n_eff < 25` or observed \(\mathrm{sd}(z) > 2\), calibration falls back to empirical mid-p counts (guard metadata + scale factor recorded per mode).
+## Calibrate (`scripts/calibrate.py`)
+- Preferred current backend: explicitly pass `--calibration-backend solver_permutation`.
+- Always pass the backend explicitly because the CLI default remains legacy `parametric` for compatibility.
+- Target draws: `--solver-null-ogs` / `--solver-null-perms` control the number of null solver reruns rather than raw phenotype-value draws.
+- Batches: `--null-batch-size 10000` remains the chunking knob for streamed null work.
+- Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` is the best current operational backend, though larger null benchmarks still show presence/absence instability.
 - Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. After reviewing QQ plots, copy the JSON to the repo root as `calibrator_zbeta.json` so `run_orthogroups.sh`, Nextflow, and `orthoglmm/concat_results.py` automatically pass `--calibration-file calibrator_zbeta.json`.
-- Use `--null-mode mix --null-mix pagel,iid` for diagnostic runs; defaults stay with Pagel-only draws.
+- Use `--null-mode mix --null-mix pagel,iid` for diagnostic experiments only; production calibration should target null solver statistics.
+- `orthoglmm-calibrate` is currently the legacy null-suite builder. Use it only when you already have `NULL_*.json` files and want to build a standalone isotonic calibrator JSON.
 
 ## Verify & summarize
 - `orthoglmm-filter-verify` consumes the calibrated CSV, species tree, and optional branch whitelist.

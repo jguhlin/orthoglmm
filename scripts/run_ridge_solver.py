@@ -10,13 +10,16 @@ import argparse
 import glob
 from pathlib import Path
 import json
+import queue
+import threading
+import time
 
 import numpy as np
 import dendropy
 
 from orthoglmm.pipeline import generate_predictors_from_tree
 from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
-from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix
+from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix, find_optimal_rho
 
 
 def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
@@ -116,20 +119,36 @@ def _solve_for_predictors(
 
 
 def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold: float, rho: float, pad_length: int | None):
-    t = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
+    # Suppress taxon parsing to handle duplicate labels (alternative isoforms)
+    t = dendropy.Tree.get(
+        path=str(tree_path),
+        schema="newick",
+        preserve_underscores=True,
+        suppress_internal_node_taxa=True,
+        suppress_leaf_node_taxa=True,
+        rooting="force-rooted"
+    )
     species_list = list(prep["species_list"])
     predictors = generate_predictors_from_tree(t, species_list)
 
-    return _solve_for_predictors(
-        orthogroup_id=tree_path.name.replace("_tree.txt", ""),
-        predictors=predictors,
-        prep=prep,
-        ridge_lambda=ridge_lambda,
-        neff_threshold=neff_threshold,
-        rho=rho,
-        pad_length=pad_length,
-        predictor_source="tree",
-    )
+    try:
+        return _solve_for_predictors(
+            orthogroup_id=tree_path.name.replace("_tree.txt", ""),
+            predictors=predictors,
+            prep=prep,
+            ridge_lambda=ridge_lambda,
+            neff_threshold=neff_threshold,
+            rho=rho,
+            pad_length=pad_length,
+            predictor_source="tree",
+        )
+    except ValueError as e:
+        # Skip orthogroups with only one class (all 0 or all 1 in phenotype)
+        if "only one class" in str(e):
+            import sys
+            print(f"Skipping {tree_path.name}: {e}", file=sys.stderr)
+            return []  # Return empty list - this orthogroup will be skipped
+        raise
 
 
 def main(args: argparse.Namespace) -> None:
@@ -145,7 +164,14 @@ def main(args: argparse.Namespace) -> None:
     prep["pc_covariates"] = prep.get("pc_covariates", None)
     if prep["pc_covariates"] is not None and prep["pc_covariates"].size == 0:
         prep["pc_covariates"] = None
-    prep["n_eff"] = float(prep.get("n_eff", [np.nan])[0]) if "n_eff" in prep else np.nan
+    n_eff_val = prep.get("n_eff", np.nan)
+    if isinstance(n_eff_val, np.ndarray):
+        if n_eff_val.ndim == 0:
+            prep["n_eff"] = float(n_eff_val.item())
+        else:
+            prep["n_eff"] = float(n_eff_val[0]) if len(n_eff_val) > 0 else np.nan
+    else:
+        prep["n_eff"] = float(n_eff_val) if not np.isnan(n_eff_val) else np.nan
 
     # Basic alignment checks: phenotype, covariance, and species_list should agree.
     n_species = len(prep["species_list"])
@@ -162,13 +188,61 @@ def main(args: argparse.Namespace) -> None:
             f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
         )
 
+    # Auto-rho: find minimum rho that achieves target n_eff, then add safety margin
+    rho = args.rho_blend
+    if args.auto_rho:
+        rho_opt = find_optimal_rho(prep["phylo_cov"], target_neff=args.neff_threshold)
+        rho = min(1.0, rho_opt + 0.05)
+        print(f"Auto-rho: optimal={rho_opt:.4f}, using={rho:.4f} (with +0.05 margin)")
+
     all_rows: list[dict] = []
     tree_paths: list[Path] = []
     n_families = 0
     if getattr(args, "count_matrix", None):
         family_ids, counts = load_count_matrix(args.count_matrix, prep["species_list"], sep=args.count_matrix_sep)
         n_families = len(family_ids)
-        for fam_id, row in zip(family_ids, counts):
+        # Chunking for parallel SLURM array jobs
+        if args.n_chunks > 1:
+            chunk_size = (n_families + args.n_chunks - 1) // args.n_chunks
+            start = args.chunk_index * chunk_size
+            end = min(start + chunk_size, n_families)
+            family_ids = family_ids[start:end]
+            counts = counts[start:end]
+            print(f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: OGs {start}–{end-1} ({len(family_ids)} total)", flush=False)
+        # Background printer: all progress I/O goes through a queue so WekaFS stalls
+        # never block the solver loop. The daemon thread may lag or block on I/O;
+        # the main thread is unaffected.
+        _log_q: queue.Queue = queue.Queue(maxsize=512)
+
+        def _log_writer():
+            while True:
+                msg = _log_q.get()
+                if msg is None:
+                    break
+                try:
+                    print(msg)
+                except Exception:
+                    pass
+
+        _log_thread = threading.Thread(target=_log_writer, daemon=True)
+        _log_thread.start()
+
+        _t_loop_start = time.time()
+        _ckpt_path = Path(args.out_csv).with_suffix(".checkpoint.csv") if args.checkpoint_every > 0 else None
+        _ckpt_written = 0
+        # Resume from checkpoint: load previously-completed OG rows and skip them.
+        _done_ogs: set[str] = set()
+        if args.resume and _ckpt_path is not None and _ckpt_path.exists():
+            import pandas as _pd
+            _resume_df = _pd.read_csv(_ckpt_path)
+            all_rows.extend(_resume_df.to_dict("records"))
+            _done_ogs = set(_resume_df["orthogroup_id"].astype(str).unique())
+            _ckpt_written = len(all_rows)
+            print(f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_ckpt_path}")
+        for _og_i, (fam_id, row) in enumerate(zip(family_ids, counts)):
+            if fam_id in _done_ogs:
+                continue
+            _t_og = time.time()
             predictors = matrix_to_predictors(row)
             all_rows.extend(
                 _solve_for_predictors(
@@ -177,11 +251,28 @@ def main(args: argparse.Namespace) -> None:
                     prep=prep,
                     ridge_lambda=args.ridge_lambda,
                     neff_threshold=args.neff_threshold,
-                    rho=args.rho_blend,
+                    rho=rho,
                     pad_length=args.pad_length,
                     predictor_source="matrix",
                 )
             )
+            _elapsed = time.time() - _t_og
+            _total = time.time() - _t_loop_start
+            try:
+                _log_q.put_nowait(f"[solver] OG {_og_i+1}/{n_families} {fam_id}: {_elapsed:.2f}s (total {_total:.1f}s)")
+            except queue.Full:
+                pass
+            if _ckpt_path is not None and len(all_rows) - _ckpt_written >= args.checkpoint_every:
+                import pandas as _pd
+                _pd.DataFrame(all_rows).to_csv(_ckpt_path, index=False)
+                _ckpt_written = len(all_rows)
+                try:
+                    _log_q.put_nowait(f"[solver] checkpoint -> {_ckpt_path} ({_ckpt_written} rows)")
+                except queue.Full:
+                    pass
+
+        _log_q.put(None)
+        _log_thread.join(timeout=10)
     else:
         if args.gene_tree_list:
             with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
@@ -193,7 +284,7 @@ def main(args: argparse.Namespace) -> None:
             raise ValueError("No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs.")
         for p in tree_paths:
             all_rows.extend(
-                run_on_tree(p, prep, args.ridge_lambda, args.neff_threshold, args.rho_blend, args.pad_length)
+                run_on_tree(p, prep, args.ridge_lambda, args.neff_threshold, rho, args.pad_length)
             )
 
     out_csv = Path(args.out_csv)
@@ -215,7 +306,8 @@ def main(args: argparse.Namespace) -> None:
         "families_matrix": int(n_families),
         "ridge_lambda": args.ridge_lambda,
         "neff_threshold": args.neff_threshold,
-        "rho_blend": args.rho_blend,
+        "rho_blend": rho,
+        "auto_rho": args.auto_rho,
     }
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
     target_desc = ", ".join(written) if written else str(out_csv)
@@ -233,7 +325,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ridge-lambda", type=float, default=0.25)
     p.add_argument("--neff-threshold", type=float, default=15.0)
     p.add_argument("--rho-blend", type=float, default=0.0)
+    p.add_argument("--auto-rho", action="store_true",
+                   help="Auto-tune rho_blend to the minimum value achieving target n_eff (ignores --rho-blend)")
     p.add_argument("--pad-length", type=int, default=0, help="Pad inputs to this many species for JAX compilation (0=auto)")
+    p.add_argument("--chunk-index", type=int, default=0, help="0-based chunk index for parallel array jobs (requires --n-chunks > 1)")
+    p.add_argument("--n-chunks", type=int, default=1, help="Total number of chunks; split count-matrix rows evenly across chunks")
+    p.add_argument("--checkpoint-every", type=int, default=500, help="Write a checkpoint CSV every N rows (0=disable); protects against job timeout")
+    p.add_argument("--resume", action="store_true", help="If a checkpoint CSV exists, skip OGs already in it and continue from there")
     p.add_argument("--out-csv", default="genome_wide_stats.csv")
     p.add_argument("--out-format", choices=["csv", "parquet", "both"], default="csv", help="Choose CSV, Parquet, or both for the genome-wide stats output")
     p.add_argument("--out-meta", default="solver_meta.json")
@@ -241,4 +339,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
+    import os, sys, io
+    # Use line-buffered stdout: avoids blocking on WekaFS I/O stalls (flush=True blocks
+    # indefinitely when the filesystem is unresponsive; buffered writes coalesce I/O).
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, line_buffering=True)
+    import jax
+    _jax_cache = os.path.expanduser("~/.jax_cache")
+    os.makedirs(_jax_cache, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", _jax_cache)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 1)
+    print(f"[solver] JAX persistent cache: {_jax_cache}")
     main(build_parser().parse_args())

@@ -3,7 +3,12 @@
 The deterministic solver lives in `orthoglmm.solver`. Import it when you need programmatic access instead of the CLI.
 
 ```python
-from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust
+from orthoglmm.solver import (
+    assemble_design_matrix,
+    solve_glmm_robust,
+    find_optimal_rho,
+    calculate_neff_from_cov,
+)
 ```
 
 ## `assemble_design_matrix`
@@ -19,34 +24,143 @@ Arguments (abridged):
 - `phylo_cov`: covariance matrix.
 - `covariates`: extra regressors.
 - `weights`: optional bridge weights.
-- `family`: `"bernoulli"` or `"poisson"` (future NB/ZINB extensions live in the Bayesian path).
-- `ridge_lambda`: L2 penalty.
+- `family`: `"bernoulli"` or `"poisson"`.
+- `ridge_lambda`: L2 penalty on fixed effects.
 - `neff_threshold`: fallback threshold for PC-based regularization.
 - `rho_blend`: blends Σ with identity: \(\Sigma' = (1-\rho)\Sigma + \rho I\).
 
-Returns a dict with `beta`, `se_beta`, `z_beta`, `wald_p`, `n_eff`, `rho_used`, and convergence diagnostics. See `scripts/run_ridge_solver.py` for orchestration and batching.
+Returns a dict with `beta`, `se_beta`, `z_beta`, `wald_p`, `n_eff`, `rho_used`, and convergence diagnostics.
 
-### Mathematical outline
-We optimize the penalized log-likelihood
-\[
-\mathcal{L}(\beta) = \sum_{i=1}^{n} \left[y_i \eta_i - b(\eta_i)\right] - \frac{\lambda}{2}\Vert\beta\Vert_2^2,
-\]
-where \(\eta = X\beta\) and \(b(\cdot)\) is the cumulant function for Bernoulli/Poisson families. Newton updates solve
-\[
-H \Delta = g, \quad H = X^\top W X + \lambda I, \quad g = X^\top (y - \mu) - \lambda \beta,
-\]
-with weights \(W\) derived from the variance function. The Laplace (deterministic) approximation provides standard errors via
-\[
-\mathrm{Var}(\hat{\beta}) \approx H^{-1}.
-\]
-Effective sample size is estimated by comparing the diagonal of the hat matrix to a ridge-adjusted identity, triggering PCA fallback when \(n_{\text{eff}}\) is too small.
+### Tiered fallback logic
 
-## Laplace approximation summary
-For each orthogroup/mode we optimize
-\[
-\ell(\beta) = \log p(y \mid X, \beta, \Sigma) - \frac{\lambda}{2}\Vert\beta\Vert_2^2,
-\]
-using Newton-CG with Hessian-based standard errors. Per-mode z-scores feed into the calibrator described in [Nulls & Calibration](../nulls-and-calibration.md).
+`solve_glmm_robust` uses four fallback tiers:
 
-!!! info
-    A full derivation (including Hessian construction and damping) will be ported from `deterministic_glmm_solver.md` in a later docs pass.
+1. **High-rho shortcut**: if ρ ≥ 0.85, use ridge GLM directly (observations are near-independent).
+2. **Low n_eff fallback**: compute n_eff from the blended covariance. If n_eff < threshold, fall back to PC-based ridge GLM using leading eigenvectors of P as covariates.
+3. **Full PQL/Laplace GLMM**: Cholesky-decompose the blended covariance and fit the phylogenetic model.
+4. **PQL failure fallback**: if PQL fails to converge, fall back to ridge GLM with diagnostic message.
+
+## `find_optimal_rho`
+Binary search for the minimum ρ ∈ [0, 1] such that n_eff(P_blend(ρ)) ≥ target_neff.
+
+```python
+rho = find_optimal_rho(phylo_cov, target_neff=15.0, iters=12)
+```
+
+Returns 0.0 if no blending is needed, or 1.0 if even full independence doesn't meet the target (n < target).
+
+## `calculate_neff_from_cov`
+Compute the effective sample size:
+
+\[
+n_{\text{eff}} = \mathbf{1}^T P^{-1} \mathbf{1}
+\]
+
+Computed via Cholesky triangular solves (forward + backward substitution) for numerical stability.
+
+---
+
+## Mathematical Derivation
+
+### Loss function
+
+The solver minimizes the negative penalized log-posterior over parameters θ = (α, β, γ, log σ, u_raw):
+
+\[
+\mathcal{L}(\theta) = -\Bigl[\sum_{i=1}^{n} w_i \, \ell_i(\eta_i, y_i) \;+\; \log p(u_{\text{raw}}) \;+\; \log p(\beta) \;+\; \log p(\gamma) \;+\; \log p(\sigma)\Bigr]
+\]
+
+where:
+- \(\eta_i = \alpha + \beta \, x_i + \sum_j \gamma_j \, c_{ij} + \sigma \cdot (L' \, u_{\text{raw}})_i\)
+- \(w_i\) are observation weights (bridge weights when available)
+
+**Observation log-likelihoods:**
+
+| Family | \(\ell_i(\eta, y)\) |
+|--------|-------------------|
+| Bernoulli | \(y \cdot (-\text{softplus}(-\eta)) + (1-y) \cdot (-\text{softplus}(\eta))\) |
+| Poisson | \(y \cdot \log(\exp(\eta) + 10^{-12}) - \exp(\eta) - \log\Gamma(y+1)\) |
+| Gaussian | \(-\tfrac{1}{2}(y - \eta)^2\) |
+
+**Priors (L2 penalties):**
+
+\[
+\log p(u_{\text{raw}}) = -\tfrac{1}{2}\sum_i u_{\text{raw},i}^2, \quad
+\log p(\beta) = -\tfrac{\lambda_{\text{focal}}}{2}\beta^2, \quad
+\log p(\gamma) = -\tfrac{\lambda_{\text{cov}}}{2}\|\gamma\|^2, \quad
+\log p(\sigma) = -\tfrac{1}{2}(\log\sigma)^2
+\]
+
+### PQL iteration (Bernoulli)
+
+For non-Gaussian families, the solver iterates PQL working-response updates (Breslow & Clayton, 1993):
+
+1. Compute \(\mu_i = \text{sigmoid}(\eta_i)\), clipped to \([10^{-5},\, 1-10^{-5}]\)
+2. Working weights: \(w_i^{(\text{pql})} = \text{clip}(\mu_i(1-\mu_i),\, 10^{-3},\, 0.25)\)
+3. Working response: \(z_i = \eta_i + (y_i - \mu_i) / w_i^{(\text{pql})}\)
+4. Refit the Gaussian GLMM on \((z, w \cdot w^{(\text{pql})})\)
+5. Repeat until convergence
+
+### RINT transformation (count data)
+
+Poisson/count responses are rank-inverse-normal transformed before fitting:
+
+\[
+\text{RINT}(y)_i = \Phi^{-1}\!\left(\frac{R_i + 1 - c}{n + 1 - 2c}\right)
+\]
+
+where \(R_i\) is the average rank of \(y_i\) (handling ties), \(c = 0.375\) (Blom correction), and \(\Phi^{-1}\) is the standard normal quantile. The transformed response is fitted as Gaussian.
+
+### Firth bias correction
+
+For small-sample Bernoulli models, the solver applies Firth's penalized likelihood:
+
+\[
+\ell_{\text{Firth}}(\beta) = \ell(\beta) + \tfrac{1}{2}\log\det\mathcal{I}(\beta) - \tfrac{\lambda}{2}\sum_k \beta_k^2
+\]
+
+where \(\mathcal{I}(\beta) = X^T \text{diag}(V) \, X\) is the Fisher information and \(V_i = \text{clip}(\mu_i(1-\mu_i), 10^{-9}, 0.25)\). Optimized via Newton-Raphson with adaptive damping and jitter escalation on failure.
+
+### Variance of β (Hessian)
+
+Standard errors use three fallback tiers:
+
+**Tier 1 — Full Hessian:**
+\[
+\text{Var}(\hat{\beta}) = [H^{-1}]_{1,1}, \quad H = \nabla^2\mathcal{L}(\hat{\theta}) + \lambda_{\text{jitter}} I
+\]
+
+Computed via Cholesky decomposition and `cho_solve` for numerical stability.
+
+**Tier 2 — Schur complement** (marginal variance after profiling out random effects):
+
+Partition the Hessian into fixed-effects block (α, β, γ) and random-effects block (log σ, u_raw):
+
+\[
+H = \begin{pmatrix} H_{ff} & H_{fr} \\ H_{rf} & H_{rr} \end{pmatrix}
+\]
+
+The Schur complement gives the marginal Hessian of fixed effects:
+
+\[
+S = H_{ff} - H_{fr} \, H_{rr}^{-1} \, H_{rf}
+\]
+
+\[
+\text{Var}(\hat{\beta}) = [S^{-1}]_{1,1}
+\]
+
+The block split uses `n_fixed = 2 + n_covariates` to correctly handle models with covariates.
+
+**Tier 3 — Finite difference:**
+\[
+f''(\hat{\beta}) \approx \frac{f(\hat{\beta}+\epsilon) - 2f(\hat{\beta}) + f(\hat{\beta}-\epsilon)}{\epsilon^2}, \quad \text{Var}(\hat{\beta}) = \frac{1}{f''(\hat{\beta})}
+\]
+
+### Wald test
+
+\[
+z_\beta = \frac{\hat{\beta}}{\text{SE}(\hat{\beta})}, \quad p = 2\,\Phi(-|z_\beta|)
+\]
+
+These raw p-values must be calibrated via `scripts/calibrate.py --calibration-backend solver_permutation`. See [Nulls & Calibration](../nulls-and-calibration.md).

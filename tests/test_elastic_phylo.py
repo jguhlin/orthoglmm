@@ -5,6 +5,7 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 import pytest
 
@@ -62,8 +63,8 @@ def test_tree_to_edge_list_simple(simple_tree_file):
     """Test edge extraction from simple tree."""
     rows, cols, base_lengths, node_to_idx = tree_to_edge_list(simple_tree_file)
 
-    # Should have 3 nodes (A, B, C) and 1 internal node
-    assert len(node_to_idx) == 4  # 3 tips + 1 internal
+    # Rooted trees include the root plus the internal AB node.
+    assert len(node_to_idx) == 5  # 3 tips + 1 internal + root
 
     # Edges should be bidirectional
     assert len(rows) == len(cols)
@@ -284,10 +285,10 @@ def test_elastic_kernel_stretch_factors(simple_tree_file):
     assert np.allclose(factors, 1.0)
 
     # Log scalars -> exp transformation
-    log_scalars = jnp.array([0.0, 0.5, -0.5, 1.0, -1.0])
+    log_scalars = jnp.array([0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5))
     factors = kernel.get_branch_stretch_factors(log_scalars)
-    expected = np.exp(np.array([0.0, 0.5, -0.5, 1.0, -1.0]))
-    assert np.allclose(factors, expected[: len(factors)])
+    expected = np.exp(np.array([0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5)))
+    assert np.allclose(factors, expected)
 
 
 def test_elastic_kernel_summarize_stretching(simple_tree_file):
@@ -372,7 +373,8 @@ def test_full_workflow_elastic_kernel(simple_tree_file):
     assert scalars.shape == (kernel.n_branches,)
 
     # Modify scalars
-    modified = scalars + np.array([0.1, -0.1, 0.2][: kernel.n_branches])
+    modified = scalars.copy()
+    modified[:3] = np.array([0.1, -0.1, 0.2], dtype=float)
 
     # Compute covariance
     cov = kernel.compute_covariance(modified)

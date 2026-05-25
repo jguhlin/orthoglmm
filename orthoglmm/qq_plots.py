@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy.stats import norm
+from scipy.stats import chi2, norm
+
+_CHI2_MEDIAN_1DF = float(chi2.ppf(0.5, 1))  # ≈ 0.4549364
 import pandas as pd
 
 
@@ -31,8 +33,8 @@ def _lambda_gc_from_p(pvals: np.ndarray) -> float | None:
         return None
     # Two-sided p to chi2 with 1 df via z = Phi^{-1}(1 - p/2)
     z = norm.isf(p / 2.0)
-    chi2 = z * z
-    lam = float(np.median(chi2) / 0.456)
+    chi2_vals = z * z
+    lam = float(np.median(chi2_vals) / _CHI2_MEDIAN_1DF)
     return lam
 
 
