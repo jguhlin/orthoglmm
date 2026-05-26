@@ -3,13 +3,21 @@ import glob
 import json
 import math
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import chi2 as _chi2_dist
 
-_CHI2_MEDIAN_1DF = float(_chi2_dist.ppf(0.5, 1))  # ≈ 0.4549364
+from orthoglmm.statistics import (
+    CHI2_MEDIAN_1DF,
+    bh_fdr,
+    lambda_gc_from_z,
+    storey_qvalues,
+    valid_p_mask,
+)
+
+_CHI2_MEDIAN_1DF = CHI2_MEDIAN_1DF
 
 
 def _finite_numeric_array(values) -> np.ndarray:
@@ -240,83 +248,44 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
             if z_for_abf is None:
                 z_for_abf = pd.Series(np.nan, index=df.index)
             df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_for_abf ** 2 * (1 - r))
-        except Exception:
-            pass
-    def _valid_p_mask(pvals: np.ndarray) -> np.ndarray:
-        return np.isfinite(pvals) & (pvals >= 0.0) & (pvals <= 1.0)
-
-    def _bh_qvals(pvals: np.ndarray) -> np.ndarray:
-        p = np.asarray(pvals, dtype=float)
-        out = np.full(p.shape, np.nan, dtype=float)
-        valid = _valid_p_mask(p)
-        if not np.any(valid):
-            return out
-        ranked_input = p[valid]
-        order = np.argsort(ranked_input)
-        ranked = ranked_input[order]
-        n = len(ranked)
-        adj = ranked * n / (np.arange(1, n + 1))
-        adj = np.minimum.accumulate(adj[::-1])[::-1]
-        valid_out = np.empty_like(adj)
-        valid_out[order] = np.clip(adj, 0, 1)
-        out[valid] = valid_out
-        return out
-
+        except Exception as exc:
+            warnings.warn(f"Could not compute main-test ABF diagnostics: {exc}", RuntimeWarning)
     # Benjamini-Hochberg FDR per test type
     for test_name, sub in df.groupby("test"):
         idx = sub.index
         pvals = pd.to_numeric(sub["pval"], errors="coerce").values
-        df.loc[idx, "fdr"] = _bh_qvals(pvals)
-
-    # Helper: simple Storey q-values (pi0 via lambda=0.5) per group
-    def _storey_qvals(pvals: np.ndarray, lam: float = 0.5) -> np.ndarray:
-        p = np.asarray(pvals, dtype=float)
-        out = np.full(p.shape, np.nan, dtype=float)
-        valid = _valid_p_mask(p)
-        if not np.any(valid):
-            return out
-        valid_p = p[valid]
-        m = valid_p.size
-        pi0 = min(1.0, max(0.0, float(np.mean(valid_p > lam) / (1.0 - lam))))
-        order = np.argsort(valid_p)
-        ranked = valid_p[order]
-        q = pi0 * ranked * m / (np.arange(1, m + 1))
-        q = np.minimum.accumulate(q[::-1])[::-1]
-        valid_out = np.empty_like(q)
-        valid_out[order] = np.clip(q, 0, 1)
-        out[valid] = valid_out
-        return out
+        df.loc[idx, "fdr"] = bh_fdr(pvals)
 
     # Bayesian tail probability FDR (if available)
     if "bayes_p" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["bayes_p"], errors="coerce").values
-            if not np.any(_valid_p_mask(pvals)):
+            if not np.any(valid_p_mask(pvals)):
                 continue
-            df.loc[idx, "fdr_bayes"] = _bh_qvals(pvals)
+            df.loc[idx, "fdr_bayes"] = bh_fdr(pvals)
             # Storey q-values on bayes_p
-            df.loc[idx, "q_bayes_storey"] = _storey_qvals(pvals)
+            df.loc[idx, "q_bayes_storey"] = storey_qvalues(pvals)
 
     # Calibrated isotonic p-value FDR (if available)
     if "p_calibrated_iso" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
-            if not np.any(_valid_p_mask(pvals)):
+            if not np.any(valid_p_mask(pvals)):
                 continue
-            df.loc[idx, "iso_fdr_bh"] = _bh_qvals(pvals)
-            df.loc[idx, "iso_q_storey"] = _storey_qvals(pvals)
+            df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
+            df.loc[idx, "iso_q_storey"] = storey_qvalues(pvals)
 
     # If we have rank_two_sided, also compute BH-FDR on that
     if "rank_two_sided" in df.columns:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["rank_two_sided"], errors="coerce").values
-            if not np.any(_valid_p_mask(pvals)):
+            if not np.any(valid_p_mask(pvals)):
                 continue
-            df.loc[idx, "fdr_rank"] = _bh_qvals(pvals)
-            df.loc[idx, "q_rank_storey"] = _storey_qvals(pvals)
+            df.loc[idx, "fdr_rank"] = bh_fdr(pvals)
+            df.loc[idx, "q_rank_storey"] = storey_qvalues(pvals)
     return df
 
 
@@ -328,7 +297,7 @@ def lambda_gc(df: pd.DataFrame) -> pd.DataFrame:
         if z.size == 0:
             lam = np.nan
         else:
-            lam = np.median(z ** 2) / _CHI2_MEDIAN_1DF
+            lam = lambda_gc_from_z(z)
         rows.append({"test": test, "lambda_gc": lam, "n": int(sub.shape[0])})
     return pd.DataFrame(rows)
 
@@ -415,8 +384,8 @@ def main():
                 eq = sum(1 for v in perms if v == pobs)
                 return (1 + lt + 0.5 * eq) / (1 + len(perms))
             main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Could not compute canary empirical p-values: {exc}", RuntimeWarning)
 
         main_df = add_inference_stats(main_df)
 
@@ -432,7 +401,7 @@ def main():
                 def _iso_eval_inner(z, xs, ys):
                     try:
                         z = float(z)
-                    except Exception:
+                    except (TypeError, ValueError):
                         return math.nan
                     if not xs or not math.isfinite(z):
                         return math.nan
@@ -462,25 +431,17 @@ def main():
                         pvals = pd.to_numeric(sub['p_calibrated_iso'], errors='coerce').values
                         if np.all(np.isnan(pvals)):
                             continue
-                        pvals = np.where(np.isnan(pvals), 1.0, pvals)
-                        order = np.argsort(pvals)
-                        ranked = pvals[order]
-                        n = len(ranked)
-                        adj = ranked * n / (np.arange(1, n + 1))
-                        adj = np.minimum.accumulate(adj[::-1])[::-1]
-                        fdrb = np.empty_like(adj)
-                        fdrb[order] = np.clip(adj, 0, 1)
-                        main_df.loc[idx, 'iso_fdr_bh'] = fdrb
-        except Exception:
-            pass
+                        main_df.loc[idx, 'iso_fdr_bh'] = bh_fdr(pvals)
+        except Exception as exc:
+            warnings.warn(f"Could not apply main-test isotonic calibration: {exc}", RuntimeWarning)
         # Gate calling: require Bayesian two-sided < 0.05 and empirical perm p < 0.1
         try:
             bayes_ok = (main_df.get("bayes_p").astype(float) < 0.05)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             bayes_ok = pd.Series(False, index=main_df.index)
         try:
             emp_ok = (main_df.get("p_empirical").astype(float) < 0.1)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             emp_ok = pd.Series(False, index=main_df.index)
         main_df["call_gate_strict"] = (bayes_ok & emp_ok)
         # Main-test priority score: neglog10(p_empirical or bayes_p) + 0.5*abf + 0.1*|effect|
@@ -491,8 +452,8 @@ def main():
             abf = main_df.get("abf_log10", pd.Series(np.zeros(len(main_df)), index=main_df.index))
             eff_abs = np.abs(main_df["effect"].astype(float))
             main_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Could not compute main-test priority scores: {exc}", RuntimeWarning)
         main_df.to_csv(args.summary_csv, index=False)
     else:
         print("No main tests found.")
@@ -503,22 +464,8 @@ def main():
         try:
             if "clade_bayes_p" in nodes_df.columns:
                 p = nodes_df["clade_bayes_p"].astype(float).fillna(1.0).values
-                n = len(p)
-                order = np.argsort(p)
-                ranked = p[order]
-                adj = ranked * n / (np.arange(1, n + 1))
-                adj = np.minimum.accumulate(adj[::-1])[::-1]
-                fdr = np.empty_like(adj)
-                fdr[order] = np.clip(adj, 0, 1)
-                nodes_df["fdr_bh"] = fdr
-                # Storey q-values with lambda=0.5
-                lam = 0.5
-                pi0 = min(1.0, max(0.0, float(np.mean(p > lam) / (1.0 - lam))))
-                q = pi0 * ranked * n / (np.arange(1, n + 1))
-                q = np.minimum.accumulate(q[::-1])[::-1]
-                qv = np.empty_like(q)
-                qv[order] = np.clip(q, 0, 1)
-                nodes_df["q_storey"] = qv
+                nodes_df["fdr_bh"] = bh_fdr(p)
+                nodes_df["q_storey"] = storey_qvalues(p)
 
             # Approximate SE/z for nodes from CIs (fallback when clade_z_beta missing); ABF via Wakefield formula
             try:
@@ -531,8 +478,8 @@ def main():
                 r = V / (V + W)
                 # log10 ABF = 0.5*log10(r) + 0.5*log10(e) * (z^2 * (1-r))
                 nodes_df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_node ** 2 * (1 - r))
-            except Exception:
-                pass
+            except Exception as exc:
+                warnings.warn(f"Could not compute node ABF diagnostics: {exc}", RuntimeWarning)
 
             # Apply isotonic node calibrator if provided
             try:
@@ -549,7 +496,7 @@ def main():
                         if z is None or not np.isfinite(z):
                             try:
                                 z = abs(float(row.get("clade_effect"))) / max(float((row.get("clade_ci_high") - row.get("clade_ci_low")) / (2 * 1.96)), 1e-8)
-                            except Exception:
+                            except (TypeError, ValueError, ZeroDivisionError):
                                 z = None
                         if z is None or not np.isfinite(z):
                             return np.nan
@@ -559,16 +506,9 @@ def main():
                         nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(_row_p, axis=1)
                         # FDR on calibrated p
                         p_emp = nodes_df["clade_p_calibrated_iso"].astype(float).fillna(1.0).values
-                        order = np.argsort(p_emp)
-                        ranked = p_emp[order]
-                        m = len(ranked)
-                        adj = ranked * m / (np.arange(1, m + 1))
-                        adj = np.minimum.accumulate(adj[::-1])[::-1]
-                        fdr_emp = np.empty_like(adj)
-                        fdr_emp[order] = np.clip(adj, 0, 1)
-                        nodes_df["iso_fdr_bh"] = fdr_emp
-            except Exception:
-                pass
+                        nodes_df["iso_fdr_bh"] = bh_fdr(p_emp)
+            except Exception as exc:
+                warnings.warn(f"Could not apply node isotonic calibration: {exc}", RuntimeWarning)
 
             # Empirical node p-values using pooled node_canary_null pvals
             try:
@@ -579,8 +519,8 @@ def main():
                     for v in pv:
                         try:
                             pooled_null.append(float(v))
-                        except Exception:
-                            pass
+                        except (TypeError, ValueError):
+                            continue
                 if pooled_null:
                     pooled_null = [x for x in pooled_null if np.isfinite(x)]
                     if len(pooled_null) > 0 and "clade_bayes_p" in nodes_df.columns:
@@ -592,21 +532,8 @@ def main():
                         nodes_df["clade_p_empirical"] = nodes_df["clade_bayes_p"].apply(emp_p_node)
                         # BH and Storey on empirical p
                         p_emp = nodes_df["clade_p_empirical"].astype(float).fillna(1.0).values
-                        order = np.argsort(p_emp)
-                        ranked = p_emp[order]
-                        m = len(ranked)
-                        adj = ranked * m / (np.arange(1, m + 1))
-                        adj = np.minimum.accumulate(adj[::-1])[::-1]
-                        fdr_emp = np.empty_like(adj)
-                        fdr_emp[order] = np.clip(adj, 0, 1)
-                        nodes_df["emp_fdr_bh"] = fdr_emp
-                        lam = 0.5
-                        pi0 = min(1.0, max(0.0, float(np.mean(p_emp > lam) / (1.0 - lam))))
-                        q = pi0 * ranked * m / (np.arange(1, m + 1))
-                        q = np.minimum.accumulate(q[::-1])[::-1]
-                        qv = np.empty_like(q)
-                        qv[order] = np.clip(q, 0, 1)
-                        nodes_df["emp_q_storey"] = qv
+                        nodes_df["emp_fdr_bh"] = bh_fdr(p_emp)
+                        nodes_df["emp_q_storey"] = storey_qvalues(p_emp)
                         # Priority score for nodes: neglog10(p_empirical or bayes), + 0.5*abf, + 0.1*|effect|
                         neglog_emp = -np.log10(np.clip(nodes_df["clade_p_empirical"].astype(float), 1e-300, 1))
                         neglog_bayes = -np.log10(np.clip(nodes_df["clade_bayes_p"].astype(float), 1e-300, 1))
@@ -614,10 +541,10 @@ def main():
                         abf = nodes_df.get("abf_log10", pd.Series(np.zeros(len(nodes_df))))
                         eff_abs = np.abs(nodes_df["clade_effect"].astype(float))
                         nodes_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
-            except Exception:
-                pass
-        except Exception:
-            pass
+            except Exception as exc:
+                warnings.warn(f"Could not compute empirical node p-values: {exc}", RuntimeWarning)
+        except Exception as exc:
+            warnings.warn(f"Could not compute node statistical outputs: {exc}", RuntimeWarning)
         nodes_df.to_csv(args.nodes_csv, index=False)
 
     if not main_df.empty:
@@ -633,11 +560,11 @@ def main():
                 if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
                     z = _finite_numeric_array(nodes_df["clade_z_beta"])
                 if z is not None and z.size > 0:
-                    lam_nodes = float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
+                    lam_nodes = lambda_gc_from_z(z)
                     extra = pd.DataFrame([{ "test": "node_tests", "lambda_gc": lam_nodes, "n": int(len(z)) }])
                     pd.concat([lambda_df, extra], ignore_index=True).to_csv(args.metrics_csv, index=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Could not append node lambda metric: {exc}", RuntimeWarning)
 
         # Overdispersion summary (NB fits only) by test
         try:
@@ -653,8 +580,8 @@ def main():
                         "n": int(vals.shape[0]),
                     })
                 pd.DataFrame(rows).to_csv("summary_overdisp.csv", index=False)
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.warn(f"Could not write overdispersion summary: {exc}", RuntimeWarning)
 
     print("Wrote:")
     print("  ", args.summary_csv)

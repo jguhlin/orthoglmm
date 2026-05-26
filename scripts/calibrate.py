@@ -16,8 +16,15 @@ import pandas as pd
 import jax
 from scipy import stats as sps
 
-_CHI2_MEDIAN_1DF = float(sps.chi2.ppf(0.5, 1))  # ≈ 0.4549364
-
+from orthoglmm.statistics import (
+    CHI2_MEDIAN_1DF as _CHI2_MEDIAN_1DF,
+    bh_fdr as _bh_fdr,
+    lambda_gc_from_p,
+    lambda_gc_from_z as _lambda_gc_from_z,
+    lambda_tail_from_p,
+    mid_p_from_abs,
+    uniform_ks as _uniform_ks,
+)
 from orthoglmm.nulls import (
     estimate_pagels_lambda,
     is_binary_trait,
@@ -35,23 +42,7 @@ from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust, find_opt
 
 
 def bh_fdr(pvals: np.ndarray) -> np.ndarray:
-    p = np.asarray(pvals, dtype=float)
-    out = np.full(p.shape, np.nan, dtype=float)
-    valid = np.isfinite(p) & (p >= 0.0) & (p <= 1.0)
-    if not np.any(valid):
-        return out
-
-    ranked = p[valid]
-    order = np.argsort(ranked)
-    ranked = ranked[order]
-    n = len(ranked)
-    adj = ranked * n / (np.arange(1, n + 1))
-    adj = np.minimum.accumulate(adj[::-1])[::-1]
-
-    valid_out = np.empty_like(adj)
-    valid_out[order] = np.clip(adj, 0.0, 1.0)
-    out[valid] = valid_out
-    return out
+    return _bh_fdr(pvals)
 
 
 def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
@@ -70,17 +61,7 @@ def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
 
 def uniform_ks(pvals: np.ndarray | pd.Series) -> dict[str, float | int]:
     """Kolmogorov-Smirnov distance from Uniform(0, 1) for QQ diagnostics."""
-    p = np.asarray(pvals, dtype=float)
-    p = p[np.isfinite(p)]
-    p = p[(p >= 0.0) & (p <= 1.0)]
-    if p.size == 0:
-        return {"ks_d": float("nan"), "ks_p": float("nan"), "ks_n": 0}
-    res = sps.kstest(p, "uniform")
-    return {
-        "ks_d": float(res.statistic),
-        "ks_p": float(res.pvalue),
-        "ks_n": int(p.size),
-    }
+    return _uniform_ks(pvals)
 
 
 def lambda_gc_tail90_from_chi2(chi2_vals: np.ndarray | pd.Series) -> float:
@@ -93,11 +74,7 @@ def lambda_gc_tail90_from_chi2(chi2_vals: np.ndarray | pd.Series) -> float:
 
 
 def lambda_gc_from_z(z_vals: np.ndarray | pd.Series) -> float:
-    z = np.asarray(z_vals, dtype=float)
-    z = z[np.isfinite(z)]
-    if z.size == 0:
-        return float("nan")
-    return float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
+    return _lambda_gc_from_z(z_vals)
 
 
 def _array_sha256(values: np.ndarray) -> str:
@@ -131,12 +108,8 @@ def _clade_blocks_payload(clade_blocks: list[np.ndarray] | None) -> list[list[in
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
-    p = np.asarray(pvals, dtype=float)
-    p = p[np.isfinite(p)]
-    p = p[(p > 0.0) & (p < 1.0)]
-    if p.size == 0:
-        return float("nan")
-    return lambda_gc_tail90_from_chi2(sps.chi2.isf(p, 1))
+    value = lambda_tail_from_p(pvals, 0.10, empty=float("nan"))
+    return float(value)
 
 
 def _generate_chunk(entry: dict, ctx: dict) -> np.ndarray:
@@ -643,14 +616,7 @@ def _select_solver_null_orthogroups(
 
 
 def _mid_p_from_abs(obs_z: float, null_z: np.ndarray) -> float:
-    pool = np.abs(np.asarray(null_z, dtype=float))
-    pool = pool[np.isfinite(pool)]
-    if pool.size == 0 or not np.isfinite(obs_z):
-        return float("nan")
-    obs = abs(float(obs_z))
-    gt = int(np.sum(pool > obs))
-    eq = int(np.sum(pool == obs))
-    return float((1.0 + gt + 0.5 * eq) / (1.0 + pool.size))
+    return mid_p_from_abs(obs_z, null_z)
 
 
 def _calibrate_mode_from_pooled_null(
@@ -1052,11 +1018,7 @@ def _apply_solver_pools_to_df(
             out_df.loc[sub.index, "p_val_calibrated"] = p_cal
             out_df.loc[sub.index, "calibration_bin"] = "global"
             out_df.loc[sub.index, "calibration_null_pool_size"] = int(null_pool.size)
-            p_clipped = np.clip(p_cal, 1e-300, 1.0)
-            try:
-                lambda_gc_cal = float(np.nanmedian(sps.chi2.isf(p_clipped, 1)) / _CHI2_MEDIAN_1DF)
-            except Exception:
-                lambda_gc_cal = float("nan")
+            lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
             payload["lambda_gc"] = lambda_gc
             payload["lambda_gc_raw"] = lambda_gc
             payload["lambda_gc_calibrated"] = lambda_gc_cal
@@ -1130,11 +1092,7 @@ def _apply_solver_pools_to_df(
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
         out_df.loc[sub.index, "calibration_bin"] = row_bins
         out_df.loc[sub.index, "calibration_null_pool_size"] = row_pool_sizes
-        p_clipped = np.clip(p_cal, 1e-300, 1.0)
-        try:
-            lambda_gc_cal = float(np.nanmedian(sps.chi2.isf(p_clipped, 1)) / _CHI2_MEDIAN_1DF)
-        except Exception:
-            lambda_gc_cal = float("nan")
+        lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
         payload["lambda_gc"] = lambda_gc
         payload["lambda_gc_raw"] = lambda_gc
         payload["lambda_gc_calibrated"] = lambda_gc_cal
@@ -1253,7 +1211,7 @@ def _solver_permutation_calibration(
                         if np.isfinite(z_val):
                             pooled_nulls[mode_name].append(z_val)
                     except Exception:
-                        pass
+                        z_val = float("nan")
                     _solves_done += 1
                     if _solves_done % 50 == 0:
                         _elapsed = _time.time() - _t_start
@@ -1287,12 +1245,7 @@ def _solver_permutation_calibration(
             out_df.loc[sub.index, "p_val_calibrated"] = p_cal
             out_df.loc[sub.index, "calibration_bin"] = "global"
             out_df.loc[sub.index, "calibration_null_pool_size"] = int(null_pool.size)
-            p_clipped = np.clip(p_cal, 1e-300, 1.0)
-            try:
-                chi_vals = sps.chi2.isf(p_clipped, 1)
-                lambda_gc_cal = float(np.nanmedian(chi_vals) / _CHI2_MEDIAN_1DF)
-            except Exception:
-                lambda_gc_cal = float("nan")
+            lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
             payload["lambda_gc"] = lambda_gc
             payload["lambda_gc_raw"] = lambda_gc
             payload["lambda_gc_calibrated"] = lambda_gc_cal
@@ -1360,7 +1313,7 @@ def _solver_permutation_calibration(
                         if np.isfinite(z_val):
                             pool.append(z_val)
                     except Exception:
-                        pass
+                        z_val = float("nan")
                     _solves_done += 1
                     if _solves_done % 50 == 0:
                         _elapsed = _time.time() - _t_start
@@ -1439,12 +1392,7 @@ def _solver_permutation_calibration(
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
         out_df.loc[sub.index, "calibration_bin"] = row_bins
         out_df.loc[sub.index, "calibration_null_pool_size"] = row_pool_sizes
-        p_clipped = np.clip(p_cal, 1e-300, 1.0)
-        try:
-            chi_vals = sps.chi2.isf(p_clipped, 1)
-            lambda_gc_cal = float(np.nanmedian(chi_vals) / _CHI2_MEDIAN_1DF)
-        except Exception:
-            lambda_gc_cal = float("nan")
+        lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
         payload["lambda_gc"] = lambda_gc
         payload["lambda_gc_raw"] = lambda_gc
         payload["lambda_gc_calibrated"] = lambda_gc_cal
@@ -1631,12 +1579,7 @@ def _parametric_calibration(
         lambda_gc = lambda_gc_from_z(obs_z)
         payload["lambda_gc"] = lambda_gc
         payload["lambda_gc_raw"] = lambda_gc
-        p_clipped = np.clip(p_cal, 1e-300, 1.0)
-        try:
-            chi_vals = sps.chi2.isf(p_clipped, 1)
-            lambda_gc_cal = float(np.nanmedian(chi_vals) / _CHI2_MEDIAN_1DF)
-        except Exception:
-            lambda_gc_cal = float("nan")
+        lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
         payload["lambda_gc_calibrated"] = lambda_gc_cal
         lambda_raw_map[mode_name] = lambda_gc
         lambda_cal_map[mode_name] = lambda_gc_cal

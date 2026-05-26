@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import argparse
 import os
+import warnings
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 from scipy.stats import chi2, norm
 
-_CHI2_MEDIAN_1DF = float(chi2.ppf(0.5, 1))  # ≈ 0.4549364
 import pandas as pd
+
+from orthoglmm.statistics import lambda_gc_from_p, lambda_tail_from_p, uniform_ks
 
 
 def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -26,46 +28,16 @@ def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _lambda_gc_from_p(pvals: np.ndarray) -> float | None:
-    p = np.asarray(pvals, dtype=float)
-    p = p[np.isfinite(p)]
-    p = p[(p > 0) & (p <= 1)]
-    if p.size == 0:
-        return None
-    chi2_vals = chi2.isf(p, 1)
-    chi2_vals = chi2_vals[np.isfinite(chi2_vals)]
-    if chi2_vals.size == 0:
-        return None
-    lam = float(np.median(chi2_vals) / _CHI2_MEDIAN_1DF)
-    return lam
+    return lambda_gc_from_p(pvals, empty=None)
 
 
 def _lambda_tail_from_p(pvals: np.ndarray, tail_fraction: float = 0.10) -> float | None:
-    p = np.asarray(pvals, dtype=float)
-    p = p[np.isfinite(p)]
-    p = p[(p > 0) & (p < 1)]
-    if p.size == 0:
-        return None
-    tail_fraction = float(np.clip(tail_fraction, 0.0, 1.0))
-    if tail_fraction <= 0 or tail_fraction >= 1:
-        return None
-    chi2_vals = chi2.isf(p, 1)
-    chi2_vals = chi2_vals[np.isfinite(chi2_vals)]
-    if chi2_vals.size == 0:
-        return None
-    quantile = 1.0 - tail_fraction
-    return float(np.quantile(chi2_vals, quantile) / chi2.ppf(quantile, 1))
+    return lambda_tail_from_p(pvals, tail_fraction, empty=None)
 
 
 def _ks_d_from_p(pvals: np.ndarray) -> float | None:
-    p = np.asarray(pvals, dtype=float)
-    p = p[np.isfinite(p)]
-    p = np.sort(p[(p >= 0) & (p <= 1)])
-    if p.size == 0:
-        return None
-    n = p.size
-    d_plus = np.max(np.arange(1, n + 1) / n - p)
-    d_minus = np.max(p - np.arange(0, n) / n)
-    return float(max(d_plus, d_minus))
+    stats = uniform_ks(pvals)
+    return None if int(stats["ks_n"]) == 0 else float(stats["ks_d"])
 
 
 def _qc_suffix_from_p(pvals: np.ndarray) -> str:
@@ -239,8 +211,8 @@ def main(argv: list[str] | None = None) -> None:
                     x2, y2 = _qq_data(p_iso)
                     ttl2 = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
                     _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    warnings.warn(f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning)
 
     print("QQ outputs written to:")
     for fn in sorted(outdir.glob("qq_*.png")):

@@ -517,7 +517,13 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
 
     full_df = pd.read_csv(tmp_path / "full_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
     apply_df = pd.read_csv(tmp_path / "apply_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
-    np.testing.assert_allclose(full_df["p_val_calibrated"], apply_df["p_val_calibrated"], equal_nan=True)
+    for col in [
+        "p_val_calibrated",
+        "fdr",
+        "calibration_null_pool_size",
+    ]:
+        np.testing.assert_allclose(full_df[col], apply_df[col], equal_nan=True)
+    assert full_df["calibration_bin"].tolist() == apply_df["calibration_bin"].tolist()
     assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(set(pd.read_csv(shard1)["task_index"]))
 
 
