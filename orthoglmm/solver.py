@@ -418,8 +418,9 @@ def _zscore(x: Array, mask: Array) -> Array:
         return x
     mean = jnp.sum(x * mask) / jnp.sum(mask)
     var = jnp.sum(((x - mean) ** 2) * mask) / jnp.sum(mask)
-    std = jnp.sqrt(var + 1e-12)
-    return (x - mean) / std
+    std = jnp.sqrt(jnp.maximum(var, 1e-12))
+    z = (x - mean) / std
+    return jnp.where(var <= 1e-12, jnp.zeros_like(x), z)
 
 
 def _calculate_neff_from_cholesky(L: Array) -> float:

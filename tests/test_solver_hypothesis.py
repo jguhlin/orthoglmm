@@ -79,6 +79,15 @@ def test_zscore_all_mask_zero_returns_input():
     np.testing.assert_allclose(z, x, rtol=0, atol=1e-12)
 
 
+def test_zscore_near_constant_masked_values_returns_zero():
+    x = np.array([0.0] * 13 + [5.960464477539063e-08], dtype=float)
+    mask = np.array([False] * 12 + [True, True], dtype=float)
+
+    z = np.asarray(solver._zscore(x, mask), dtype=float)
+
+    np.testing.assert_allclose(z[mask > 0], np.zeros(2), rtol=0, atol=1e-12)
+
+
 @settings(max_examples=150, deadline=None)
 @given(st.data())
 def test_pad_to_length_preserves_and_pads(data):
