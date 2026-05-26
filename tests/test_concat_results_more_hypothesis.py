@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm.concat_results import _CHI2_MEDIAN_1DF, add_inference_stats, lambda_gc
+from orthoglmm.concat_results import _CHI2_MEDIAN_1DF, _finite_numeric_array, add_inference_stats, lambda_gc
 
 
 @settings(max_examples=120, deadline=None)
@@ -45,6 +45,12 @@ def test_lambda_gc_ignores_non_numeric_z_values():
     expected = np.median(np.array([1.0, 4.0])) / _CHI2_MEDIAN_1DF
 
     np.testing.assert_allclose(float(out["lambda_gc"].iloc[0]), expected, rtol=0, atol=1e-6)
+
+
+def test_finite_numeric_array_drops_bad_node_z_values():
+    values = pd.Series(["1.5", "bad", np.nan, np.inf, "-2.5"])
+
+    np.testing.assert_allclose(_finite_numeric_array(values), np.array([1.5, -2.5]), rtol=0, atol=1e-12)
 
 
 @settings(max_examples=120, deadline=None)

@@ -12,6 +12,11 @@ from scipy.stats import chi2 as _chi2_dist
 _CHI2_MEDIAN_1DF = float(_chi2_dist.ppf(0.5, 1))  # ≈ 0.4549364
 
 
+def _finite_numeric_array(values) -> np.ndarray:
+    arr = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
+    return arr[np.isfinite(arr)]
+
+
 def load_json(path: Path):
     try:
         with open(path) as f:
@@ -324,8 +329,7 @@ def lambda_gc(df: pd.DataFrame) -> pd.DataFrame:
     # Compute genomic control lambda: median(chi2) / chi2_median_1df, by test.
     rows = []
     for test, sub in df.groupby("test"):
-        z = pd.to_numeric(sub["z"], errors="coerce").to_numpy(dtype=float)
-        z = z[np.isfinite(z)]
+        z = _finite_numeric_array(sub["z"])
         if z.size == 0:
             lam = np.nan
         else:
@@ -630,9 +634,9 @@ def main():
                 # Use z_wald if available, else approximate from clade_z_beta
                 z = None
                 if "z_wald" in nodes_df.columns:
-                    z = nodes_df["z_wald"].dropna().astype(float).values
+                    z = _finite_numeric_array(nodes_df["z_wald"])
                 if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
-                    z = nodes_df["clade_z_beta"].dropna().astype(float).values
+                    z = _finite_numeric_array(nodes_df["clade_z_beta"])
                 if z is not None and z.size > 0:
                     lam_nodes = float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
                     extra = pd.DataFrame([{ "test": "node_tests", "lambda_gc": lam_nodes, "n": int(len(z)) }])
