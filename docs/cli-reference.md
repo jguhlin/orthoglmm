@@ -24,7 +24,7 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--ridge-lambda` | L2 penalty (default: 0.05). |
 | `--solver-null-ogs` | OGs for null pool (default: 400). |
 | `--solver-null-perms` | Permutations per OG (default: 200). |
-| `--solver-null-scheme` | `phylo_matched` (default), `iid`, `clade`, `liability`, or `rank_match`. |
+| `--solver-null-scheme` | Null scheme. For highly structured binary traits, use `fixed_trait_clade`; other options include `phylo_matched`, `iid`, `clade`, `liability`, and `rank_match`. |
 | `--solver-null-binning` | `matched` by default in the one-command pipeline. |
 | `--top-n` | Top candidates to report (default: 2000). |
 | `--seed` | Random seed (default: 42). |
@@ -60,7 +60,7 @@ Key options:
 | `--null-batch-size` | Chunk size for streaming draws (default 10k). |
 | `--null-mode` | `pagel` (default), `iid`, `clade`, or `mix`. |
 | `--species-tree` | Required for `clade` nulls. |
-| `--solver-null-ogs`, `--solver-null-perms`, `--solver-null-scheme` | Controls solver-statistic calibration via null reruns. `--solver-null-scheme phylo_matched` auto-selects liability-threshold nulls for binary traits and rank-matched nulls otherwise. |
+| `--solver-null-ogs`, `--solver-null-perms`, `--solver-null-scheme` | Controls solver-statistic calibration via null reruns. Use `fixed_trait_clade` for highly structured binary traits; `phylo_matched` remains available for liability-threshold or rank-matched diagnostic runs. |
 | `--solver-null-task` | `full` runs end-to-end; `fit` writes null z shards; `apply` loads precomputed null z shards and emits calibrated outputs. |
 | `--solver-null-chunk-index`, `--solver-null-n-chunks` | Deterministically split null solver tasks for SLURM arrays when using `--solver-null-task fit`. |
 | `--solver-null-output`, `--solver-null-input` | Null z shard output/input. Use `.parquet` when PyArrow is available or `.csv` for a dependency-light path. |
@@ -73,6 +73,8 @@ Key options:
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
 
 This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus mode-matched null reruns. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
+
+For whole-genome transitions, target about 10,000 nulls per populated matched bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
 
 ## `orthoglmm-calibrate`
 Legacy helper that builds a calibrator JSON from precomputed `NULL_*.json` files.

@@ -29,3 +29,23 @@ def test_lambda_gc_computes_and_handles_nan():
     p = np.array([0.5, 0.6, 0.9])
     lam = qp._lambda_gc_from_p(p)
     assert lam is not None and np.isfinite(lam)
+
+
+def test_qq_qc_suffix_includes_tail_lambda_and_ks_d():
+    p = np.array([0.01, 0.05, 0.2, 0.5, 0.9])
+    suffix = qp._qc_suffix_from_p(p)
+
+    assert "lambdaGC=" in suffix
+    assert "lambda90=" in suffix
+    assert "KS D=" in suffix
+
+
+def test_lambda90_uses_90th_percentile_not_top_decile_median():
+    p = np.array([0.001, 0.01, 0.05, 0.2, 0.5, 0.9], dtype=float)
+    chi = qp.chi2.isf(p, 1)
+    expected = np.quantile(chi, 0.9) / qp.chi2.ppf(0.9, 1)
+
+    value = qp._lambda_tail_from_p(p, 0.10)
+
+    assert value is not None
+    np.testing.assert_allclose(value, expected, rtol=0, atol=1e-12)

@@ -6,6 +6,9 @@ file and option names still say `genome_wide` for historical reasons, but the
 inference unit is an orthogroup and each orthogroup contributes one or more
 association tests.
 
+!!! note "Final standard"
+    This handoff is retained for statistical-review context. The locked production standard is summarized in [Calibration QC Standards](calibration-qc-standards.md) and [Publication Methods Notes](publication-methods.md): `solver_permutation` calibration with `fixed_trait_clade` for highly structured binary traits, matched per-mode representative bins, and about 10,000 nulls per populated bin for final high-structure production runs.
+
 ## Short Summary
 
 OrthoGLMM tests whether orthogroup presence/absence or copy number is associated
@@ -25,7 +28,7 @@ The most defensible current calibration is:
 scripts/calibrate.py --calibration-backend solver_permutation
 ```
 
-This reruns the same deterministic solver on matched null phenotypes, collects
+This reruns the same deterministic solver on matched null inputs, collects
 null solver z statistics per test mode, and maps observed absolute z statistics
 to calibrated p-values. The legacy `parametric` backend can produce attractive
 lambda values, but it is diagnostic-only because it does not rerun the solver
@@ -305,8 +308,11 @@ python scripts/calibrate.py \
   --auto-rho \
   --solver-meta solver_meta.json \
   --solver-null-ogs 400 \
-  --solver-null-perms 200 \
-  --solver-null-scheme clade \
+  --solver-reps-per-bin 10 \
+  --solver-null-perms 1000 \
+  --solver-null-scheme fixed_trait_clade \
+  --solver-null-binning matched \
+  --solver-null-min-pool 1000 \
   --species-tree species_tree.nwk \
   --count-matrix gene_counts.tsv \
   --out-prefix calibrated
@@ -580,14 +586,17 @@ For new production runs:
    `scripts/calibrate.py --calibration-backend solver_permutation`.
 2. Pass `--auto-rho` and `--solver-meta` so calibration uses the screening
    solver's rho.
-3. Prefer `--solver-null-scheme phylo_matched --solver-null-binning matched`:
-   binary traits use liability-threshold nulls, and numeric traits use
-   rank-matched Pagel nulls.
-4. Prefer larger null pools when runtime allows. A small example such as
-   `100 OGs * 25 perms` is operationally useful but may be light for final
-   inference.
-5. Use clade-constrained permutation when iid exchangeability is implausible and
-   a credible species tree is available.
+3. For highly structured binary traits, prefer
+   `--solver-null-scheme fixed_trait_clade --solver-null-binning matched`.
+   This keeps the observed phenotype fixed and clade-shuffles orthogroup
+   predictors before rerunning the solver.
+4. For final high-structure production, target about 10,000 nulls per populated
+   bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`.
+   A small example such as `100 OGs * 25 perms` is operationally useful but can
+   saturate tail metrics at the empirical p-value floor.
+5. Use liability-threshold or rank-matched phenotype nulls as diagnostics when
+   they match the scientific question, but do not substitute them for
+   `fixed_trait_clade` on singular binary transitions without A/B validation.
 6. Judge calibration by all of:
    - `lambda_gc_calibrated`
    - `lambda_gc_90_calibrated`
@@ -640,10 +649,12 @@ The strongest practical design is:
 ## Current Best Defensible Statement
 
 The most defensible current OrthoGLMM calibration is solver-permutation
-calibration: rerun the same deterministic solver under matched null phenotypes,
+calibration: rerun the same deterministic solver under matched null inputs,
 pool null solver statistics separately by test mode, and calibrate observed
-statistics against that empirical solver-null distribution. Lambda is reported
-because it summarizes median inflation; KS D and QQ plots are reported because
-lambda alone can be misleading. Legacy Pagel/parametric isotonic calibration is
+statistics against that empirical solver-null distribution. For structured
+binary traits, median lambda is descriptive only because the null-shrinkage
+paradox can distort the median ratio; KS D, lambda90, QQ morphology, empirical
+p-value floor occupancy, and copy-number lambdaGC drive production QC. Legacy
+Pagel/parametric isotonic calibration is
 useful for diagnostics and historical comparison but is not the preferred basis
 for final inference.

@@ -28,28 +28,72 @@ def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _lambda_gc_from_p(pvals: np.ndarray) -> float | None:
     p = np.asarray(pvals, dtype=float)
     p = p[np.isfinite(p)]
+    p = p[(p > 0) & (p <= 1)]
+    if p.size == 0:
+        return None
+    chi2_vals = chi2.isf(p, 1)
+    chi2_vals = chi2_vals[np.isfinite(chi2_vals)]
+    if chi2_vals.size == 0:
+        return None
+    lam = float(np.median(chi2_vals) / _CHI2_MEDIAN_1DF)
+    return lam
+
+
+def _lambda_tail_from_p(pvals: np.ndarray, tail_fraction: float = 0.10) -> float | None:
+    p = np.asarray(pvals, dtype=float)
+    p = p[np.isfinite(p)]
     p = p[(p > 0) & (p < 1)]
     if p.size == 0:
         return None
-    # Two-sided p to chi2 with 1 df via z = Phi^{-1}(1 - p/2)
-    z = norm.isf(p / 2.0)
-    chi2_vals = z * z
-    lam = float(np.median(chi2_vals) / _CHI2_MEDIAN_1DF)
-    return lam
+    tail_fraction = float(np.clip(tail_fraction, 0.0, 1.0))
+    if tail_fraction <= 0 or tail_fraction >= 1:
+        return None
+    chi2_vals = chi2.isf(p, 1)
+    chi2_vals = chi2_vals[np.isfinite(chi2_vals)]
+    if chi2_vals.size == 0:
+        return None
+    quantile = 1.0 - tail_fraction
+    return float(np.quantile(chi2_vals, quantile) / chi2.ppf(quantile, 1))
+
+
+def _ks_d_from_p(pvals: np.ndarray) -> float | None:
+    p = np.asarray(pvals, dtype=float)
+    p = p[np.isfinite(p)]
+    p = np.sort(p[(p >= 0) & (p <= 1)])
+    if p.size == 0:
+        return None
+    n = p.size
+    d_plus = np.max(np.arange(1, n + 1) / n - p)
+    d_minus = np.max(p - np.arange(0, n) / n)
+    return float(max(d_plus, d_minus))
+
+
+def _qc_suffix_from_p(pvals: np.ndarray) -> str:
+    parts: list[str] = []
+    lam = _lambda_gc_from_p(pvals)
+    lam90 = _lambda_tail_from_p(pvals, 0.10)
+    ks_d = _ks_d_from_p(pvals)
+    if lam is not None:
+        parts.append(f"lambdaGC={lam:.3f}")
+    if lam90 is not None:
+        parts.append(f"lambda90={lam90:.3f}")
+    if ks_d is not None:
+        parts.append(f"KS D={ks_d:.3f}")
+    return "\n" + "; ".join(parts) if parts else ""
 
 
 def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
     try:
         import matplotlib.pyplot as plt  # type: ignore
 
-        plt.figure(figsize=(5, 5))
+        plt.figure(figsize=(6, 5.5))
         plt.plot(x, y, marker="o", linestyle="", markersize=3, alpha=0.7)
         lim = max(float(x.max()) if x.size else 0.0, float(y.max()) if y.size else 0.0, 1.0)
         plt.plot([0, lim], [0, lim], color="black", linewidth=1)
         plt.xlabel("Expected -log10(p)")
         plt.ylabel("Observed -log10(p)")
         plt.title(title)
-        plt.tight_layout()
+        plt.tight_layout(rect=(0, 0, 1, 0.96))
         plt.savefig(outfile, dpi=160)
         plt.close()
     except Exception as e:
@@ -106,24 +150,21 @@ def main(argv: list[str] | None = None) -> None:
         if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
             p = sub["bayes_p"].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = f"QQ – {label} (Bayesian two-sided)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = f"QQ – {label} (Bayesian two-sided)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
         # Empirical p
         p_emp_cols = [c for c in ["p_empirical", "p_val_empirical"] if c in sub.columns]
         if p_emp_cols:
             p = sub[p_emp_cols[0]].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = f"QQ – {label} (empirical perm)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = f"QQ – {label} (empirical perm)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
         # Calibrated isotonic p (if provided by pipeline/concat)
         p_iso_cols = [c for c in ["p_calibrated_iso", "p_val_calibrated"] if c in sub.columns]
         if p_iso_cols and sub[p_iso_cols[0]].notna().any():
             p = sub[p_iso_cols[0]].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = f"QQ – {label} (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = f"QQ – {label} (calibrated iso)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / f"qq_{label}_iso.png")
 
     # Node-level (optional)
@@ -132,20 +173,17 @@ def main(argv: list[str] | None = None) -> None:
         if "clade_bayes_p" in nd.columns and nd["clade_bayes_p"].notna().any():
             p = nd["clade_bayes_p"].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = "QQ – nodes (Bayesian two-sided)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = "QQ – nodes (Bayesian two-sided)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / "qq_nodes_bayes.png")
         if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
             p = nd["clade_p_empirical"].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = "QQ – nodes (empirical perm)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = "QQ – nodes (empirical perm)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / "qq_nodes_emp.png")
         if "clade_p_calibrated_iso" in nd.columns and nd["clade_p_calibrated_iso"].notna().any():
             p = nd["clade_p_calibrated_iso"].astype(float).values
             x, y = _qq_data(p)
-            lam = _lambda_gc_from_p(p)
-            ttl = "QQ – nodes (calibrated iso)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = "QQ – nodes (calibrated iso)" + _qc_suffix_from_p(p)
             _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
 
     # Optional: QQ on deterministic null suite (presence)
@@ -172,8 +210,7 @@ def main(argv: list[str] | None = None) -> None:
             # Raw p-values from z
             p_raw = 2.0 * (1.0 - norm.cdf(np.abs(z_arr)))
             x, y = _qq_data(p_raw)
-            lam = _lambda_gc_from_p(p_raw)
-            ttl = "QQ – null presence (raw)" + (f"; λGC={lam:.3f}" if lam is not None else "")
+            ttl = "QQ – null presence (raw)" + _qc_suffix_from_p(p_raw)
             _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")
 
             # Calibrated p-values from calibrator, if provided
@@ -200,8 +237,7 @@ def main(argv: list[str] | None = None) -> None:
 
                     p_iso = np.array([_eval_iso(z) for z in z_arr], dtype=float)
                     x2, y2 = _qq_data(p_iso)
-                    lam2 = _lambda_gc_from_p(p_iso)
-                    ttl2 = "QQ – null presence (calibrated iso)" + (f"; λGC={lam2:.3f}" if lam2 is not None else "")
+                    ttl2 = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
                     _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
                 except Exception:
                     pass

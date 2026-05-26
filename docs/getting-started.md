@@ -45,17 +45,19 @@ pixi run python scripts/calibrate.py \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \
+  --species-tree SpeciesTree.tre \
   --auto-rho \
   --solver-null-ogs 400 \
-  --solver-null-perms 200 \
-  --solver-null-scheme phylo_matched \
+  --solver-reps-per-bin 10 \
+  --solver-null-perms 1000 \
+  --solver-null-scheme fixed_trait_clade \
   --solver-null-binning matched \
-  --solver-null-min-pool 10 \
+  --solver-null-min-pool 1000 \
   --out-prefix runs/test/calibrated
 ```
-This is the preferred current calibration command. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `phylo_matched` uses liability-threshold nulls for binary phenotypes and rank-matched Pagel nulls for non-binary phenotypes; matched binning calibrates OGs against representative null OGs with similar prevalence or copy-number structure.
+This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup predictors; matched binning calibrates OGs against representative null OGs with similar prevalence or copy-number structure.
 
-The solver-permutation backend is the best current operational path, but larger null benchmarks still show some presence/absence instability, so calibrated inference should still be treated as provisional rather than fully settled.
+For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated bin to avoid empirical p-value floor saturation.
 
 `orthoglmm-calibrate` is a separate legacy helper that builds an isotonic calibrator JSON from `NULL_*.json` null-suite outputs. It is not the preferred command for direct genome-wide calibration in the deterministic DAG.
 

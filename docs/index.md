@@ -15,6 +15,8 @@ This documentation site is organized around the production DAG (prepare → solv
 - [Nextflow Integration](workflows/nextflow.md)
 - [CLI Reference](cli-reference.md)
 - [Nulls & Calibration](nulls-and-calibration.md)
+- [Calibration QC Standards](calibration-qc-standards.md)
+- [Publication Methods Notes](publication-methods.md)
 - [Verification & QC](verification.md)
 - [API Guides](api/solver.md)
 - [Performance & Scaling](performance.md)

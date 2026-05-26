@@ -62,9 +62,14 @@ pixi run python scripts/calibrate.py \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/OG*_tree.txt' \
+  --species-tree SpeciesTree.tre \
   --auto-rho \
   --solver-null-ogs 400 \
-  --solver-null-perms 200 \
+  --solver-null-scheme fixed_trait_clade \
+  --solver-null-binning matched \
+  --solver-reps-per-bin 10 \
+  --solver-null-perms 1000 \
+  --solver-null-min-pool 1000 \
   --out-prefix calibrated
 
 # 4. QQ plots
@@ -75,7 +80,9 @@ pixi run python -m orthoglmm.qq_plots \
 
 ### Calibration is mandatory
 
-Raw p-values from the solver show genomic inflation (lambda_GC >> 1) and are not valid for inference. The solver-permutation calibration corrects this by re-running the solver on permuted phenotypes and fitting an isotonic map from null z-scores to calibrated p-values. Always pass `--calibration-backend solver_permutation` explicitly.
+Raw p-values from the solver show genomic inflation (lambda_GC >> 1) and are not valid for inference. The solver-permutation calibration corrects this by re-running the solver on matched null inputs and fitting an empirical map from null z-scores to calibrated p-values. Always pass `--calibration-backend solver_permutation` explicitly.
+
+For highly structured binary traits, use `--solver-null-scheme fixed_trait_clade --solver-null-binning matched` and calibrate presence/absence and copy-number separately. This keeps the phenotype fixed and clade-shuffles orthogroup predictors. Final production runs for whole-genome transitions should target about 10,000 nulls per populated bin; lower-depth runs are useful diagnostics but can saturate tail metrics at the empirical p-value floor.
 
 ### Auto-rho for strong phylogeny
 

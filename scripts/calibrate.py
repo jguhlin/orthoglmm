@@ -53,6 +53,20 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     return out
 
 
+def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
+    """Rank calibrated hits with deterministic tie-breaking at empirical floors."""
+    ranked = df.copy()
+    ranked["_rank_p_calibrated"] = pd.to_numeric(ranked["p_val_calibrated"], errors="coerce")
+    z_values = ranked["z_score"] if "z_score" in ranked.columns else pd.Series(np.nan, index=ranked.index)
+    ranked["_rank_abs_z"] = pd.to_numeric(z_values, errors="coerce").abs()
+    ranked = ranked.sort_values(
+        ["_rank_p_calibrated", "_rank_abs_z", "orthogroup_id", "test_mode"],
+        ascending=[True, False, True, True],
+        na_position="last",
+    )
+    return ranked.drop(columns=["_rank_p_calibrated", "_rank_abs_z"]).head(int(top_n))
+
+
 def uniform_ks(pvals: np.ndarray | pd.Series) -> dict[str, float | int]:
     """Kolmogorov-Smirnov distance from Uniform(0, 1) for QQ diagnostics."""
     p = np.asarray(pvals, dtype=float)
@@ -69,17 +83,12 @@ def uniform_ks(pvals: np.ndarray | pd.Series) -> dict[str, float | int]:
 
 
 def lambda_gc_tail90_from_chi2(chi2_vals: np.ndarray | pd.Series) -> float:
-    """Tail inflation using the median of the largest 10% chi-square values."""
+    """Tail inflation using the 90th percentile of chi-square values."""
     chi = np.asarray(chi2_vals, dtype=float)
     chi = chi[np.isfinite(chi)]
     if chi.size == 0:
         return float("nan")
-    threshold = np.quantile(chi, 0.9)
-    tail = chi[chi >= threshold]
-    if tail.size == 0:
-        return float("nan")
-    expected_tail_median = float(sps.chi2.ppf(0.95, 1))
-    return float(np.nanmedian(tail) / expected_tail_median)
+    return float(np.nanquantile(chi, 0.9) / sps.chi2.ppf(0.9, 1))
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
@@ -198,6 +207,19 @@ def _permute_within_blocks(values: np.ndarray, blocks: list[np.ndarray], rng: np
     return out
 
 
+def _clade_permutation_indices(
+    n_items: int,
+    blocks: list[np.ndarray],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    perm_idx = np.arange(int(n_items), dtype=int)
+    for block in blocks:
+        block = np.asarray(block, dtype=int)
+        if block.size > 1:
+            perm_idx[block] = rng.permutation(perm_idx[block])
+    return perm_idx
+
+
 def _resolve_solver_null_scheme(scheme: str, phenotype: np.ndarray) -> str:
     scheme = str(scheme).strip().lower()
     if scheme == "phylo_matched":
@@ -212,6 +234,10 @@ def _resolve_solver_null_binning(binning: str, resolved_scheme: str) -> str:
     if resolved_scheme in {"liability", "rank_match"}:
         return "matched"
     return "global"
+
+
+def _is_response_null_scheme(resolved_scheme: str) -> bool:
+    return resolved_scheme == "fixed_trait_clade"
 
 
 def _generate_solver_null_batch(
@@ -249,6 +275,27 @@ def _generate_solver_null_batch(
             rng,
         )
     raise ValueError(f"Unsupported solver null scheme: {resolved_scheme}")
+
+
+def _generate_solver_response_permutation_indices(
+    *,
+    n_species: int,
+    resolved_scheme: str,
+    n_null: int,
+    clade_blocks: list[np.ndarray] | None,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    if not _is_response_null_scheme(resolved_scheme):
+        return None
+    if n_null <= 0:
+        return np.empty((0, int(n_species)), dtype=int)
+    if resolved_scheme == "fixed_trait_clade":
+        if clade_blocks is None:
+            raise ValueError("--species-tree is required for --solver-null-scheme fixed_trait_clade")
+        return np.vstack(
+            [_clade_permutation_indices(n_species, clade_blocks, rng) for _ in range(n_null)]
+        ).astype(int)
+    raise ValueError(f"Unsupported solver response null scheme: {resolved_scheme}")
 
 
 def _presence_bin_id(prevalence: float, n_bins: int) -> str:
@@ -336,21 +383,73 @@ def _build_solver_bin_metadata(
     return mode_meta, bin_payload
 
 
+def _attach_solver_raw_p_metadata(
+    mode_meta: dict[str, dict[str, dict]],
+    df: pd.DataFrame,
+) -> None:
+    p_col = None
+    for candidate in ("p_value_raw", "wald_p", "p_value", "p_val"):
+        if candidate in df.columns:
+            p_col = candidate
+            break
+    if p_col is None or "orthogroup_id" not in df.columns:
+        return
+
+    mode_alias = {
+        "presence": "presence_absence",
+        "presence_absence": "presence_absence",
+        "copy": "copy_number",
+        "copynumber": "copy_number",
+        "copy_number": "copy_number",
+    }
+    tmp = df.copy()
+    tmp["_solver_mode"] = tmp.get("test_mode", pd.Series("presence_absence", index=tmp.index)).map(
+        lambda x: mode_alias.get(str(x), str(x))
+    )
+    tmp["_solver_raw_p"] = pd.to_numeric(tmp[p_col], errors="coerce")
+    grouped = tmp.groupby(["_solver_mode", tmp["orthogroup_id"].astype(str)])["_solver_raw_p"].min()
+    for (mode_name, og_id), raw_p in grouped.items():
+        meta = mode_meta.get(str(mode_name), {}).get(str(og_id))
+        if meta is not None:
+            meta["observed_raw_p"] = float(raw_p) if np.isfinite(raw_p) else float("nan")
+
+
 def _select_representatives_by_bin(
     mode_meta: dict[str, dict],
     *,
     n_select: int,
     reps_per_bin: int,
     seed: int,
+    min_raw_p: float = 0.0,
 ) -> dict[str, list[str]]:
     rng = np.random.default_rng(seed)
     pools: dict[str, list[str]] = {}
-    for og_id, meta in mode_meta.items():
-        if not meta.get("valid_representative", False):
-            continue
-        pools.setdefault(str(meta["bin"]), []).append(str(og_id))
-    for pool in pools.values():
-        rng.shuffle(pool)
+    threshold = max(0.0, float(min_raw_p))
+    if threshold <= 0.0:
+        for og_id, meta in mode_meta.items():
+            if not meta.get("valid_representative", False):
+                continue
+            pools.setdefault(str(meta["bin"]), []).append(str(og_id))
+        for pool in pools.values():
+            rng.shuffle(pool)
+    else:
+        neutral: dict[str, list[str]] = {}
+        fallback: dict[str, list[tuple[float, str]]] = {}
+        for og_id, meta in mode_meta.items():
+            if not meta.get("valid_representative", False):
+                continue
+            bin_id = str(meta["bin"])
+            raw_p = float(meta.get("observed_raw_p", float("nan")))
+            if np.isfinite(raw_p) and raw_p >= threshold:
+                neutral.setdefault(bin_id, []).append(str(og_id))
+            else:
+                score = raw_p if np.isfinite(raw_p) else -1.0
+                fallback.setdefault(bin_id, []).append((score, str(og_id)))
+        for bin_id in sorted(set(neutral) | set(fallback)):
+            pool = neutral.get(bin_id, [])[:]
+            rng.shuffle(pool)
+            fallback_pool = [og_id for _, og_id in sorted(fallback.get(bin_id, []), reverse=True)]
+            pools[bin_id] = pool + [og_id for og_id in fallback_pool if og_id not in set(pool)]
 
     reps_per_bin = max(1, int(reps_per_bin))
     cap = int(n_select) if int(n_select) > 0 else sum(min(len(v), reps_per_bin) for v in pools.values())
@@ -585,22 +684,37 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
     resolved_scheme = _resolve_solver_null_scheme(args.solver_null_scheme, np.asarray(prep["phenotype"], float))
     resolved_binning = _resolve_solver_null_binning(args.solver_null_binning, resolved_scheme)
     clade_blocks = None
-    if resolved_scheme == "clade":
+    if resolved_scheme in {"clade", "fixed_trait_clade"}:
         if not args.species_tree:
-            raise ValueError("--species-tree is required for --solver-null-scheme clade")
+            raise ValueError(f"--species-tree is required for --solver-null-scheme {resolved_scheme}")
         clade_blocks = derive_clade_blocks(args.species_tree, species_list, target_blocks=args.clade_blocks)
 
     null_phenotypes = None
+    null_response_permutation_indices = None
     if include_nulls:
         rng = np.random.default_rng(args.seed)
-        null_phenotypes = _generate_solver_null_batch(
-            prep=prep,
-            resolved_scheme=resolved_scheme,
-            n_null=args.solver_null_perms,
-            lam_hat=float(lam_hat),
-            clade_blocks=clade_blocks,
-            rng=rng,
-        )
+        if _is_response_null_scheme(resolved_scheme):
+            null_phenotypes = np.repeat(
+                np.asarray(prep["phenotype"], float)[None, :],
+                int(args.solver_null_perms),
+                axis=0,
+            )
+            null_response_permutation_indices = _generate_solver_response_permutation_indices(
+                n_species=len(species_list),
+                resolved_scheme=resolved_scheme,
+                n_null=args.solver_null_perms,
+                clade_blocks=clade_blocks,
+                rng=rng,
+            )
+        else:
+            null_phenotypes = _generate_solver_null_batch(
+                prep=prep,
+                resolved_scheme=resolved_scheme,
+                n_null=args.solver_null_perms,
+                lam_hat=float(lam_hat),
+                clade_blocks=clade_blocks,
+                rng=rng,
+            )
 
     state: dict[str, object] = {
         "species_list": species_list,
@@ -610,6 +724,7 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
         "resolved_scheme": resolved_scheme,
         "resolved_binning": resolved_binning,
         "null_phenotypes": null_phenotypes,
+        "null_response_permutation_indices": null_response_permutation_indices,
         "pad_length": args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"])),
     }
 
@@ -630,18 +745,21 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
             presence_bins=args.solver_presence_bins,
             copy_bins=args.solver_copy_bins,
         )
+        _attach_solver_raw_p_metadata(mode_meta, df)
         selected_by_mode: dict[str, dict[str, list[str]]] = {
             "presence_absence": _select_representatives_by_bin(
                 mode_meta["presence_absence"],
                 n_select=args.solver_null_ogs,
                 reps_per_bin=args.solver_reps_per_bin,
                 seed=args.seed,
+                min_raw_p=args.solver_representative_min_raw_p,
             ),
             "copy_number": _select_representatives_by_bin(
                 mode_meta["copy_number"],
                 n_select=args.solver_null_ogs,
                 reps_per_bin=args.solver_reps_per_bin,
                 seed=args.seed + 1,
+                min_raw_p=args.solver_representative_min_raw_p,
             ),
         }
         if not any(selected_by_mode[mode] for mode in selected_by_mode):
@@ -664,6 +782,7 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
         "solver_presence_bins": args.solver_presence_bins,
         "solver_copy_bins": args.solver_copy_bins,
         "solver_reps_per_bin": args.solver_reps_per_bin,
+        "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
         "seed": args.seed,
         "rho_blend": args.rho_blend,
         "ridge_lambda": args.ridge_lambda,
@@ -697,6 +816,7 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
     null_phenotypes = state["null_phenotypes"]
     if null_phenotypes is None:
         raise ValueError("Null phenotypes were not generated")
+    null_response_permutation_indices = state.get("null_response_permutation_indices")
     tasks: list[dict[str, object]] = []
     if state["resolved_binning"] == "global":
         for og_id in state["selected_ogs"]:
@@ -704,8 +824,29 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
             if predictors is None:
                 continue
             for perm_index, null_pheno in enumerate(null_phenotypes):
-                tasks.append({"mode": "presence_absence", "bin_id": "global", "og_id": og_id, "perm_index": perm_index, "response": predictors[0], "family": "bernoulli", "null_pheno": null_pheno})
-                tasks.append({"mode": "copy_number", "bin_id": "global", "og_id": og_id, "perm_index": perm_index, "response": predictors[1], "family": "poisson", "null_pheno": null_pheno})
+                perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                tasks.append(
+                    {
+                        "mode": "presence_absence",
+                        "bin_id": "global",
+                        "og_id": og_id,
+                        "perm_index": perm_index,
+                        "response": predictors[0] if perm_idx is None else predictors[0][perm_idx],
+                        "family": "bernoulli",
+                        "null_pheno": null_pheno,
+                    }
+                )
+                tasks.append(
+                    {
+                        "mode": "copy_number",
+                        "bin_id": "global",
+                        "og_id": og_id,
+                        "perm_index": perm_index,
+                        "response": predictors[1] if perm_idx is None else predictors[1][perm_idx],
+                        "family": "poisson",
+                        "null_pheno": null_pheno,
+                    }
+                )
         return tasks
 
     mode_family = {"presence_absence": "bernoulli", "copy_number": "poisson"}
@@ -717,13 +858,17 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
                 if predictors is None:
                     continue
                 for perm_index, null_pheno in enumerate(null_phenotypes):
+                    perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                    response = predictors[mode_response_idx[mode_name]]
+                    if perm_idx is not None:
+                        response = response[perm_idx]
                     tasks.append(
                         {
                             "mode": mode_name,
                             "bin_id": str(bin_id),
                             "og_id": og_id,
                             "perm_index": perm_index,
-                            "response": predictors[mode_response_idx[mode_name]],
+                            "response": response,
                             "family": mode_family[mode_name],
                             "null_pheno": null_pheno,
                         }
@@ -912,6 +1057,7 @@ def _apply_solver_pools_to_df(
             "solver_null_ogs": int(sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())),
             "solver_null_perms": args.solver_null_perms,
             "solver_reps_per_bin": args.solver_reps_per_bin,
+            "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
             "bin_edges": bin_payload.get(mode_name, {}),
             "bins": {
                 bin_id: {
@@ -922,7 +1068,9 @@ def _apply_solver_pools_to_df(
             },
             "global_fallback_rows": int(fallback_count),
             "unavailable_rows": int(unavailable_count),
-            "min_p_resolution": float(1.0 / (1.0 + max(global_pool.size, 0))),
+            "min_p_resolution": float(
+                1.0 / (1.0 + max([len(vals) for vals in bin_pools.get(mode_name, {}).values()] or [0]))
+            ),
         }
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
         out_df.loc[sub.index, "calibration_bin"] = row_bins
@@ -955,21 +1103,36 @@ def _solver_permutation_calibration(
     resolved_binning = _resolve_solver_null_binning(args.solver_null_binning, resolved_scheme)
 
     clade_blocks = None
-    if resolved_scheme == "clade":
+    if resolved_scheme in {"clade", "fixed_trait_clade"}:
         if not args.species_tree:
-            raise ValueError("--species-tree is required for --solver-null-scheme clade")
+            raise ValueError(f"--species-tree is required for --solver-null-scheme {resolved_scheme}")
         clade_blocks = derive_clade_blocks(args.species_tree, species_list, target_blocks=args.clade_blocks)
 
     rng = np.random.default_rng(args.seed)
     pad_length = args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
-    null_phenotypes = _generate_solver_null_batch(
-        prep=prep,
-        resolved_scheme=resolved_scheme,
-        n_null=args.solver_null_perms,
-        lam_hat=float(lam_hat),
-        clade_blocks=clade_blocks,
-        rng=rng,
-    )
+    null_response_permutation_indices = None
+    if _is_response_null_scheme(resolved_scheme):
+        null_phenotypes = np.repeat(
+            np.asarray(prep["phenotype"], float)[None, :],
+            int(args.solver_null_perms),
+            axis=0,
+        )
+        null_response_permutation_indices = _generate_solver_response_permutation_indices(
+            n_species=len(species_list),
+            resolved_scheme=resolved_scheme,
+            n_null=args.solver_null_perms,
+            clade_blocks=clade_blocks,
+            rng=rng,
+        )
+    else:
+        null_phenotypes = _generate_solver_null_batch(
+            prep=prep,
+            resolved_scheme=resolved_scheme,
+            n_null=args.solver_null_perms,
+            lam_hat=float(lam_hat),
+            clade_blocks=clade_blocks,
+            rng=rng,
+        )
 
     import time as _time
     _t_start = _time.time()
@@ -1022,10 +1185,13 @@ def _solver_permutation_calibration(
             if predictors is None:
                 continue
             x_presence, x_copynumber = predictors
-            for null_pheno in null_phenotypes:
+            for perm_index, null_pheno in enumerate(null_phenotypes):
+                perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                null_presence = x_presence if perm_idx is None else x_presence[perm_idx]
+                null_copynumber = x_copynumber if perm_idx is None else x_copynumber[perm_idx]
                 for mode_name, response, family in (
-                    ("presence_absence", x_presence, "bernoulli"),
-                    ("copy_number", x_copynumber, "poisson"),
+                    ("presence_absence", null_presence, "bernoulli"),
+                    ("copy_number", null_copynumber, "poisson"),
                 ):
                     try:
                         z_val = _solve_z(response, family, null_pheno)
@@ -1088,18 +1254,21 @@ def _solver_permutation_calibration(
         presence_bins=args.solver_presence_bins,
         copy_bins=args.solver_copy_bins,
     )
+    _attach_solver_raw_p_metadata(mode_meta, df)
     selected_by_mode: dict[str, dict[str, list[str]]] = {
         "presence_absence": _select_representatives_by_bin(
             mode_meta["presence_absence"],
             n_select=args.solver_null_ogs,
             reps_per_bin=args.solver_reps_per_bin,
             seed=args.seed,
+            min_raw_p=args.solver_representative_min_raw_p,
         ),
         "copy_number": _select_representatives_by_bin(
             mode_meta["copy_number"],
             n_select=args.solver_null_ogs,
             reps_per_bin=args.solver_reps_per_bin,
             seed=args.seed + 1,
+            min_raw_p=args.solver_representative_min_raw_p,
         ),
     }
     if not any(selected_by_mode[mode] for mode in selected_by_mode):
@@ -1128,9 +1297,11 @@ def _solver_permutation_calibration(
                 if predictors is None:
                     continue
                 response = predictors[resp_idx]
-                for null_pheno in null_phenotypes:
+                for perm_index, null_pheno in enumerate(null_phenotypes):
+                    perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                    null_response = response if perm_idx is None else response[perm_idx]
                     try:
-                        z_val = _solve_z(response, family, null_pheno)
+                        z_val = _solve_z(null_response, family, null_pheno)
                         if np.isfinite(z_val):
                             pool.append(z_val)
                     except Exception:
@@ -1195,6 +1366,7 @@ def _solver_permutation_calibration(
             "solver_null_ogs": int(sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())),
             "solver_null_perms": int(null_phenotypes.shape[0]),
             "solver_reps_per_bin": args.solver_reps_per_bin,
+            "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
             "bin_edges": bin_payload.get(mode_name, {}),
             "bins": {
                 bin_id: {
@@ -1205,7 +1377,9 @@ def _solver_permutation_calibration(
             },
             "global_fallback_rows": int(fallback_count),
             "unavailable_rows": int(unavailable_count),
-            "min_p_resolution": float(1.0 / (1.0 + max(global_pool.size, 0))),
+            "min_p_resolution": float(
+                1.0 / (1.0 + max([len(vals) for vals in bin_pools.get(mode_name, {}).values()] or [0]))
+            ),
         }
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
         out_df.loc[sub.index, "calibration_bin"] = row_bins
@@ -1545,7 +1719,7 @@ def main(args: argparse.Namespace) -> None:
 
     df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
 
-    top = df.nsmallest(args.top_n, "p_val_calibrated")
+    top = rank_top_candidates(df, args.top_n)
 
     out_gw = Path(args.out_prefix + "_genome_wide_stats.csv")
     out_top = Path(args.out_prefix + "_top_candidates.csv")
@@ -1577,6 +1751,7 @@ def main(args: argparse.Namespace) -> None:
         cal_payload["solver_presence_bins"] = args.solver_presence_bins
         cal_payload["solver_copy_bins"] = args.solver_copy_bins
         cal_payload["solver_reps_per_bin"] = args.solver_reps_per_bin
+        cal_payload["solver_representative_min_raw_p"] = args.solver_representative_min_raw_p
         parquet_map = {}
     alias_map = {
         "presence": "presence",
@@ -1658,9 +1833,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--solver-null-input", action="append", default=None, help="Null z shard input/glob for --solver-null-task=apply (.parquet or .csv); may be repeated")
     p.add_argument(
         "--solver-null-scheme",
-        choices=["iid", "clade", "phylo_matched", "liability", "rank_match"],
+        choices=["iid", "clade", "fixed_trait_clade", "phylo_matched", "liability", "rank_match"],
         default="iid",
-        help="Null phenotype scheme for solver-permutation calibration",
+        help="Null scheme for solver-permutation calibration; fixed_trait_clade keeps the phenotype fixed and clade-shuffles OG responses",
     )
     p.add_argument(
         "--solver-null-binning",
@@ -1672,6 +1847,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--solver-presence-bins", type=int, default=20, help="Prevalence bins for matched presence/absence calibration")
     p.add_argument("--solver-copy-bins", type=int, default=3, help="Mean-count and zero-fraction bins per axis for matched copy-number calibration")
     p.add_argument("--solver-reps-per-bin", type=int, default=3, help="Maximum representative orthogroups per non-empty calibration bin")
+    p.add_argument(
+        "--solver-representative-min-raw-p",
+        type=float,
+        default=0.0,
+        help="For matched solver nulls, prefer representative OGs with raw p at or above this threshold within each bin; fallback uses highest raw p available",
+    )
     group = p.add_mutually_exclusive_group()
     group.add_argument("--gene-tree-glob", help="Glob for *_tree.txt files used to rebuild predictors for solver-permutation calibration")
     group.add_argument("--gene-tree-list", help="Text file listing gene tree paths for solver-permutation calibration")

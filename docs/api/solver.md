@@ -31,6 +31,15 @@ Arguments (abridged):
 
 Returns a dict with `beta`, `se_beta`, `z_beta`, `wald_p`, `n_eff`, `rho_used`, and convergence diagnostics.
 
+## Production mode strategy
+
+The deterministic production path is intentionally hybrid by test mode.
+
+- Presence/absence uses the Bernoulli solver path. The focal orthogroup effect uses a soft prior (`focal_ridge_lambda = 1e-4`) rather than the main covariate ridge penalty, which prevents true separated binary signals from being erased by regularization.
+- Copy-number uses rank-inverse-normal transformation (RINT) and then fits the transformed response as Gaussian. In this mode the blended kinship matrix is converted to a correlation matrix, and the Gaussian objective includes a variance clamp penalty that discourages random-effect variance blow-up on flat likelihood surfaces.
+
+These choices are part of the calibrated architecture. Changing focal penalties, RINT behavior, covariance normalization, or the Gaussian variance clamp changes the null distribution and requires rerunning empirical calibration benchmarks.
+
 ### Tiered fallback logic
 
 `solve_glmm_robust` uses four fallback tiers:

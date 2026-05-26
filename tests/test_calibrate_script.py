@@ -1,6 +1,7 @@
 import numpy as np
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,17 +14,23 @@ from orthoglmm.nulls import simulate_liability_threshold_nulls, simulate_rank_ma
 
 
 _CALIBRATE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "calibrate.py"
+_REPO_ROOT = _CALIBRATE_PATH.parents[1]
+_SUBPROCESS_ENV = os.environ.copy()
+_SUBPROCESS_ENV["PYTHONPATH"] = str(_REPO_ROOT) + os.pathsep + _SUBPROCESS_ENV.get("PYTHONPATH", "")
 _SPEC = importlib.util.spec_from_file_location("calibrate_script", _CALIBRATE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 bh_fdr = _MODULE.bh_fdr
+rank_top_candidates = _MODULE.rank_top_candidates
 uniform_ks = _MODULE.uniform_ks
 lambda_gc_tail90_from_chi2 = _MODULE.lambda_gc_tail90_from_chi2
 _build_solver_bin_metadata = _MODULE._build_solver_bin_metadata
 _calibrate_mode_from_pooled_null = _MODULE._calibrate_mode_from_pooled_null
 _mid_p_from_abs = _MODULE._mid_p_from_abs
 _select_representatives_by_bin = _MODULE._select_representatives_by_bin
+_solver_state = _MODULE._solver_state
+_solver_null_tasks = _MODULE._solver_null_tasks
 
 
 def test_bh_fdr_matches_known_example():
@@ -46,6 +53,45 @@ def test_bh_fdr_preserves_nan_and_monotone_order():
     assert np.all(np.diff(finite_out[order]) >= -1e-12)
 
 
+def test_rank_top_candidates_breaks_calibrated_p_ties_by_abs_z():
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["LOW", "HIGH", "MID"],
+            "test_mode": ["presence_absence", "presence_absence", "copy_number"],
+            "p_val_calibrated": [1e-4, 1e-4, 1e-3],
+            "z_score": [2.0, -9.0, 5.0],
+        }
+    )
+
+    out = rank_top_candidates(df, top_n=1)
+
+    assert out["orthogroup_id"].tolist() == ["HIGH"]
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    z_scores=st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0),
+        min_size=1,
+        max_size=100,
+    )
+)
+def test_rank_top_candidates_orders_empirical_floor_ties_by_abs_z(z_scores):
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": [f"OG{i:04d}" for i in range(len(z_scores))],
+            "test_mode": ["presence_absence"] * len(z_scores),
+            "p_val_calibrated": [1e-4] * len(z_scores),
+            "z_score": z_scores,
+        }
+    )
+
+    out = rank_top_candidates(df, top_n=len(df))
+
+    ranked_abs_z = out["z_score"].abs().to_numpy()
+    assert np.all(np.diff(ranked_abs_z) <= 1e-12)
+
+
 def test_uniform_ks_reports_distance_and_sample_size():
     stats = uniform_ks(np.array([0.25, 0.5, 0.75], dtype=float))
 
@@ -55,10 +101,13 @@ def test_uniform_ks_reports_distance_and_sample_size():
 
 
 def test_lambda_gc_tail90_reports_finite_positive_tail_value():
-    value = lambda_gc_tail90_from_chi2(np.array([0.1, 0.2, 1.0, 4.0, 9.0], dtype=float))
+    chi2_vals = np.array([0.1, 0.2, 1.0, 4.0, 9.0], dtype=float)
+    value = lambda_gc_tail90_from_chi2(chi2_vals)
+    expected = np.quantile(chi2_vals, 0.9) / _MODULE.sps.chi2.ppf(0.9, 1)
 
     assert np.isfinite(value)
     assert value > 0
+    np.testing.assert_allclose(value, expected, rtol=0, atol=1e-12)
 
 
 def test_liability_threshold_nulls_preserve_binary_case_count():
@@ -98,6 +147,26 @@ def test_solver_bin_metadata_and_representatives_are_seed_stable():
     assert payload["copy_number"]["n_bins"] == 2
     assert selected_a == selected_b
     assert sum(len(v) for v in selected_a.values()) <= 2
+
+
+def test_representative_selection_prefers_p_neutral_ogs_with_high_p_fallback():
+    mode_meta = {
+        "signal": {"bin": "p01", "valid_representative": True, "observed_raw_p": 1e-8},
+        "neutral": {"bin": "p01", "valid_representative": True, "observed_raw_p": 0.8},
+        "weak": {"bin": "p02", "valid_representative": True, "observed_raw_p": 0.04},
+        "less_weak": {"bin": "p02", "valid_representative": True, "observed_raw_p": 0.09},
+    }
+
+    selected = _select_representatives_by_bin(
+        mode_meta,
+        n_select=2,
+        reps_per_bin=1,
+        seed=7,
+        min_raw_p=0.1,
+    )
+
+    assert selected["p01"] == ["neutral"]
+    assert selected["p02"] == ["less_weak"]
 
 
 def test_parametric_backend_marks_output_diagnostic_only(tmp_path: Path):
@@ -143,6 +212,7 @@ def test_parametric_backend_marks_output_diagnostic_only(tmp_path: Path):
             "--out-prefix",
             str(out_prefix),
         ],
+        env=_SUBPROCESS_ENV,
         capture_output=True,
         text=True,
         check=False,
@@ -256,6 +326,7 @@ def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path
             "--out-prefix",
             str(out_prefix),
         ],
+        env=_SUBPROCESS_ENV,
         capture_output=True,
         text=True,
         check=False,
@@ -356,7 +427,13 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
         "9",
     ]
     full_prefix = tmp_path / "full"
-    proc = subprocess.run([*common, "--out-prefix", str(full_prefix)], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [*common, "--out-prefix", str(full_prefix)],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert proc.returncode == 0, proc.stderr
 
     shard0 = tmp_path / "null0.csv"
@@ -376,6 +453,7 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
                 "--out-prefix",
                 str(tmp_path / f"fit{idx}"),
             ],
+            env=_SUBPROCESS_ENV,
             capture_output=True,
             text=True,
             check=False,
@@ -394,6 +472,7 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
             "--out-prefix",
             str(apply_prefix),
         ],
+        env=_SUBPROCESS_ENV,
         capture_output=True,
         text=True,
         check=False,
@@ -404,6 +483,83 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     apply_df = pd.read_csv(tmp_path / "apply_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
     np.testing.assert_allclose(full_df["p_val_calibrated"], apply_df["p_val_calibrated"], equal_nan=True)
     assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(set(pd.read_csv(shard1)["task_index"]))
+
+
+def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(tmp_path: Path):
+    prep_path = tmp_path / "prep.npz"
+    phenotype = np.array([1.0, 1.0, 0.0, 0.0], dtype=float)
+    np.savez(
+        prep_path,
+        species_list=np.array(["A_a", "B_b", "C_c", "D_d"], dtype=str),
+        phylo_cov=np.eye(4, dtype=float),
+        phenotype=phenotype,
+        busco=np.array([]),
+        covariates=np.empty((4, 0)),
+        bridge_weights=np.ones(4, dtype=float),
+        pc_covariates=np.empty((4, 0)),
+        n_eff=np.array([4.0], dtype=float),
+    )
+    gw = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG1"],
+            "test_mode": ["presence_absence", "copy_number"],
+            "z_score": [0.2, 0.3],
+            "wald_p": [0.8, 0.7],
+        }
+    )
+    count_path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1"],
+            "A_a": [1],
+            "B_b": [0],
+            "C_c": [2],
+            "D_d": [3],
+        }
+    ).to_csv(count_path, sep="\t", index=False)
+    species_tree = tmp_path / "species.nwk"
+    species_tree.write_text("((A_a:1,B_b:1):1,(C_c:1,D_d:1):1);\n")
+
+    args = _MODULE.build_parser().parse_args(
+        [
+            "--genome-wide",
+            str(tmp_path / "unused.csv"),
+            "--prep-npz",
+            str(prep_path),
+            "--calibration-backend",
+            "solver_permutation",
+            "--count-matrix",
+            str(count_path),
+            "--solver-null-scheme",
+            "fixed_trait_clade",
+            "--solver-null-ogs",
+            "1",
+            "--solver-null-perms",
+            "4",
+            "--species-tree",
+            str(species_tree),
+            "--clade-blocks",
+            "2",
+        ]
+    )
+    prep = _MODULE._load_prep_bundle(str(prep_path))
+    state = _solver_state(gw, prep, args, include_nulls=True)
+    tasks = _solver_null_tasks(state)
+
+    assert state["resolved_scheme"] == "fixed_trait_clade"
+    assert len(tasks) == 8
+    assert all(np.array_equal(task["null_pheno"], phenotype) for task in tasks)
+
+    original_presence = np.array([1.0, 0.0, 1.0, 1.0], dtype=float)
+    original_copy = np.array([1.0, 0.0, 2.0, 3.0], dtype=float)
+    saw_changed_response = False
+    for task in tasks:
+        response = np.asarray(task["response"], dtype=float)
+        original = original_presence if task["mode"] == "presence_absence" else original_copy
+        np.testing.assert_array_equal(np.sort(response[[0, 1]]), np.sort(original[[0, 1]]))
+        np.testing.assert_array_equal(np.sort(response[[2, 3]]), np.sort(original[[2, 3]]))
+        saw_changed_response = saw_changed_response or not np.array_equal(response, original)
+    assert saw_changed_response
 
 
 def test_pooled_null_calibration_is_monotone_when_pool_is_large():

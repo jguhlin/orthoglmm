@@ -4,7 +4,7 @@ The deterministic path processes one phenotype at a time via four steps:
 
 1. **Prepare (`scripts/prepare_data.py`)** – aligns phenotypes, BUSCO, covariates, bridge weights, and phylogenetic covariance into `prep.npz` + `prep_meta.json`.
 2. **Solve (`scripts/run_ridge_solver.py` or `orthoglmm-laplace`)** – iterates over OG trees **or** rows of a gene-by-species count matrix and solves the ridge GLMM per test mode (presence vs. copy-number) producing `genome_wide_stats.*`.
-3. **Calibrate (`scripts/calibrate.py`)** – preferred current path: rerun the deterministic solver under matched null phenotypes with `--calibration-backend solver_permutation`, then fit per-mode calibrators against pooled null solver statistics.
+3. **Calibrate (`scripts/calibrate.py`)** – preferred current path: rerun the deterministic solver under matched null inputs with `--calibration-backend solver_permutation`, then fit per-mode calibrators against pooled null solver statistics.
 4. **Verify (`orthoglmm-filter-verify`)** – computes specificity/dosage metrics plus QC scores, then optional summaries via `scripts/summarize_candidates.py`.
 
 ## Prepare data (`scripts/prepare_data.py`)
@@ -30,8 +30,10 @@ Two input modes:
 - Preferred current backend: explicitly pass `--calibration-backend solver_permutation`.
 - Always pass the backend explicitly because the CLI default remains legacy `parametric` for compatibility.
 - Target draws: `--solver-null-ogs` / `--solver-null-perms` control the number of null solver reruns rather than raw phenotype-value draws.
+- Highly structured binary traits should use `--solver-null-scheme fixed_trait_clade --solver-null-binning matched`. This keeps the phenotype fixed and clade-shuffles orthogroup predictors, which is the validated scheme for singular phylogenetic transitions.
+- Final high-structure production runs should target 10,000 nulls per populated bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. Smaller smoke tests are acceptable, but `lambda90` can saturate at the empirical p-value floor.
 - Chunking: for large jobs, run `--solver-null-task fit` across a SLURM array with `--solver-null-n-chunks` / `--solver-null-chunk-index`, then run `--solver-null-task apply --solver-null-input 'null_*.parquet'` (or `.csv`) to emit the calibrated CSV/JSON outputs.
-- Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` is the best current operational backend, though larger null benchmarks still show presence/absence instability.
+- Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` with matched per-mode bins is the production backend.
 - Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. After reviewing QQ plots, copy the JSON to the repo root as `calibrator_zbeta.json` so `run_orthogroups.sh`, Nextflow, and `orthoglmm/concat_results.py` automatically pass `--calibration-file calibrator_zbeta.json`.
 - Use `--null-mode mix --null-mix pagel,iid` for diagnostic experiments only; production calibration should target null solver statistics.
 - `orthoglmm-calibrate` is currently the legacy null-suite builder. Use it only when you already have `NULL_*.json` files and want to build a standalone isotonic calibrator JSON.
