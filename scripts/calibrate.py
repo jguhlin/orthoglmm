@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import sys
@@ -97,6 +98,36 @@ def lambda_gc_from_z(z_vals: np.ndarray | pd.Series) -> float:
     if z.size == 0:
         return float("nan")
     return float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
+
+
+def _array_sha256(values: np.ndarray) -> str:
+    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
+    h = hashlib.sha256()
+    h.update(str(arr.shape).encode("utf-8"))
+    h.update(arr.dtype.str.encode("utf-8"))
+    h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _selected_predictor_fingerprint(
+    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    selected_ogs: list[str],
+) -> str:
+    payload = {
+        og_id: {
+            "presence": _array_sha256(predictor_map[og_id][0]),
+            "copy_number": _array_sha256(predictor_map[og_id][1]),
+        }
+        for og_id in sorted(set(selected_ogs))
+        if og_id in predictor_map
+    }
+    return hash_jsonable(payload)
+
+
+def _clade_blocks_payload(clade_blocks: list[np.ndarray] | None) -> list[list[int]] | None:
+    if clade_blocks is None:
+        return None
+    return [list(map(int, np.asarray(block, dtype=int).tolist())) for block in clade_blocks]
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
@@ -778,8 +809,18 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
     else:
         raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
 
+    if resolved_binning == "global":
+        selected_for_hash = list(state.get("selected_ogs", []))
+    else:
+        selected_for_hash = [
+            og_id
+            for by_bin in state.get("selected_by_mode", {}).values()
+            for og_ids in by_bin.values()
+            for og_id in og_ids
+        ]
+
     settings_payload = {
-        "version": 1,
+        "version": 2,
         "calibration_backend": "solver_permutation",
         "resolved_scheme": resolved_scheme,
         "requested_scheme": args.solver_null_scheme,
@@ -791,12 +832,18 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
         "solver_copy_bins": args.solver_copy_bins,
         "solver_reps_per_bin": args.solver_reps_per_bin,
         "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
+        "clade_blocks": _clade_blocks_payload(clade_blocks),
+        "clade_blocks_target": args.clade_blocks,
         "seed": args.seed,
         "rho_blend": args.rho_blend,
         "ridge_lambda": args.ridge_lambda,
         "neff_threshold": args.neff_threshold,
+        "pad_length": state["pad_length"],
+        "bridge_scale": args.bridge_scale,
+        "bridge_r2_disable": args.bridge_r2_disable,
         "selected_ogs": state.get("selected_ogs"),
         "selected_by_mode": state.get("selected_by_mode"),
+        "selected_predictor_fingerprint": _selected_predictor_fingerprint(predictor_map, selected_for_hash),
     }
     state["settings_payload"] = settings_payload
     state["settings_hash"] = hash_jsonable(settings_payload)

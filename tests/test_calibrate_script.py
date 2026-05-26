@@ -119,6 +119,22 @@ def test_lambda_gc_from_z_ignores_non_finite_values():
     assert np.isnan(lambda_gc_from_z(np.array([np.nan, np.inf], dtype=float)))
 
 
+def test_selected_predictor_fingerprint_changes_when_values_change():
+    predictor_map = {
+        "OG1": (np.array([1.0, 0.0]), np.array([2.0, 0.0])),
+        "OG2": (np.array([0.0, 1.0]), np.array([0.0, 3.0])),
+    }
+    changed = {
+        "OG1": (np.array([1.0, 0.0]), np.array([2.0, 1.0])),
+        "OG2": predictor_map["OG2"],
+    }
+
+    original_hash = _MODULE._selected_predictor_fingerprint(predictor_map, ["OG1", "OG2"])
+    changed_hash = _MODULE._selected_predictor_fingerprint(changed, ["OG1", "OG2"])
+
+    assert original_hash != changed_hash
+
+
 def test_liability_threshold_nulls_preserve_binary_case_count():
     observed = np.array([1, 0, 0, 1, 0], dtype=float)
     sims = simulate_liability_threshold_nulls(observed, np.eye(5), 0.5, 8, np.random.default_rng(3))

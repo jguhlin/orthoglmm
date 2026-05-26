@@ -121,7 +121,7 @@ def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
         cmd += ["--gene-tree-list", args.gene_tree_list]
     else:
         cmd += ["--gene-tree-glob", args.gene_tree_glob]
-    if args.species_tree and args.solver_null_scheme == "clade":
+    if args.species_tree and args.solver_null_scheme in {"clade", "fixed_trait_clade"}:
         cmd += ["--species-tree", args.species_tree]
     _run(cmd, f"[{trait}] Step 3/4: Calibrate (solver-permutation)")
 
@@ -213,8 +213,8 @@ Examples:
                      help="Number of orthogroups for null pool (default: 400)")
     cal.add_argument("--solver-null-perms", type=int, default=200,
                      help="Permutations per null orthogroup (default: 200)")
-    cal.add_argument("--solver-null-scheme", choices=["iid", "clade", "phylo_matched", "liability", "rank_match"], default="phylo_matched",
-                     help="Null phenotype scheme (default: phylo_matched; clade requires --species-tree)")
+    cal.add_argument("--solver-null-scheme", choices=["iid", "clade", "fixed_trait_clade", "phylo_matched", "liability", "rank_match"], default="phylo_matched",
+                     help="Solver null scheme (default: phylo_matched; clade/fixed_trait_clade require --species-tree)")
     cal.add_argument("--solver-null-binning", choices=["auto", "global", "matched"], default="matched",
                      help="Null pooling strategy (default: matched)")
     cal.add_argument("--solver-null-min-pool", type=int, default=10,
@@ -238,8 +238,8 @@ Examples:
     args = p.parse_args()
 
     # Validation
-    if args.solver_null_scheme == "clade" and not args.species_tree:
-        p.error("--species-tree is required when using --solver-null-scheme clade")
+    if args.solver_null_scheme in {"clade", "fixed_trait_clade"} and not args.species_tree:
+        p.error(f"--species-tree is required when using --solver-null-scheme {args.solver_null_scheme}")
 
     print(f"OrthoGLMM Pipeline")
     print(f"  Phenotypes: {', '.join(args.phenotype_columns)}")
