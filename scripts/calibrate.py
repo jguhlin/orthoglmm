@@ -91,6 +91,14 @@ def lambda_gc_tail90_from_chi2(chi2_vals: np.ndarray | pd.Series) -> float:
     return float(np.nanquantile(chi, 0.9) / sps.chi2.ppf(0.9, 1))
 
 
+def lambda_gc_from_z(z_vals: np.ndarray | pd.Series) -> float:
+    z = np.asarray(z_vals, dtype=float)
+    z = z[np.isfinite(z)]
+    if z.size == 0:
+        return float("nan")
+    return float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
+
+
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
     p = np.asarray(pvals, dtype=float)
     p = p[np.isfinite(p)]
@@ -981,7 +989,7 @@ def _apply_solver_pools_to_df(
     if state["resolved_binning"] == "global":
         for mode_name, sub in out_df.groupby("test_mode"):
             obs_z = sub["z_score"].to_numpy(dtype=float)
-            lambda_gc = float(np.median(obs_z ** 2) / _CHI2_MEDIAN_1DF)
+            lambda_gc = lambda_gc_from_z(obs_z)
             lambda_raw_map[mode_name] = lambda_gc
             null_pool = np.asarray(bin_pools.get(mode_name, {}).get("global", []), dtype=float)
             p_cal, payload = _calibrate_mode_from_pooled_null(obs_z, null_pool, min_pool=args.solver_null_min_pool)
@@ -1014,7 +1022,7 @@ def _apply_solver_pools_to_df(
     selected_by_mode = state["selected_by_mode"]
     for mode_name, sub in out_df.groupby("test_mode"):
         obs_z = sub["z_score"].to_numpy(dtype=float)
-        lambda_gc = float(np.median(obs_z ** 2) / _CHI2_MEDIAN_1DF)
+        lambda_gc = lambda_gc_from_z(obs_z)
         lambda_raw_map[mode_name] = lambda_gc
         p_cal = np.full(obs_z.shape, np.nan, dtype=float)
         row_bins: list[str] = []
@@ -1212,7 +1220,7 @@ def _solver_permutation_calibration(
 
         for mode_name, sub in out_df.groupby("test_mode"):
             obs_z = sub["z_score"].to_numpy(dtype=float)
-            lambda_gc = float(np.median(obs_z ** 2) / _CHI2_MEDIAN_1DF)
+            lambda_gc = lambda_gc_from_z(obs_z)
             lambda_raw_map[mode_name] = lambda_gc
             null_pool = np.asarray(pooled_nulls.get(mode_name, []), dtype=float)
             p_cal, payload = _calibrate_mode_from_pooled_null(
@@ -1319,7 +1327,7 @@ def _solver_permutation_calibration(
 
     for mode_name, sub in out_df.groupby("test_mode"):
         obs_z = sub["z_score"].to_numpy(dtype=float)
-        lambda_gc = float(np.median(obs_z ** 2) / _CHI2_MEDIAN_1DF)
+        lambda_gc = lambda_gc_from_z(obs_z)
         lambda_raw_map[mode_name] = lambda_gc
         p_cal = np.full(obs_z.shape, np.nan, dtype=float)
         row_bins: list[str] = []
@@ -1573,7 +1581,7 @@ def _parametric_calibration(
             }
 
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-        lambda_gc = float(np.median(obs_z ** 2) / _CHI2_MEDIAN_1DF)
+        lambda_gc = lambda_gc_from_z(obs_z)
         payload["lambda_gc"] = lambda_gc
         payload["lambda_gc_raw"] = lambda_gc
         p_clipped = np.clip(p_cal, 1e-300, 1.0)

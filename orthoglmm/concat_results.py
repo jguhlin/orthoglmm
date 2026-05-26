@@ -321,14 +321,15 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def lambda_gc(df: pd.DataFrame) -> pd.DataFrame:
-    # Compute genomic control lambda: median(chi2) / 0.456 for 1 df, by test
+    # Compute genomic control lambda: median(chi2) / chi2_median_1df, by test.
     rows = []
     for test, sub in df.groupby("test"):
-        z2 = (sub["z"].dropna() ** 2).values
-        if z2.size == 0:
+        z = pd.to_numeric(sub["z"], errors="coerce").to_numpy(dtype=float)
+        z = z[np.isfinite(z)]
+        if z.size == 0:
             lam = np.nan
         else:
-            lam = np.median(z2) / _CHI2_MEDIAN_1DF
+            lam = np.median(z ** 2) / _CHI2_MEDIAN_1DF
         rows.append({"test": test, "lambda_gc": lam, "n": int(sub.shape[0])})
     return pd.DataFrame(rows)
 

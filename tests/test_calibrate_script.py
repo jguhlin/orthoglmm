@@ -25,6 +25,7 @@ bh_fdr = _MODULE.bh_fdr
 rank_top_candidates = _MODULE.rank_top_candidates
 uniform_ks = _MODULE.uniform_ks
 lambda_gc_tail90_from_chi2 = _MODULE.lambda_gc_tail90_from_chi2
+lambda_gc_from_z = _MODULE.lambda_gc_from_z
 _build_solver_bin_metadata = _MODULE._build_solver_bin_metadata
 _calibrate_mode_from_pooled_null = _MODULE._calibrate_mode_from_pooled_null
 _mid_p_from_abs = _MODULE._mid_p_from_abs
@@ -108,6 +109,14 @@ def test_lambda_gc_tail90_reports_finite_positive_tail_value():
     assert np.isfinite(value)
     assert value > 0
     np.testing.assert_allclose(value, expected, rtol=0, atol=1e-12)
+
+
+def test_lambda_gc_from_z_ignores_non_finite_values():
+    z = np.array([1.0, np.nan, 2.0, np.inf], dtype=float)
+    expected = np.median(np.array([1.0, 4.0])) / _MODULE._CHI2_MEDIAN_1DF
+
+    np.testing.assert_allclose(lambda_gc_from_z(z), expected, rtol=0, atol=1e-12)
+    assert np.isnan(lambda_gc_from_z(np.array([np.nan, np.inf], dtype=float)))
 
 
 def test_liability_threshold_nulls_preserve_binary_case_count():

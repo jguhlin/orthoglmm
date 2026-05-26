@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm.concat_results import add_inference_stats, lambda_gc
+from orthoglmm.concat_results import _CHI2_MEDIAN_1DF, add_inference_stats, lambda_gc
 
 
 @settings(max_examples=120, deadline=None)
@@ -37,6 +37,14 @@ def test_lambda_gc_matches_known_identity(data):
     lam = float(out["lambda_gc"].iloc[0])
     assert np.isfinite(lam)
     assert lam > 0
+
+
+def test_lambda_gc_ignores_non_numeric_z_values():
+    df = pd.DataFrame({"test": ["x", "x", "x"], "z": ["1.0", "bad", "2.0"]})
+    out = lambda_gc(df)
+    expected = np.median(np.array([1.0, 4.0])) / _CHI2_MEDIAN_1DF
+
+    np.testing.assert_allclose(float(out["lambda_gc"].iloc[0]), expected, rtol=0, atol=1e-6)
 
 
 @settings(max_examples=120, deadline=None)
