@@ -54,6 +54,17 @@ def test_bh_fdr_preserves_nan_and_monotone_order():
     assert np.all(np.diff(finite_out[order]) >= -1e-12)
 
 
+def test_bh_fdr_marks_out_of_range_p_values_invalid():
+    p = np.array([-0.1, 0.01, 0.5, 1.2, np.nan], dtype=float)
+    out = bh_fdr(p)
+    expected_valid = multipletests(np.array([0.01, 0.5], dtype=float), method="fdr_bh")[1]
+
+    assert np.isnan(out[0])
+    assert np.isnan(out[3])
+    assert np.isnan(out[4])
+    np.testing.assert_allclose(out[[1, 2]], expected_valid, rtol=0, atol=1e-12)
+
+
 def test_rank_top_candidates_breaks_calibrated_p_ties_by_abs_z():
     df = pd.DataFrame(
         {
@@ -635,7 +646,7 @@ def test_bh_fdr_matches_statsmodels_on_finite_inputs(pvals):
 def test_bh_fdr_preserves_nan_mask_and_matches_statsmodels_on_finite_subset(pvals):
     p = np.array(pvals, dtype=float)
     out = bh_fdr(p)
-    valid = np.isfinite(p)
+    valid = np.isfinite(p) & (p >= 0.0) & (p <= 1.0)
 
     assert np.array_equal(np.isnan(out), ~valid)
     if np.any(valid):

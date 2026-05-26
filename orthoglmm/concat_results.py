@@ -224,6 +224,8 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         df["pval"] = pd.to_numeric(df["wald_p"], errors="coerce")
     elif p_ci is not None:
         df["pval"] = p_ci
+    elif "pval" in df.columns:
+        df["pval"] = pd.to_numeric(df["pval"], errors="coerce")
     else:
         df["pval"] = np.nan
 
@@ -240,32 +242,49 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
             df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (np.log(np.e) / np.log(10)) * (z_for_abf ** 2 * (1 - r))
         except Exception:
             pass
+    def _valid_p_mask(pvals: np.ndarray) -> np.ndarray:
+        return np.isfinite(pvals) & (pvals >= 0.0) & (pvals <= 1.0)
+
+    def _bh_qvals(pvals: np.ndarray) -> np.ndarray:
+        p = np.asarray(pvals, dtype=float)
+        out = np.full(p.shape, np.nan, dtype=float)
+        valid = _valid_p_mask(p)
+        if not np.any(valid):
+            return out
+        ranked_input = p[valid]
+        order = np.argsort(ranked_input)
+        ranked = ranked_input[order]
+        n = len(ranked)
+        adj = ranked * n / (np.arange(1, n + 1))
+        adj = np.minimum.accumulate(adj[::-1])[::-1]
+        valid_out = np.empty_like(adj)
+        valid_out[order] = np.clip(adj, 0, 1)
+        out[valid] = valid_out
+        return out
+
     # Benjamini-Hochberg FDR per test type
     for test_name, sub in df.groupby("test"):
         idx = sub.index
         pvals = pd.to_numeric(sub["pval"], errors="coerce").values
-        order = np.argsort(pvals)
-        ranked = pvals[order]
-        n = len(ranked)
-        adj = ranked * n / (np.arange(1, n + 1))
-        adj = np.minimum.accumulate(adj[::-1])[::-1]
-        fdr = np.empty_like(adj)
-        fdr[order] = np.clip(adj, 0, 1)
-        df.loc[idx, "fdr"] = fdr
+        df.loc[idx, "fdr"] = _bh_qvals(pvals)
 
     # Helper: simple Storey q-values (pi0 via lambda=0.5) per group
     def _storey_qvals(pvals: np.ndarray, lam: float = 0.5) -> np.ndarray:
         p = np.asarray(pvals, dtype=float)
-        m = p.size
-        if m == 0:
-            return p
-        pi0 = min(1.0, max(0.0, float(np.mean(p > lam) / (1.0 - lam))))
-        order = np.argsort(p)
-        ranked = p[order]
+        out = np.full(p.shape, np.nan, dtype=float)
+        valid = _valid_p_mask(p)
+        if not np.any(valid):
+            return out
+        valid_p = p[valid]
+        m = valid_p.size
+        pi0 = min(1.0, max(0.0, float(np.mean(valid_p > lam) / (1.0 - lam))))
+        order = np.argsort(valid_p)
+        ranked = valid_p[order]
         q = pi0 * ranked * m / (np.arange(1, m + 1))
         q = np.minimum.accumulate(q[::-1])[::-1]
-        out = np.empty_like(q)
-        out[order] = np.clip(q, 0, 1)
+        valid_out = np.empty_like(q)
+        valid_out[order] = np.clip(q, 0, 1)
+        out[valid] = valid_out
         return out
 
     # Bayesian tail probability FDR (if available)
@@ -273,17 +292,9 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["bayes_p"], errors="coerce").values
-            if np.all(np.isnan(pvals)):
+            if not np.any(_valid_p_mask(pvals)):
                 continue
-            pvals = np.where(np.isnan(pvals), 1.0, pvals)
-            order = np.argsort(pvals)
-            ranked = pvals[order]
-            n = len(ranked)
-            adj = ranked * n / (np.arange(1, n + 1))
-            adj = np.minimum.accumulate(adj[::-1])[::-1]
-            fdrb = np.empty_like(adj)
-            fdrb[order] = np.clip(adj, 0, 1)
-            df.loc[idx, "fdr_bayes"] = fdrb
+            df.loc[idx, "fdr_bayes"] = _bh_qvals(pvals)
             # Storey q-values on bayes_p
             df.loc[idx, "q_bayes_storey"] = _storey_qvals(pvals)
 
@@ -292,17 +303,9 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
-            if np.all(np.isnan(pvals)):
+            if not np.any(_valid_p_mask(pvals)):
                 continue
-            pvals = np.where(np.isnan(pvals), 1.0, pvals)
-            order = np.argsort(pvals)
-            ranked = pvals[order]
-            n = len(ranked)
-            adj = ranked * n / (np.arange(1, n + 1))
-            adj = np.minimum.accumulate(adj[::-1])[::-1]
-            fdrb = np.empty_like(adj)
-            fdrb[order] = np.clip(adj, 0, 1)
-            df.loc[idx, "iso_fdr_bh"] = fdrb
+            df.loc[idx, "iso_fdr_bh"] = _bh_qvals(pvals)
             df.loc[idx, "iso_q_storey"] = _storey_qvals(pvals)
 
     # If we have rank_two_sided, also compute BH-FDR on that
@@ -310,17 +313,9 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         for test_name, sub in df.groupby("test"):
             idx = sub.index
             pvals = pd.to_numeric(sub["rank_two_sided"], errors="coerce").values
-            if np.all(np.isnan(pvals)):
+            if not np.any(_valid_p_mask(pvals)):
                 continue
-            pvals = np.where(np.isnan(pvals), 1.0, pvals)
-            order = np.argsort(pvals)
-            ranked = pvals[order]
-            n = len(ranked)
-            adj = ranked * n / (np.arange(1, n + 1))
-            adj = np.minimum.accumulate(adj[::-1])[::-1]
-            fdrb = np.empty_like(adj)
-            fdrb[order] = np.clip(adj, 0, 1)
-            df.loc[idx, "fdr_rank"] = fdrb
+            df.loc[idx, "fdr_rank"] = _bh_qvals(pvals)
             df.loc[idx, "q_rank_storey"] = _storey_qvals(pvals)
     return df
 

@@ -37,7 +37,7 @@ from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust, find_opt
 def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     p = np.asarray(pvals, dtype=float)
     out = np.full(p.shape, np.nan, dtype=float)
-    valid = np.isfinite(p)
+    valid = np.isfinite(p) & (p >= 0.0) & (p <= 1.0)
     if not np.any(valid):
         return out
 

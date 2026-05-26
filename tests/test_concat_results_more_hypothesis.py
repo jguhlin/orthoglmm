@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 from hypothesis import given, settings, strategies as st
+from statsmodels.stats.multitest import multipletests
 
 from orthoglmm.concat_results import _CHI2_MEDIAN_1DF, _finite_numeric_array, add_inference_stats, lambda_gc
 
@@ -51,6 +52,39 @@ def test_finite_numeric_array_drops_bad_node_z_values():
     values = pd.Series(["1.5", "bad", np.nan, np.inf, "-2.5"])
 
     np.testing.assert_allclose(_finite_numeric_array(values), np.array([1.5, -2.5]), rtol=0, atol=1e-12)
+
+
+def test_add_inference_stats_preserves_existing_pval_column():
+    p = np.array([0.01, 0.20, 0.03], dtype=float)
+    df = pd.DataFrame({"test": ["A"] * 3, "pval": p, "z": np.zeros(3, dtype=float)})
+
+    out = add_inference_stats(df)
+
+    np.testing.assert_allclose(out["pval"].to_numpy(dtype=float), p, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(out["fdr"].to_numpy(dtype=float), multipletests(p, method="fdr_bh")[1], rtol=0, atol=1e-12)
+
+
+def test_add_inference_stats_marks_out_of_range_p_values_invalid():
+    df = pd.DataFrame(
+        {
+            "test": ["A"] * 5,
+            "pval": [-0.1, 0.01, 0.5, 1.2, np.nan],
+            "bayes_p": [-0.1, 0.01, 0.5, 1.2, np.nan],
+            "p_calibrated_iso": [-0.1, 0.01, 0.5, 1.2, np.nan],
+            "rank_two_sided": [-0.1, 0.01, 0.5, 1.2, np.nan],
+            "z": np.zeros(5, dtype=float),
+        }
+    )
+    expected = multipletests(np.array([0.01, 0.5], dtype=float), method="fdr_bh")[1]
+
+    out = add_inference_stats(df)
+
+    for col in ["fdr", "fdr_bayes", "iso_fdr_bh", "fdr_rank", "q_bayes_storey", "iso_q_storey", "q_rank_storey"]:
+        assert np.isnan(out[col].iloc[0])
+        assert np.isnan(out[col].iloc[3])
+        assert np.isnan(out[col].iloc[4])
+    actual_fdr = out[["fdr", "fdr_bayes", "iso_fdr_bh", "fdr_rank"]].iloc[[1, 2]].to_numpy(dtype=float)
+    np.testing.assert_allclose(actual_fdr, np.tile(expected[:, None], 4), rtol=0, atol=1e-12)
 
 
 @settings(max_examples=120, deadline=None)
