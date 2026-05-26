@@ -31,6 +31,12 @@ def test_lambda_gc_computes_and_handles_nan():
     assert lam is not None and np.isfinite(lam)
 
 
+def test_lambda_gc_accepts_exact_one_as_zero_chi_square():
+    lam = qp._lambda_gc_from_p(np.array([1.0]))
+
+    assert lam == 0.0
+
+
 def test_qq_qc_suffix_includes_tail_lambda_and_ks_d():
     p = np.array([0.01, 0.05, 0.2, 0.5, 0.9])
     suffix = qp._qc_suffix_from_p(p)

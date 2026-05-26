@@ -206,11 +206,11 @@ def test_qq_data_monotone_and_length(values):
 def test_lambda_gc_from_p_handles_invalid(values):
     arr = np.array(values, dtype=float)
     p = arr[np.isfinite(arr)]
-    p = p[(p > 0) & (p < 1)]
+    p = p[(p > 0) & (p <= 1)]
     lam = _lambda_gc_from_p(arr)
     if p.size == 0:
         assert lam is None
     else:
         assert lam is not None
         assert np.isfinite(lam)
-        assert lam > 0
+        assert lam >= 0
