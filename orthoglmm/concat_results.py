@@ -633,7 +633,7 @@ def main():
                 if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
                     z = nodes_df["clade_z_beta"].dropna().astype(float).values
                 if z is not None and z.size > 0:
-                    lam_nodes = float(np.median(z ** 2) / 0.456)
+                    lam_nodes = float(np.median(z ** 2) / _CHI2_MEDIAN_1DF)
                     extra = pd.DataFrame([{ "test": "node_tests", "lambda_gc": lam_nodes, "n": int(len(z)) }])
                     pd.concat([lambda_df, extra], ignore_index=True).to_csv(args.metrics_csv, index=False)
         except Exception:

@@ -1,9 +1,12 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_pipeline_matrix_mode_runs_without_tree_or_nodes(tmp_path: Path):
@@ -51,7 +54,9 @@ def test_pipeline_matrix_mode_runs_without_tree_or_nodes(tmp_path: Path):
         "--output_file",
         str(out_json),
     ]
-    proc = subprocess.run(cmd, cwd=str(Path.cwd()), capture_output=True, text=True, check=False)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert out_json.exists()
 

@@ -36,6 +36,24 @@ except ImportError:
     DATING_AVAILABLE = False
 
 
+def rank_verified_candidates(df: pd.DataFrame) -> pd.DataFrame:
+    """Rank candidates with stable tie-breaking at calibrated p-value floors."""
+    out = df.copy()
+    if "p_val_calibrated" in out.columns:
+        out["_rank_p_calibrated"] = pd.to_numeric(out["p_val_calibrated"], errors="coerce")
+        z_values = out["z_score"] if "z_score" in out.columns else pd.Series(np.nan, index=out.index)
+        out["_rank_abs_z"] = pd.to_numeric(z_values, errors="coerce").abs()
+        out = out.sort_values(
+            ["_rank_p_calibrated", "_rank_abs_z", "orthogroup_id"],
+            ascending=[True, False, True],
+            na_position="last",
+        )
+        return out.drop(columns=["_rank_p_calibrated", "_rank_abs_z"]).reset_index(drop=True)
+    if "z_score" in out.columns:
+        return out.sort_values("z_score", ascending=False, key=lambda s: np.abs(s)).reset_index(drop=True)
+    return out.reset_index(drop=True)
+
+
 def _load_tree(path: str) -> "Tree":
     if Tree is None:
         raise RuntimeError("ete3 is required for convergence counting; install ete3")
@@ -522,10 +540,7 @@ def main(args: argparse.Namespace) -> None:
 
     out_df = pd.DataFrame(out_rows)
     # assign rank based on calibrated p if available else z_score magnitude
-    if "p_val_calibrated" in out_df.columns:
-        out_df = out_df.sort_values("p_val_calibrated", ascending=True).reset_index(drop=True)
-    elif "z_score" in out_df.columns:
-        out_df = out_df.sort_values("z_score", ascending=False, key=lambda s: np.abs(s)).reset_index(drop=True)
+    out_df = rank_verified_candidates(out_df)
     out_df.insert(0, "rank", np.arange(1, len(out_df) + 1))
     try:
         out_df["module_id"] = assign_modules(hits, presence_lookup)

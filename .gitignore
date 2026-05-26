@@ -161,6 +161,7 @@ venv.bak/
 dmypy.json
 
 # Project artifacts
+LAST_CONVO.md
 run_stuff/
 logs/
 null_suite/

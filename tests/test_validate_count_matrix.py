@@ -1,6 +1,9 @@
 from pathlib import Path
+import os
 import subprocess
 import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_validate_count_matrix_basic(tmp_path: Path):
@@ -25,9 +28,10 @@ def test_validate_count_matrix_basic(tmp_path: Path):
         "--sep",
         "\t",
     ]
-    proc = subprocess.run(cmd, cwd=str(Path.cwd()), capture_output=True, text=True, check=False)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     # Basic sanity: output mentions missing species (C_c) but still completes.
     assert "Species missing from matrix" in proc.stdout
     assert "Validation complete." in proc.stdout
-

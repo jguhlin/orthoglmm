@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover
 skip_no_numpyro = pytest.mark.skipif(
     numpyro is None, reason="NumPyro not installed; pipeline CLI exercises numpyro/JAX"
 )
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_minimal_inputs(tmp: Path):
@@ -33,9 +34,12 @@ def write_minimal_inputs(tmp: Path):
 
 def run_pipeline(tmp: Path, args: list[str]):
     cmd = [sys.executable, "-m", "orthoglmm.pipeline", *args]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     return subprocess.run(
         cmd,
         cwd=str(tmp),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

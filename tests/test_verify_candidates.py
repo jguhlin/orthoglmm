@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 
 _MOD_PATH = Path(__file__).resolve().parents[1] / "scripts" / "verify_candidates.py"
@@ -64,3 +65,17 @@ def test_extract_calibrator_for_mode_handles_map():
     assert entry_copy["z"] == []
 
     assert vc._extract_calibrator_for_mode(calib, "missing_mode") is None
+
+
+def test_rank_verified_candidates_breaks_calibrated_p_ties_by_abs_z():
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["LOW", "HIGH", "MID"],
+            "p_val_calibrated": [1e-4, 1e-4, 1e-3],
+            "z_score": [2.0, -9.0, 5.0],
+        }
+    )
+
+    out = vc.rank_verified_candidates(df)
+
+    assert out["orthogroup_id"].tolist() == ["HIGH", "LOW", "MID"]
