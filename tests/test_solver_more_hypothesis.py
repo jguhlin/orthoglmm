@@ -1,8 +1,12 @@
 import numpy as np
 import jax.numpy as jnp
+import pytest
+import tempfile
+from pathlib import Path
 from hypothesis import given, settings, strategies as st
 
 from orthoglmm import solver
+from orthoglmm.elastic_phylo import ElasticPhyloKernel
 
 
 @settings(max_examples=120, deadline=None)
@@ -161,3 +165,161 @@ def test_solve_ridge_fallback_gaussian_zero_x_beta_zero(data):
     assert np.isfinite(out.get("beta"))
     assert np.isfinite(out.get("se_beta"))
     assert abs(out.get("beta")) < 1e-9
+
+
+def test_solve_glmm_robust_factor_cache_preserves_repeated_results():
+    solver._PHYLO_FACTOR_CACHE.clear()
+    x = np.linspace(-1.0, 1.0, 18)
+    y = 0.2 + 0.5 * x + np.sin(x)
+    P = 0.25 * np.ones((18, 18)) + 0.75 * np.eye(18)
+
+    first = solver.solve_glmm_robust(
+        x,
+        y,
+        P,
+        family="gaussian",
+        rho_blend=0.2,
+        ridge_lambda=0.1,
+        max_iter=3,
+    )
+    cache_size_after_first = len(solver._PHYLO_FACTOR_CACHE)
+    second = solver.solve_glmm_robust(
+        x,
+        y,
+        P,
+        family="gaussian",
+        rho_blend=0.2,
+        ridge_lambda=0.1,
+        max_iter=3,
+    )
+
+    assert cache_size_after_first >= 1
+    assert len(solver._PHYLO_FACTOR_CACHE) == cache_size_after_first
+    first_z = first.get("z_beta", first.get("z_score"))
+    second_z = second.get("z_beta", second.get("z_score"))
+    assert np.isclose(first_z, second_z, equal_nan=True)
+    assert first["solver_condition"] == second["solver_condition"]
+
+
+def test_solve_glmm_robust_factor_cache_distinguishes_same_shape_covariances():
+    solver._PHYLO_FACTOR_CACHE.clear()
+    x = np.linspace(-1.0, 1.0, 10)
+    y = 0.2 + 0.5 * x
+    P1 = 0.20 * np.ones((10, 10)) + 0.80 * np.eye(10)
+    P2 = 0.45 * np.ones((10, 10)) + 0.55 * np.eye(10)
+
+    blend1, n_eff1, key1 = solver._cached_blended_covariance(P1, 0.1, "gaussian")
+    blend2, n_eff2, key2 = solver._cached_blended_covariance(P2, 0.1, "gaussian")
+    blend1_repeat, n_eff1_repeat, key1_repeat = solver._cached_blended_covariance(P1.copy(), 0.1, "gaussian")
+
+    assert key1 != key2
+    assert key1 == key1_repeat
+    assert len(solver._PHYLO_FACTOR_CACHE) == 2
+    assert not np.allclose(blend1, blend2)
+    np.testing.assert_allclose(blend1_repeat, blend1, rtol=0, atol=0)
+    np.testing.assert_allclose(n_eff1_repeat, n_eff1, rtol=0, atol=0)
+    assert np.isfinite(n_eff2)
+
+
+def test_solve_glmm_robust_uses_ridge_when_pql_dimension_exceeds_guard():
+    n = 24
+    x = np.linspace(-1.0, 1.0, n)
+    y = 0.2 + 0.5 * x
+    P = np.eye(n, dtype=float)
+    opts = solver.SolverOptions(max_pql_dim=10, ridge_lambda=0.1)
+
+    out = solver.solve_glmm_robust(
+        x,
+        y,
+        P,
+        family="gaussian",
+        rho_blend=0.0,
+        neff_threshold=0.0,
+        options=opts,
+    )
+
+    assert out["solver_condition"] == "pql_dim_guard"
+    assert out["solver_method"] == "ridge"
+    assert out["pql_dim"] > out["max_pql_dim"]
+
+
+def test_elastic_solver_raises_before_dense_hessian_when_dimension_exceeds_guard():
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
+        f.write("(A:0.1,B:0.1,C:0.1);")
+        tree_path = f.name
+
+    try:
+        kernel = ElasticPhyloKernel(tree_path)
+        x = np.linspace(-1.0, 1.0, kernel.n_nodes)
+        y = np.array([0.0, 1.0, 0.0, 1.0], dtype=float)[: kernel.n_nodes]
+        opts = solver.SolverOptions(max_pql_dim=3)
+
+        with pytest.raises(ValueError, match="Elastic solver parameter dimension"):
+            solver.fit_glmm_laplace_elastic(x, y, kernel, options=opts)
+    finally:
+        Path(tree_path).unlink(missing_ok=True)
+
+
+def test_elastic_solver_returns_solver_result_fields_on_tiny_tree():
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
+        f.write("(A:0.1,B:0.1);")
+        tree_path = f.name
+
+    try:
+        kernel = ElasticPhyloKernel(tree_path)
+        x = np.linspace(-1.0, 1.0, kernel.n_nodes)
+        y = np.array([0.0, 1.0, 0.0], dtype=float)[: kernel.n_nodes]
+        opts = solver.SolverOptions(maxiter=1, use_newton=False, max_pql_dim=64)
+
+        res = solver.fit_glmm_laplace_elastic(x, y, kernel, options=opts)
+
+        assert isinstance(res, solver.ElasticSolverResult)
+        assert np.isfinite(res.beta) or np.isnan(res.beta)
+        assert hasattr(res, "sigma_phylo")
+        assert hasattr(res, "wald_p")
+        assert len(res.branch_scalars) == kernel.n_branches
+    finally:
+        Path(tree_path).unlink(missing_ok=True)
+
+
+def test_warm_start_handles_constant_bernoulli_response():
+    warm = solver._warm_start(np.arange(6, dtype=float), np.ones(6, dtype=float), "bernoulli")
+    assert warm.shape == (2,)
+    assert np.all(np.isfinite(warm))
+    assert warm[0] > 0
+    assert abs(warm[1]) < 1e-12
+
+
+def test_warm_start_gaussian_matches_least_squares():
+    x = np.linspace(-2.0, 2.0, 9)
+    y = 1.5 - 0.75 * x
+    warm = solver._warm_start(x, y, "gaussian")
+    assert np.allclose(warm, [1.5, -0.75], atol=1e-10)
+
+
+def test_bridge_inverse_cache_reuses_covariance_factor():
+    solver._BRIDGE_INVERSE_CACHE.clear()
+    cov = 0.2 * np.ones((5, 5)) + 0.8 * np.eye(5)
+    y = np.array([0, 1, 0, 1, 0], dtype=float)
+    first = solver.get_bridge_weights(y, cov)
+    second = solver.get_bridge_weights(1.0 - y, cov)
+
+    assert len(solver._BRIDGE_INVERSE_CACHE) == 1
+    assert np.all(np.isfinite(first))
+    assert np.all(np.isfinite(second))
+
+
+def test_bridge_inverse_cache_distinguishes_same_shape_covariances():
+    solver._BRIDGE_INVERSE_CACHE.clear()
+    y = np.array([0, 1, 0, 1, 0], dtype=float)
+    cov1 = 0.2 * np.ones((5, 5)) + 0.8 * np.eye(5)
+    cov2 = 0.4 * np.ones((5, 5)) + 0.6 * np.eye(5)
+
+    w1 = solver.get_bridge_weights(y, cov1)
+    w2 = solver.get_bridge_weights(y, cov2)
+    w1_repeat = solver.get_bridge_weights(1.0 - y, cov1.copy())
+
+    assert len(solver._BRIDGE_INVERSE_CACHE) == 2
+    assert np.all(np.isfinite(w1))
+    assert np.all(np.isfinite(w2))
+    assert np.all(np.isfinite(w1_repeat))

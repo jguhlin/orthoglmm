@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy.stats import chi2, norm
+from scipy.stats import chi2
 
 import pandas as pd
 
-from orthoglmm.statistics import lambda_gc_from_p, lambda_tail_from_p, uniform_ks
+from orthoglmm.statistics import lambda_gc_from_p, lambda_tail_from_p, two_sided_p_from_z, uniform_ks
 
 
 def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -180,7 +180,7 @@ def main(argv: list[str] | None = None) -> None:
         if z_null:
             z_arr = np.asarray(z_null, dtype=float)
             # Raw p-values from z
-            p_raw = 2.0 * (1.0 - norm.cdf(np.abs(z_arr)))
+            p_raw = two_sided_p_from_z(z_arr)
             x, y = _qq_data(p_raw)
             ttl = "QQ – null presence (raw)" + _qc_suffix_from_p(p_raw)
             _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")

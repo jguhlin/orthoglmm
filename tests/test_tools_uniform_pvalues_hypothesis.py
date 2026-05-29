@@ -35,3 +35,12 @@ def test_summarize_uniform_pvalues_empty():
     assert res["n"] == 0
     assert np.isnan(res["ks_D"])
     assert np.isnan(res["chi2"])
+
+
+def test_summarize_uniform_pvalues_drops_invalid_pvalues():
+    arr = np.array([0.0, 0.25, 1.0, -0.1, 1.2, np.nan, np.inf], dtype=float)
+    res = _summarize_uniform_pvalues("x", arr, bins=5, alpha=0.05)
+
+    assert res["n"] == 3
+    assert 0.0 <= res["ks_D"] <= 1.0
+    assert 0.0 <= res["ks_p"] <= 1.0

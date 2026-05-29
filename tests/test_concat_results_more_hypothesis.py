@@ -4,6 +4,7 @@ from hypothesis import given, settings, strategies as st
 from statsmodels.stats.multitest import multipletests
 
 from orthoglmm.concat_results import _CHI2_MEDIAN_1DF, _finite_numeric_array, add_inference_stats, lambda_gc
+from orthoglmm.statistics import two_sided_p_from_z
 
 
 @settings(max_examples=120, deadline=None)
@@ -85,6 +86,23 @@ def test_add_inference_stats_marks_out_of_range_p_values_invalid():
         assert np.isnan(out[col].iloc[4])
     actual_fdr = out[["fdr", "fdr_bayes", "iso_fdr_bh", "fdr_rank"]].iloc[[1, 2]].to_numpy(dtype=float)
     np.testing.assert_allclose(actual_fdr, np.tile(expected[:, None], 4), rtol=0, atol=1e-12)
+
+
+def test_add_inference_stats_ci_pvalues_use_survival_tail():
+    df = pd.DataFrame(
+        {
+            "test": ["A"],
+            "effect": [10.0],
+            "ci_low": [8.04],
+            "ci_high": [11.96],
+        }
+    )
+
+    out = add_inference_stats(df)
+
+    expected = two_sided_p_from_z(out["z"].to_numpy(dtype=float))[0]
+    np.testing.assert_allclose(out["pval"].iloc[0], expected, rtol=0, atol=0)
+    assert out["pval"].iloc[0] > 0.0
 
 
 @settings(max_examples=120, deadline=None)

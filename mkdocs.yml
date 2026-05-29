@@ -32,7 +32,9 @@ nav:
   - Nulls & Calibration: nulls-and-calibration.md
   - Calibration QC Standards: calibration-qc-standards.md
   - Publication Methods Notes: publication-methods.md
+  - Results Viewer Design: results-viewer-design.md
   - Verification & QC: verification.md
+  - Deprecations: deprecations.md
   - Benchmarks: benchmarks.md
   - API:
       - Solver API: api/solver.md

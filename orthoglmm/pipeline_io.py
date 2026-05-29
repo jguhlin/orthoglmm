@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import warnings
 import numpy as np
-import jax.numpy as jnp
 import pandas as pd
 
 
 def _ensure_finite(name, array):
     """Raise a ``ValueError`` if ``array`` contains NaN or infinite values."""
-    arr = jnp.asarray(array)
-    if not bool(jnp.isfinite(arr).all()):
+    arr = np.asarray(array)
+    if not bool(np.isfinite(arr).all()):
         raise ValueError(f"{name} contains NaN or infinite values")
 
 
@@ -64,13 +63,13 @@ def load_data(
         raise ValueError("Mismatch between species list and covariance matrix dimensions.")
 
     try:
-        eigvals = jnp.linalg.eigvalsh(jnp.array(P_reg))
-        if jnp.any(eigvals <= 0):
+        eigvals = np.linalg.eigvalsh(P_reg)
+        if np.any(eigvals <= 0):
             warnings.warn(
-                f"Covariance matrix from {cov_matrix_file} is not positive definite. Smallest eigenvalue: {jnp.min(eigvals)}",
+                f"Covariance matrix from {cov_matrix_file} is not positive definite. Smallest eigenvalue: {np.min(eigvals)}",
                 UserWarning,
             )
-    except jnp.linalg.LinAlgError:
+    except np.linalg.LinAlgError:
         warnings.warn(
             f"Could not compute eigenvalues for covariance matrix from {cov_matrix_file}. It may be ill-conditioned.",
             UserWarning,
@@ -103,7 +102,7 @@ def load_data(
         if kept_idx.size == 0:
             raise ValueError("No species with non-missing phenotype after filtering.")
         species_list = [species_list[i] for i in kept_idx]
-        P_reg = P_reg[jnp.array(kept_idx)][:, jnp.array(kept_idx)]
+        P_reg = P_reg[np.ix_(kept_idx, kept_idx)]
         pheno_vals = pheno_df_aligned["pheno_binary"].values[kept_idx]
     else:
         pheno_vals = pheno_df_aligned["pheno_binary"].values

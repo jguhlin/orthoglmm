@@ -17,14 +17,16 @@ from typing import Iterable, List
 import numpy as np
 import pandas as pd
 
+from orthoglmm.statistics import mid_p_upper_array, uniform_ks, valid_p_mask
+
 
 # ------------------------------ evaluate-null ------------------------------
 
 def _summarize_uniform_pvalues(name: str, arr: np.ndarray, bins: int, alpha: float) -> dict:
-    from scipy.stats import kstest, chisquare  # local import to keep base deps minimal
+    from scipy.stats import chisquare  # local import to keep base deps minimal
 
     x = np.asarray(arr, dtype=float)
-    x = x[np.isfinite(x)]
+    x = x[valid_p_mask(x)]
     if x.size == 0:
         return {
             "name": name,
@@ -40,17 +42,15 @@ def _summarize_uniform_pvalues(name: str, arr: np.ndarray, bins: int, alpha: flo
             "q50": np.nan,
             "q90": np.nan,
         }
-    eps = 1e-12
-    x = np.clip(x, eps, 1.0 - eps)
-    D, ks_p = kstest(x, "uniform")
+    ks = uniform_ks(x)
     counts, _ = np.histogram(x, bins=np.linspace(0.0, 1.0, bins + 1))
     exp = np.full(bins, x.size / bins)
     chi2, chi2_p = chisquare(counts, f_exp=exp)
     return {
         "name": name,
         "n": int(x.size),
-        "ks_D": float(D),
-        "ks_p": float(ks_p),
+        "ks_D": float(ks["ks_d"]),
+        "ks_p": float(ks["ks_p"]),
         "chi2": float(chi2),
         "chi2_p": float(chi2_p),
         "frac_le_0.01": float((x <= 0.01).mean()),
@@ -831,6 +831,107 @@ def cmd_residualize_trait(args: argparse.Namespace) -> None:
     print(f"Wrote residualized trait to {args.out_csv} (column: {out_col})")
 
 
+def cmd_node_scan(args: argparse.Namespace) -> None:
+    from orthoglmm.node_scan import NodeScanConfig, run_node_scan, run_node_scan_apply_shards, run_node_scan_fit_shard
+
+    config = NodeScanConfig(
+        min_clade_size=args.min_clade_size,
+        min_out_size=args.min_out_size,
+        min_total_positives=args.min_total_positives,
+        node_prefilter_topk=args.node_prefilter_topk,
+        node_prefilter_min_abs_score=args.node_prefilter_min_abs_score,
+        node_screen_backend=args.node_screen_backend,
+        node_screen_topk=args.node_screen_topk,
+        node_screen_ridge_lambda=args.node_screen_ridge_lambda,
+        node_screen_irls_steps=args.node_screen_irls_steps,
+        node_screen_pad_nodes=args.node_screen_pad_nodes,
+        node_prune_similarity=args.node_prune_similarity,
+        node_null_perms=args.node_null_perms,
+        clade_blocks=args.clade_blocks,
+        ridge_lambda=args.ridge_lambda,
+        focal_ridge_lambda=args.focal_ridge_lambda,
+        neff_threshold=args.neff_threshold,
+        rho_blend=args.rho_blend,
+        pad_length=args.pad_length,
+        seed=args.seed,
+        run_stepwise=args.run_stepwise,
+        stepwise_alpha=args.stepwise_alpha,
+        max_origins=args.max_origins,
+    )
+    if args.node_null_task == "apply":
+        if not args.observed_summary or not args.node_null_input:
+            raise SystemExit("--node-null-task apply requires --observed-summary and at least one --node-null-input")
+        outputs = run_node_scan_apply_shards(
+            observed_summary=args.observed_summary,
+            node_null_inputs=args.node_null_input,
+            out_prefix=args.out_prefix,
+        )
+    elif args.node_null_task == "fit":
+        if not args.prep_npz or not args.species_tree or not (args.gene_tree_glob or args.gene_tree_list):
+            raise SystemExit("--node-null-task fit requires --prep-npz, --species-tree, and a gene-tree input")
+        outputs = run_node_scan_fit_shard(
+            prep_npz=args.prep_npz,
+            species_tree=args.species_tree,
+            out_prefix=args.out_prefix,
+            gene_tree_glob=args.gene_tree_glob,
+            gene_tree_list=args.gene_tree_list,
+            config=config,
+            workers=args.workers,
+            worker_threads=args.worker_threads,
+            shard_index=args.node_null_shard_index,
+            n_shards=args.node_null_n_shards,
+        )
+    else:
+        if not args.prep_npz or not args.species_tree or not (args.gene_tree_glob or args.gene_tree_list):
+            raise SystemExit("--node-null-task full requires --prep-npz, --species-tree, and a gene-tree input")
+        outputs = run_node_scan(
+            prep_npz=args.prep_npz,
+            species_tree=args.species_tree,
+            out_prefix=args.out_prefix,
+            gene_tree_glob=args.gene_tree_glob,
+            gene_tree_list=args.gene_tree_list,
+            config=config,
+            workers=args.workers,
+            worker_threads=args.worker_threads,
+        )
+    for label, path in outputs.items():
+        print(f"Wrote {label}: {path}")
+
+
+def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
+    from orthoglmm.sequence_triage import run_sequence_triage
+
+    out = run_sequence_triage(
+        prep_npz=args.prep_npz,
+        out_csv=args.out_csv,
+        gene_tree_glob=args.gene_tree_glob,
+        gene_tree_list=args.gene_tree_list,
+        species_tree=args.species_tree,
+        orthogroup_sequences_dir=args.orthogroup_sequences_dir,
+        targets_csv=args.targets_csv,
+        stem_clades_csv=args.stem_clades_csv,
+        count_matrix=args.count_matrix,
+        count_matrix_sep=args.count_matrix_sep,
+        min_prevalence=args.min_prevalence,
+        length_sd_frac=args.length_sd_frac,
+        rer_epsilon=args.rer_epsilon,
+        relaxed_max_copy=args.relaxed_max_copy,
+        relaxed_max_multicopy_species=args.relaxed_max_multicopy_species,
+        relaxed_max_multicopy_fraction=args.relaxed_max_multicopy_fraction,
+        disable_count_copy_prefilter=args.disable_count_copy_prefilter,
+        stem_min_clade_size=args.stem_min_clade_size,
+        stem_min_out_size=args.stem_min_out_size,
+        stem_min_positive_count=args.stem_min_positive_count,
+        stem_min_positive_fraction=args.stem_min_positive_fraction,
+        stem_null_perms=args.stem_null_perms,
+        stem_seed=args.stem_seed,
+        prime_fdr_alpha=args.prime_fdr_alpha,
+        weak_fdr_alpha=args.weak_fdr_alpha,
+    )
+    for label, path in out.items():
+        print(f"Wrote sequence triage {label} to {path}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="orthoglmm.tools: consolidated utilities")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -879,15 +980,9 @@ def build_parser() -> argparse.ArgumentParser:
         if not zs:
             raise SystemExit("No zbeta values found in node_canary_null across JSONs.")
         zs = np.array([z for z in zs if np.isfinite(z)], dtype=float)
-        # For each z_i, compute mid-p upper-tail using the pooled distribution itself
         zs_sorted = np.sort(zs)
-        pvals = []
-        for z in zs_sorted:
-            gt = int(np.sum(zs > z))
-            eq = int(np.sum(zs == z))
-            p = (1.0 + gt + 0.5 * eq) / (1.0 + zs.size)
-            pvals.append(float(p))
-        zb, pb = isotonic_decreasing_fit(zs_sorted, np.array(pvals, float))
+        pvals = mid_p_upper_array(zs_sorted, zs)
+        zb, pb = isotonic_decreasing_fit(zs_sorted, pvals)
         out = {
             "stat": "z_beta",
             "tail": "upper",
@@ -1004,6 +1099,73 @@ def build_parser() -> argparse.ArgumentParser:
     p_resid.add_argument("--out-csv", required=True)
     p_resid.add_argument("--out-column", default=None)
     p_resid.set_defaults(func=cmd_residualize_trait)
+
+    p_nodescan = sub.add_parser("node-scan", help="Run deterministic max-stat internal-node scans.")
+    p_nodescan.add_argument("--prep-npz", default=None)
+    node_group = p_nodescan.add_mutually_exclusive_group(required=False)
+    node_group.add_argument("--gene-tree-glob", default=None)
+    node_group.add_argument("--gene-tree-list", default=None)
+    p_nodescan.add_argument("--species-tree", default=None)
+    p_nodescan.add_argument("--out-prefix", required=True)
+    p_nodescan.add_argument("--node-null-perms", type=int, default=200)
+    p_nodescan.add_argument("--min-clade-size", type=int, default=3)
+    p_nodescan.add_argument("--min-out-size", type=int, default=10)
+    p_nodescan.add_argument("--min-total-positives", type=int, default=2)
+    p_nodescan.add_argument("--node-prefilter-topk", type=int, default=0, help="Keep only the top-K nodes by cheap raw phenotype split score before full fits; 0 disables.")
+    p_nodescan.add_argument("--node-prefilter-min-abs-score", type=float, default=0.0, help="Drop nodes below this cheap raw absolute split score before full fits.")
+    p_nodescan.add_argument("--node-screen-backend", choices=["jax-ridge", "none"], default="jax-ridge")
+    p_nodescan.add_argument("--node-screen-topk", type=int, default=64)
+    p_nodescan.add_argument("--node-screen-ridge-lambda", type=float, default=1.0)
+    p_nodescan.add_argument("--node-screen-irls-steps", type=int, default=8)
+    p_nodescan.add_argument("--node-screen-pad-nodes", type=int, default=0, help="Pad node-screen columns to this count; 0 uses next power of two.")
+    p_nodescan.add_argument("--node-prune-similarity", type=float, default=0.95)
+    p_nodescan.add_argument("--clade-blocks", type=int, default=16)
+    p_nodescan.add_argument("--ridge-lambda", type=float, default=0.05)
+    p_nodescan.add_argument("--focal-ridge-lambda", type=float, default=1e-4)
+    p_nodescan.add_argument("--neff-threshold", type=float, default=15.0)
+    p_nodescan.add_argument("--rho-blend", type=float, default=0.0)
+    p_nodescan.add_argument("--pad-length", type=int, default=None)
+    p_nodescan.add_argument("--seed", type=int, default=0)
+    p_nodescan.add_argument("--run-stepwise", action=argparse.BooleanOptionalAction, default=True)
+    p_nodescan.add_argument("--stepwise-alpha", type=float, default=0.05)
+    p_nodescan.add_argument("--max-origins", type=int, default=3)
+    p_nodescan.add_argument("--workers", type=int, default=1, help="Parallel worker processes across orthogroups.")
+    p_nodescan.add_argument("--worker-threads", type=int, default=1, help="CPU/JAX thread budget per node-scan worker process.")
+    p_nodescan.add_argument("--node-null-task", choices=["full", "fit", "apply"], default="full")
+    p_nodescan.add_argument("--node-null-shard-index", type=int, default=0)
+    p_nodescan.add_argument("--node-null-n-shards", type=int, default=1)
+    p_nodescan.add_argument("--observed-summary", default=None, help="Observed summary CSV for --node-null-task apply.")
+    p_nodescan.add_argument("--node-null-input", action="append", default=None, help="Null shard CSV/glob for --node-null-task apply; may be repeated.")
+    p_nodescan.set_defaults(func=cmd_node_scan)
+
+    p_seq = sub.add_parser("flag-sequence-targets", help="Flag OGs for sequence-evolution follow-up.")
+    p_seq.add_argument("--prep-npz", required=True)
+    seq_group = p_seq.add_mutually_exclusive_group(required=True)
+    seq_group.add_argument("--gene-tree-glob", default=None)
+    seq_group.add_argument("--gene-tree-list", default=None)
+    p_seq.add_argument("--species-tree", required=True, help="Species tree Newick used to normalize terminal gene-tree branch lengths.")
+    p_seq.add_argument("--orthogroup-sequences-dir", required=True, help="Directory of OrthoFinder-style per-OG protein FASTA files.")
+    p_seq.add_argument("--out-csv", required=True)
+    p_seq.add_argument("--targets-csv", default=None, help="Optional curated sequence-follow-up target CSV sorted by best sequence-signal FDR.")
+    p_seq.add_argument("--stem-clades-csv", default=None, help="Optional per-clade stem RER diagnostic CSV.")
+    p_seq.add_argument("--count-matrix", default=None, help="Optional raw count matrix for secondary constant-copy metadata.")
+    p_seq.add_argument("--count-matrix-sep", default=None)
+    p_seq.add_argument("--min-prevalence", type=float, default=0.80)
+    p_seq.add_argument("--length-sd-frac", type=float, default=0.15)
+    p_seq.add_argument("--rer-epsilon", type=float, default=1e-6)
+    p_seq.add_argument("--relaxed-max-copy", type=int, default=1, help="Allow near-single-copy OGs with at most this many collapsed genes per species; 1 is strict.")
+    p_seq.add_argument("--relaxed-max-multicopy-species", type=int, default=0, help="Maximum number of species allowed to exceed one collapsed gene.")
+    p_seq.add_argument("--relaxed-max-multicopy-fraction", type=float, default=0.0, help="Alternative fraction-based allowance for species exceeding one collapsed gene.")
+    p_seq.add_argument("--disable-count-copy-prefilter", action="store_true", help="Do not reject by raw count matrix copy number before parsing trees; useful when raw counts include isoforms/transcripts.")
+    p_seq.add_argument("--stem-min-clade-size", type=int, default=2)
+    p_seq.add_argument("--stem-min-out-size", type=int, default=10)
+    p_seq.add_argument("--stem-min-positive-count", type=int, default=2)
+    p_seq.add_argument("--stem-min-positive-fraction", type=float, default=0.80)
+    p_seq.add_argument("--stem-null-perms", type=int, default=0, help="Optional unrestricted label-shuffle permutations for stem RER max-statistic p-values.")
+    p_seq.add_argument("--stem-seed", type=int, default=0)
+    p_seq.add_argument("--prime-fdr-alpha", type=float, default=0.05)
+    p_seq.add_argument("--weak-fdr-alpha", type=float, default=0.10)
+    p_seq.set_defaults(func=cmd_flag_sequence_targets)
 
     return p
 

@@ -174,14 +174,17 @@ def elastic_covariance_from_edges(
     constructed from the stretched branch lengths. This is equivalent to the
     Brownian motion model of evolution on a tree.
     """
+    rows_np = np.asarray(rows, dtype=np.int32)
+    cols_np = np.asarray(cols, dtype=np.int32)
+
     # Convert inputs to JAX arrays
     rows_j = jnp.asarray(rows, dtype=jnp.int32)
     cols_j = jnp.asarray(cols, dtype=jnp.int32)
     base_lengths_j = jnp.asarray(base_lengths, dtype=jnp.float64)
     log_scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
 
-    # Number of nodes (max index + 1)
-    n_nodes = int(jnp.max(jnp.concatenate([rows_j, cols_j]))) + 1
+    # Number of nodes is static metadata from the tree, not a traced value.
+    n_nodes = int(max(np.max(rows_np), np.max(cols_np))) + 1
 
     if rows_j.shape[0] % 2 != 0 or cols_j.shape[0] % 2 != 0 or base_lengths_j.shape[0] % 2 != 0:
         raise ValueError("Bidirectional edge representation must have an even number of rows")
@@ -189,8 +192,8 @@ def elastic_covariance_from_edges(
     # tree_to_edge_list emits [parent->child, child->parent] for each branch.
     # Collapse each pair so the branch scaling stays symmetric even if the caller
     # perturbs only one side of a directed pair.
-    parent_idx = np.asarray(rows)[0::2]
-    child_idx = np.asarray(cols)[0::2]
+    parent_idx = rows_np[0::2]
+    child_idx = cols_np[0::2]
     branch_lengths = base_lengths_j[0::2]
     pair_scalars = 0.5 * (log_scalars[0::2] + log_scalars[1::2])
     stretched_lengths = branch_lengths * jnp.exp(pair_scalars)

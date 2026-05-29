@@ -13,7 +13,10 @@ from orthoglmm.statistics import (
     CHI2_MEDIAN_1DF,
     bh_fdr,
     lambda_gc_from_z,
+    mid_p_lower,
+    mid_p_lower_array,
     storey_qvalues,
+    two_sided_p_from_z,
     valid_p_mask,
 )
 
@@ -219,9 +222,8 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
         z_from_ci = z_ci
         if "z" not in df.columns:
             df["z"] = z_ci
-        erf_vec = np.vectorize(math.erf)
         zabs = z_ci.abs().astype(float)
-        p_ci = 2 * (1 - 0.5 * (1 + erf_vec(zabs / math.sqrt(2))))
+        p_ci = pd.Series(two_sided_p_from_z(zabs.to_numpy(dtype=float)), index=df.index)
     else:
         p_ci = None
 
@@ -362,14 +364,20 @@ def main():
                 if not og or not cn:
                     continue
                 # Build lists of two-sided p from permutations for presence/copy
-                pres = [d.get("bayes_two_sided") for d in (cn.get("presence") or []) if isinstance(d, dict)]
-                copy = [d.get("bayes_two_sided") for d in (cn.get("copynumber") or []) if isinstance(d, dict)]
-                canary_map[og] = {"presence": [p for p in pres if p is not None], "copynumber": [p for p in copy if p is not None]}
+                pres = pd.to_numeric(
+                    pd.Series([d.get("bayes_two_sided") for d in (cn.get("presence") or []) if isinstance(d, dict)]),
+                    errors="coerce",
+                ).to_numpy(dtype=float)
+                copy = pd.to_numeric(
+                    pd.Series([d.get("bayes_two_sided") for d in (cn.get("copynumber") or []) if isinstance(d, dict)]),
+                    errors="coerce",
+                ).to_numpy(dtype=float)
+                canary_map[og] = {"presence": pres[valid_p_mask(pres)], "copynumber": copy[valid_p_mask(copy)]}
             def emp_p(row):
                 og = row.get("orthogroup_id")
                 key = row.get("test")
                 pobs = row.get("bayes_p")
-                if og not in canary_map or pobs is None or np.isnan(pobs):
+                if og not in canary_map or not bool(valid_p_mask([pobs])[0]):
                     return np.nan
                 if key == "gene_presence_enrichment":
                     perms = canary_map[og]["presence"]
@@ -377,12 +385,9 @@ def main():
                     perms = canary_map[og]["copynumber"]
                 else:
                     return np.nan
-                if not perms:
+                if np.asarray(perms).size == 0:
                     return np.nan
-                # Empirical mid-p: proper tie handling (consistent with pipeline.py)
-                lt = sum(1 for v in perms if v < pobs)
-                eq = sum(1 for v in perms if v == pobs)
-                return (1 + lt + 0.5 * eq) / (1 + len(perms))
+                return mid_p_lower(float(pobs), perms)
             main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
         except Exception as exc:
             warnings.warn(f"Could not compute canary empirical p-values: {exc}", RuntimeWarning)
@@ -463,7 +468,7 @@ def main():
         # Add BH and Storey FDR on clade_bayes_p across all node tests
         try:
             if "clade_bayes_p" in nodes_df.columns:
-                p = nodes_df["clade_bayes_p"].astype(float).fillna(1.0).values
+                p = pd.to_numeric(nodes_df["clade_bayes_p"], errors="coerce").to_numpy(dtype=float)
                 nodes_df["fdr_bh"] = bh_fdr(p)
                 nodes_df["q_storey"] = storey_qvalues(p)
 
@@ -505,7 +510,7 @@ def main():
                     if mapping is not None:
                         nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(_row_p, axis=1)
                         # FDR on calibrated p
-                        p_emp = nodes_df["clade_p_calibrated_iso"].astype(float).fillna(1.0).values
+                        p_emp = pd.to_numeric(nodes_df["clade_p_calibrated_iso"], errors="coerce").to_numpy(dtype=float)
                         nodes_df["iso_fdr_bh"] = bh_fdr(p_emp)
             except Exception as exc:
                 warnings.warn(f"Could not apply node isotonic calibration: {exc}", RuntimeWarning)
@@ -522,16 +527,15 @@ def main():
                         except (TypeError, ValueError):
                             continue
                 if pooled_null:
-                    pooled_null = [x for x in pooled_null if np.isfinite(x)]
+                    pooled_null_arr = pd.to_numeric(pd.Series(pooled_null), errors="coerce").to_numpy(dtype=float)
+                    pooled_null = pooled_null_arr[valid_p_mask(pooled_null_arr)]
                     if len(pooled_null) > 0 and "clade_bayes_p" in nodes_df.columns:
-                        def emp_p_node(pobs: float) -> float:
-                            if pobs is None or not np.isfinite(pobs):
-                                return np.nan
-                            c = sum(1 for v in pooled_null if v <= pobs)
-                            return (1 + c) / (1 + len(pooled_null))
-                        nodes_df["clade_p_empirical"] = nodes_df["clade_bayes_p"].apply(emp_p_node)
+                        pobs = pd.to_numeric(nodes_df["clade_bayes_p"], errors="coerce").to_numpy(dtype=float)
+                        emp = mid_p_lower_array(pobs, pooled_null)
+                        emp[~valid_p_mask(pobs)] = np.nan
+                        nodes_df["clade_p_empirical"] = emp
                         # BH and Storey on empirical p
-                        p_emp = nodes_df["clade_p_empirical"].astype(float).fillna(1.0).values
+                        p_emp = pd.to_numeric(nodes_df["clade_p_empirical"], errors="coerce").to_numpy(dtype=float)
                         nodes_df["emp_fdr_bh"] = bh_fdr(p_emp)
                         nodes_df["emp_q_storey"] = storey_qvalues(p_emp)
                         # Priority score for nodes: neglog10(p_empirical or bayes), + 0.5*abf, + 0.1*|effect|
@@ -568,7 +572,10 @@ def main():
 
         # Overdispersion summary (NB fits only) by test
         try:
-            nb_df = main_df[(main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()]
+            if "overdisp_alpha_mean" not in main_df.columns:
+                nb_df = pd.DataFrame()
+            else:
+                nb_df = main_df[(main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()]
             if not nb_df.empty:
                 rows = []
                 for test, sub in nb_df.groupby("test"):

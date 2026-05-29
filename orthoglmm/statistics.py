@@ -77,7 +77,7 @@ def storey_qvalues(pvals, lam: float = 0.5) -> np.ndarray:
 def lambda_gc_from_z(z_vals) -> float:
     """Median genomic-control lambda from z-scores."""
 
-    z = np.asarray(z_vals, dtype=float)
+    z = _as_float_array(z_vals)
     z = z[np.isfinite(z)]
     if z.size == 0:
         return float("nan")
@@ -118,6 +118,20 @@ def lambda_tail_from_p(pvals, tail_fraction: float = 0.10, *, empty: float | Non
     return float(np.quantile(chi2_vals, quantile) / stats.chi2.ppf(quantile, 1))
 
 
+def lambda_tail_from_chi2(chi2_vals, tail_fraction: float = 0.10, *, empty: float | None = float("nan")) -> float | None:
+    """Tail lambda from already-computed one-degree chi-square statistics."""
+
+    tail_fraction = float(np.clip(tail_fraction, 0.0, 1.0))
+    if tail_fraction <= 0.0 or tail_fraction >= 1.0:
+        return empty
+    chi = _as_float_array(chi2_vals)
+    chi = chi[np.isfinite(chi) & (chi >= 0.0)]
+    if chi.size == 0:
+        return empty
+    quantile = 1.0 - tail_fraction
+    return float(np.quantile(chi, quantile) / stats.chi2.ppf(quantile, 1))
+
+
 def uniform_ks(pvals) -> dict[str, float | int]:
     """Kolmogorov-Smirnov distance from Uniform(0, 1) for valid p-values."""
 
@@ -132,14 +146,170 @@ def uniform_ks(pvals) -> dict[str, float | int]:
 def mid_p_from_abs(obs_z: float, null_z) -> float:
     """Two-sided empirical mid-p using absolute z-scores."""
 
-    pool = np.abs(np.asarray(null_z, dtype=float))
+    pool = np.abs(_as_float_array(null_z).reshape(-1))
     pool = pool[np.isfinite(pool)]
-    if pool.size == 0 or not np.isfinite(obs_z):
+    try:
+        obs = abs(float(obs_z))
+    except (TypeError, ValueError):
         return float("nan")
-    obs = abs(float(obs_z))
+    if pool.size == 0 or not np.isfinite(obs):
+        return float("nan")
     gt = int(np.sum(pool > obs))
     eq = int(np.sum(pool == obs))
     return float((1.0 + gt + 0.5 * eq) / (1.0 + pool.size))
+
+
+def mid_p_from_abs_array(obs_z, null_z) -> np.ndarray:
+    """Vectorized two-sided empirical mid-p using absolute z-scores."""
+
+    obs = np.abs(_as_float_array(obs_z))
+    pool = np.abs(_as_float_array(null_z).reshape(-1))
+    pool = np.sort(pool[np.isfinite(pool)])
+    out = np.full(obs.shape, np.nan, dtype=float)
+    valid = np.isfinite(obs)
+    if pool.size == 0 or not np.any(valid):
+        return out
+    valid_obs = obs[valid]
+    lo = np.searchsorted(pool, valid_obs, side="left")
+    hi = np.searchsorted(pool, valid_obs, side="right")
+    gt = pool.size - hi
+    eq = hi - lo
+    out[valid] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
+    return out
+
+
+def mid_p_upper(obs: float, vals) -> float:
+    """Upper-tail empirical mid-p with +1 smoothing.
+
+    Non-finite null values are ignored. Invalid observations or empty finite
+    null pools return NaN.
+    """
+
+    pool = _as_float_array(vals).reshape(-1)
+    pool = pool[np.isfinite(pool)]
+    try:
+        obs_f = float(obs)
+    except (TypeError, ValueError):
+        return float("nan")
+    if pool.size == 0 or not np.isfinite(obs_f):
+        return float("nan")
+    gt = int(np.sum(pool > obs_f))
+    eq = int(np.sum(pool == obs_f))
+    return float((1.0 + gt + 0.5 * eq) / (1.0 + pool.size))
+
+
+def mid_p_upper_array(obs, vals) -> np.ndarray:
+    """Vectorized upper-tail empirical mid-p against one null pool."""
+
+    obs_arr = _as_float_array(obs)
+    pool = _as_float_array(vals).reshape(-1)
+    pool = np.sort(pool[np.isfinite(pool)])
+    out = np.full(obs_arr.shape, np.nan, dtype=float)
+    valid = np.isfinite(obs_arr)
+    if pool.size == 0 or not np.any(valid):
+        return out
+    valid_obs = obs_arr[valid]
+    lo = np.searchsorted(pool, valid_obs, side="left")
+    hi = np.searchsorted(pool, valid_obs, side="right")
+    gt = pool.size - hi
+    eq = hi - lo
+    out[valid] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
+    return out
+
+
+def mid_p_lower(obs: float, vals) -> float:
+    """Lower-tail empirical mid-p with +1 smoothing."""
+
+    pool = _as_float_array(vals).reshape(-1)
+    pool = pool[np.isfinite(pool)]
+    try:
+        obs_f = float(obs)
+    except (TypeError, ValueError):
+        return float("nan")
+    if pool.size == 0 or not np.isfinite(obs_f):
+        return float("nan")
+    lt = int(np.sum(pool < obs_f))
+    eq = int(np.sum(pool == obs_f))
+    return float((1.0 + lt + 0.5 * eq) / (1.0 + pool.size))
+
+
+def mid_p_lower_array(obs, vals) -> np.ndarray:
+    """Vectorized lower-tail empirical mid-p against one null pool."""
+
+    obs_arr = _as_float_array(obs)
+    pool = _as_float_array(vals).reshape(-1)
+    pool = np.sort(pool[np.isfinite(pool)])
+    out = np.full(obs_arr.shape, np.nan, dtype=float)
+    valid = np.isfinite(obs_arr)
+    if pool.size == 0 or not np.any(valid):
+        return out
+    valid_obs = obs_arr[valid]
+    lo = np.searchsorted(pool, valid_obs, side="left")
+    hi = np.searchsorted(pool, valid_obs, side="right")
+    lt = lo
+    eq = hi - lo
+    out[valid] = (1.0 + lt + 0.5 * eq) / (1.0 + pool.size)
+    return out
+
+
+def max_stat_empirical_p(obs_stat: float, null_stats) -> float:
+    """Empirical max-statistic p-value with +1 smoothing.
+
+    Invalid null statistics are ignored. Invalid observed statistics, or an
+    empty valid null pool, return NaN.
+    """
+
+    try:
+        obs = float(obs_stat) if np.isscalar(obs_stat) else float("nan")
+    except (TypeError, ValueError):
+        obs = float("nan")
+    pool = _as_float_array(null_stats).reshape(-1)
+    pool = pool[np.isfinite(pool)]
+    if pool.size == 0 or not np.isfinite(obs):
+        return float("nan")
+    return float((1.0 + np.sum(pool >= obs)) / (1.0 + pool.size))
+
+
+def two_sided_p_from_z(z_vals) -> np.ndarray:
+    """Two-sided normal p-values from z-scores using survival tails."""
+
+    z = _as_float_array(z_vals)
+    out = np.full(z.shape, np.nan, dtype=float)
+    valid = np.isfinite(z)
+    if np.any(valid):
+        out[valid] = np.minimum(1.0, 2.0 * stats.norm.sf(np.abs(z[valid])))
+    return out
+
+
+def mannwhitneyu_greater(x, y) -> dict[str, float | int]:
+    """One-sided Mann-Whitney U test for finite ``x > y``.
+
+    Non-finite values are dropped. If either finite group is empty, the
+    statistic and p-value are returned as NaN with the finite group sizes.
+    """
+
+    x_arr = _as_float_array(x).reshape(-1)
+    y_arr = _as_float_array(y).reshape(-1)
+    x_arr = x_arr[np.isfinite(x_arr)]
+    y_arr = y_arr[np.isfinite(y_arr)]
+    if x_arr.size == 0 or y_arr.size == 0:
+        return {
+            "u": float("nan"),
+            "p": float("nan"),
+            "n_x": int(x_arr.size),
+            "n_y": int(y_arr.size),
+            "median_x": float("nan"),
+            "median_y": float("nan"),
+        }
+    res = stats.mannwhitneyu(x_arr, y_arr, alternative="greater")
+    return {
+        "u": float(res.statistic),
+        "p": float(res.pvalue),
+        "n_x": int(x_arr.size),
+        "n_y": int(y_arr.size),
+        "median_x": float(np.median(x_arr)),
+        "median_y": float(np.median(y_arr)),
+    }
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:

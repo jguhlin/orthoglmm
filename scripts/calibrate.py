@@ -3,26 +3,31 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import glob
 import hashlib
 import json
 import math
+import os
+import resource
 import sys
+import warnings
 from pathlib import Path
 
 import dendropy
 import numpy as np
 import pandas as pd
 import jax
-from scipy import stats as sps
 
 from orthoglmm.statistics import (
     CHI2_MEDIAN_1DF as _CHI2_MEDIAN_1DF,
     bh_fdr as _bh_fdr,
     lambda_gc_from_p,
     lambda_gc_from_z as _lambda_gc_from_z,
+    lambda_tail_from_chi2,
     lambda_tail_from_p,
     mid_p_from_abs,
+    mid_p_from_abs_array,
     uniform_ks as _uniform_ks,
 )
 from orthoglmm.nulls import (
@@ -66,15 +71,33 @@ def uniform_ks(pvals: np.ndarray | pd.Series) -> dict[str, float | int]:
 
 def lambda_gc_tail90_from_chi2(chi2_vals: np.ndarray | pd.Series) -> float:
     """Tail inflation using the 90th percentile of chi-square values."""
-    chi = np.asarray(chi2_vals, dtype=float)
-    chi = chi[np.isfinite(chi)]
-    if chi.size == 0:
-        return float("nan")
-    return float(np.nanquantile(chi, 0.9) / sps.chi2.ppf(0.9, 1))
+    return float(lambda_tail_from_chi2(chi2_vals, 0.10, empty=float("nan")))
 
 
 def lambda_gc_from_z(z_vals: np.ndarray | pd.Series) -> float:
     return _lambda_gc_from_z(z_vals)
+
+
+def _memory_status_mb() -> str:
+    """Return current RSS and process maxRSS for progress logs."""
+
+    rss_mb = float("nan")
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss_mb = float(line.split()[1]) / 1024.0
+                    break
+    except Exception as exc:
+        warnings.warn(f"Could not read /proc/self/status for memory log: {exc}", RuntimeWarning)
+
+    maxrss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # Linux reports ru_maxrss in KiB; macOS reports bytes. The cluster is Linux,
+    # but keep this robust for local developer runs.
+    maxrss_mb = maxrss_raw / 1024.0 if maxrss_raw < 10**10 else maxrss_raw / (1024.0**2)
+    if np.isfinite(rss_mb):
+        return f"rss={rss_mb:.0f}MB maxrss={maxrss_mb:.0f}MB pid={os.getpid()}"
+    return f"maxrss={maxrss_mb:.0f}MB pid={os.getpid()}"
 
 
 def _array_sha256(values: np.ndarray) -> str:
@@ -482,6 +505,71 @@ def _select_representatives_by_bin(
     return {k: v for k, v in selected.items() if v}
 
 
+_SOLVER_DESIGN_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+
+
+def _cached_solver_design(
+    *,
+    prep: dict,
+    phenotype: np.ndarray,
+    neff_threshold: float,
+    bridge_scale: float,
+    bridge_r2_disable: float,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Cache null-phenotype design matrices and bridge weights.
+
+    Solver-permutation calibration reuses each null phenotype across many
+    representative orthogroups. The phenotype-derived design and bridge weights
+    are identical across those solves, so caching removes repeated matrix
+    assembly and phylogenetic bridge-weight inversion without changing model
+    inputs.
+    """
+
+    phenotype_arr = np.asarray(phenotype, dtype=np.float64).reshape(-1)
+    use_pc = _use_pc_fallback(prep, neff_threshold)
+    pcs = prep.get("pc_covariates", None)
+    base_covs = prep.get("covariates")
+    busco = prep.get("busco")
+    phylo_cov = prep.get("phylo_cov")
+    key = (
+        phenotype_arr.shape,
+        phenotype_arr.tobytes(),
+        bool(use_pc),
+        id(pcs),
+        id(base_covs),
+        id(busco),
+        id(phylo_cov),
+        round(float(neff_threshold), 12),
+        round(float(bridge_scale), 12),
+        round(float(bridge_r2_disable), 12),
+    )
+    cached = _SOLVER_DESIGN_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    extra_covs = pcs if use_pc else base_covs
+    if use_pc and base_covs is not None:
+        extra_covs = np.column_stack([base_covs, pcs])
+
+    x_pheno, covs = assemble_design_matrix(
+        phenotype_arr,
+        busco_completeness=busco,
+        extra_covariates=extra_covs,
+    )
+    weights = None
+    if not use_pc:
+        weights = compute_bridge_weights(
+            phenotype_arr,
+            np.asarray(phylo_cov, float),
+            scale=bridge_scale,
+            r2_disable=bridge_r2_disable,
+        )
+
+    cached = (x_pheno, covs, weights)
+    _SOLVER_DESIGN_CACHE[key] = cached
+    return cached
+
+
 def _solver_result_for_mode(
     *,
     prep: dict,
@@ -495,26 +583,13 @@ def _solver_result_for_mode(
     bridge_scale: float,
     bridge_r2_disable: float,
 ) -> dict:
-    use_pc = _use_pc_fallback(prep, neff_threshold)
-    pcs = prep.get("pc_covariates", None)
-    base_covs = prep.get("covariates")
-    extra_covs = pcs if use_pc else base_covs
-    if use_pc and base_covs is not None:
-        extra_covs = np.column_stack([base_covs, pcs])
-
-    x_pheno, covs = assemble_design_matrix(
-        np.asarray(phenotype, float),
-        busco_completeness=prep.get("busco"),
-        extra_covariates=extra_covs,
+    x_pheno, covs, weights = _cached_solver_design(
+        prep=prep,
+        phenotype=phenotype,
+        neff_threshold=neff_threshold,
+        bridge_scale=bridge_scale,
+        bridge_r2_disable=bridge_r2_disable,
     )
-    weights = None
-    if not use_pc:
-        weights = compute_bridge_weights(
-            np.asarray(phenotype, float),
-            np.asarray(prep["phylo_cov"], float),
-            scale=bridge_scale,
-            r2_disable=bridge_r2_disable,
-        )
 
     return solve_glmm_robust(
         x_pheno,
@@ -559,7 +634,13 @@ def _load_predictor_map(args: argparse.Namespace, species_list: list[str]) -> di
                 np.asarray(x_presence, float),
                 np.asarray(x_copynumber, float),
             )
-        except Exception:
+        except Exception as exc:
+            warnings.warn(
+                "Skipping gene tree during solver calibration predictor loading: "
+                f"path={tree_path}, error={type(exc).__name__}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             continue
     return predictors
 
@@ -639,7 +720,7 @@ def _calibrate_mode_from_pooled_null(
             "p": [],
         }
 
-    p_emp = np.array([_mid_p_from_abs(z, null_pool) for z in obs], dtype=float)
+    p_emp = mid_p_from_abs_array(obs, null_pool)
     finite_pairs = np.isfinite(abs_obs) & np.isfinite(p_emp)
     unique_obs = np.unique(abs_obs[finite_pairs]) if np.any(finite_pairs) else np.array([], dtype=float)
 
@@ -832,13 +913,12 @@ def _solve_z_for_fit(prep: dict, args: argparse.Namespace, state: dict, response
     return float(res.get("z_beta", float("nan")))
 
 
-def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
+def _iter_solver_null_tasks(state: dict):
     predictor_map = state["predictor_map"]
     null_phenotypes = state["null_phenotypes"]
     if null_phenotypes is None:
         raise ValueError("Null phenotypes were not generated")
     null_response_permutation_indices = state.get("null_response_permutation_indices")
-    tasks: list[dict[str, object]] = []
     if state["resolved_binning"] == "global":
         for og_id in state["selected_ogs"]:
             predictors = predictor_map.get(og_id)
@@ -846,29 +926,25 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
                 continue
             for perm_index, null_pheno in enumerate(null_phenotypes):
                 perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
-                tasks.append(
-                    {
-                        "mode": "presence_absence",
-                        "bin_id": "global",
-                        "og_id": og_id,
-                        "perm_index": perm_index,
-                        "response": predictors[0] if perm_idx is None else predictors[0][perm_idx],
-                        "family": "bernoulli",
-                        "null_pheno": null_pheno,
-                    }
-                )
-                tasks.append(
-                    {
-                        "mode": "copy_number",
-                        "bin_id": "global",
-                        "og_id": og_id,
-                        "perm_index": perm_index,
-                        "response": predictors[1] if perm_idx is None else predictors[1][perm_idx],
-                        "family": "poisson",
-                        "null_pheno": null_pheno,
-                    }
-                )
-        return tasks
+                yield {
+                    "mode": "presence_absence",
+                    "bin_id": "global",
+                    "og_id": og_id,
+                    "perm_index": perm_index,
+                    "response": predictors[0] if perm_idx is None else predictors[0][perm_idx],
+                    "family": "bernoulli",
+                    "null_pheno": null_pheno,
+                }
+                yield {
+                    "mode": "copy_number",
+                    "bin_id": "global",
+                    "og_id": og_id,
+                    "perm_index": perm_index,
+                    "response": predictors[1] if perm_idx is None else predictors[1][perm_idx],
+                    "family": "poisson",
+                    "null_pheno": null_pheno,
+                }
+        return
 
     mode_family = {"presence_absence": "bernoulli", "copy_number": "poisson"}
     mode_response_idx = {"presence_absence": 0, "copy_number": 1}
@@ -883,23 +959,42 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
                     response = predictors[mode_response_idx[mode_name]]
                     if perm_idx is not None:
                         response = response[perm_idx]
-                    tasks.append(
-                        {
-                            "mode": mode_name,
-                            "bin_id": str(bin_id),
-                            "og_id": og_id,
-                            "perm_index": perm_index,
-                            "response": response,
-                            "family": mode_family[mode_name],
-                            "null_pheno": null_pheno,
-                        }
-                    )
-    return tasks
+                    yield {
+                        "mode": mode_name,
+                        "bin_id": str(bin_id),
+                        "og_id": og_id,
+                        "perm_index": perm_index,
+                        "response": response,
+                        "family": mode_family[mode_name],
+                        "null_pheno": null_pheno,
+                    }
+
+
+def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
+    return list(_iter_solver_null_tasks(state))
+
+
+def _solver_null_task_count(state: dict) -> int:
+    predictor_map = state["predictor_map"]
+    null_phenotypes = state["null_phenotypes"]
+    if null_phenotypes is None:
+        raise ValueError("Null phenotypes were not generated")
+    n_perms = int(np.asarray(null_phenotypes).shape[0])
+    if state["resolved_binning"] == "global":
+        selected = [og_id for og_id in state["selected_ogs"] if predictor_map.get(og_id) is not None]
+        return len(selected) * n_perms * 2
+    return n_perms * sum(
+        1
+        for by_bin in state["selected_by_mode"].values()
+        for og_ids in by_bin.values()
+        for og_id in og_ids
+        if predictor_map.get(og_id) is not None
+    )
 
 
 def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespace) -> Path:
     state = _solver_state(df, prep, args, include_nulls=True)
-    tasks = _solver_null_tasks(state)
+    total_task_count = _solver_null_task_count(state)
     n_chunks = max(1, int(args.solver_null_n_chunks))
     chunk_index = int(args.solver_null_chunk_index)
     if chunk_index < 0 or chunk_index >= n_chunks:
@@ -908,19 +1003,64 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
     output.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     import time as _time
+    import queue as _queue
+    import threading as _threading
     t0 = _time.time()
-    selected_tasks = [(i, t) for i, t in enumerate(tasks) if i % n_chunks == chunk_index]
-    print(
+    selected_task_count = 0
+    if chunk_index < total_task_count:
+        selected_task_count = ((total_task_count - 1 - chunk_index) // n_chunks) + 1
+    finite_by_mode: Counter[str] = Counter()
+    nonfinite_by_mode: Counter[str] = Counter()
+    error_by_mode: Counter[str] = Counter()
+    selected_by_mode: Counter[str] = Counter()
+    selected_by_bin: Counter[str] = Counter()
+
+    # Background daemon thread for all progress logging. A WekaFS stall on
+    # stdout/file flush will only block the daemon thread; the main solve
+    # loop drops messages on a full queue and never touches stdout itself.
+    _log_q: _queue.Queue = _queue.Queue(maxsize=512)
+    def _log_writer():
+        while True:
+            msg = _log_q.get()
+            if msg is None:
+                break
+            try:
+                print(msg, flush=True)
+            except Exception as exc:
+                warnings.warn(f"Could not write calibration progress log message: {exc}", RuntimeWarning)
+    _log_thread = _threading.Thread(target=_log_writer, daemon=True)
+    _log_thread.start()
+    def _emit(msg):
+        try:
+            _log_q.put_nowait(msg)
+        except _queue.Full:
+            pass
+
+    _emit(
         f"[calibrate] solver_permutation fit chunk {chunk_index}/{n_chunks}: "
-        f"{len(selected_tasks)} of {len(tasks)} null-solver tasks",
-        flush=True,
+        f"{selected_task_count} of {total_task_count} null-solver tasks"
     )
-    for done, (task_index, task) in enumerate(selected_tasks, start=1):
+    done = 0
+    for task_index, task in enumerate(_iter_solver_null_tasks(state)):
+        if task_index % n_chunks != chunk_index:
+            continue
+        done += 1
+        mode_key = str(task["mode"])
+        bin_key = f"{mode_key}:{task['bin_id']}"
+        selected_by_mode[mode_key] += 1
+        selected_by_bin[bin_key] += 1
         try:
             z_val = _solve_z_for_fit(prep, args, state, task["response"], task["family"], task["null_pheno"])
-        except Exception:
+        except Exception as exc:
+            error_by_mode[mode_key] += 1
             z_val = float("nan")
+            if error_by_mode[mode_key] <= 3:
+                _emit(
+                    f"[calibrate] solve warning mode={mode_key} bin={task['bin_id']} "
+                    f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
+                )
         if np.isfinite(z_val):
+            finite_by_mode[mode_key] += 1
             rows.append(
                 {
                     "mode": task["mode"],
@@ -932,11 +1072,18 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
                     "settings_hash": state["settings_hash"],
                 }
             )
+        else:
+            nonfinite_by_mode[mode_key] += 1
         if done % 50 == 0:
             elapsed = _time.time() - t0
             rate = done / max(elapsed, 1e-6)
-            eta = (len(selected_tasks) - done) / max(rate, 1e-6)
-            print(f"[calibrate] fit solves {done}/{len(selected_tasks)} ({elapsed:.0f}s elapsed, ETA {eta/60:.1f}min)", flush=True)
+            eta = (selected_task_count - done) / max(rate, 1e-6)
+            _emit(
+                f"[calibrate] fit solves {done}/{selected_task_count} "
+                f"({elapsed:.0f}s elapsed, {rate:.2f}/s, ETA {eta/60:.1f}min, {_memory_status_mb()})"
+            )
+    _log_q.put(None)
+    _log_thread.join(timeout=10)
     out_df = pd.DataFrame(
         rows,
         columns=["mode", "bin_id", "orthogroup_id", "perm_index", "task_index", "z", "settings_hash"],
@@ -950,9 +1097,14 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
             {
                 "settings_hash": state["settings_hash"],
                 "settings": state["settings_payload"],
-                "task_count_total": len(tasks),
-                "task_count_chunk": len(selected_tasks),
+                "task_count_total": total_task_count,
+                "task_count_chunk": selected_task_count,
                 "finite_z": len(rows),
+                "finite_by_mode": dict(finite_by_mode),
+                "nonfinite_by_mode": dict(nonfinite_by_mode),
+                "error_by_mode": dict(error_by_mode),
+                "selected_by_mode": dict(selected_by_mode),
+                "selected_by_bin": dict(selected_by_bin),
             },
             indent=2,
         )
@@ -1193,6 +1345,7 @@ def _solver_permutation_calibration(
             flush=True,
         )
 
+        solve_errors = Counter()
         for og_id in selected_ogs:
             predictors = predictor_map.get(og_id)
             if predictors is None:
@@ -1210,7 +1363,17 @@ def _solver_permutation_calibration(
                         z_val = _solve_z(response, family, null_pheno)
                         if np.isfinite(z_val):
                             pooled_nulls[mode_name].append(z_val)
-                    except Exception:
+                    except Exception as exc:
+                        err_key = f"{mode_name}:{type(exc).__name__}"
+                        solve_errors[err_key] += 1
+                        if sum(solve_errors.values()) <= 3:
+                            warnings.warn(
+                                "Solver-permutation null solve failed; emitting NaN and continuing: "
+                                f"og_id={og_id}, perm_index={perm_index}, mode={mode_name}, "
+                                f"error={type(exc).__name__}: {exc}",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
                         z_val = float("nan")
                     _solves_done += 1
                     if _solves_done % 50 == 0:
@@ -1219,7 +1382,7 @@ def _solver_permutation_calibration(
                         _eta = (_solves_total - _solves_done) / max(_rate, 1e-6)
                         print(
                             f"[calibrate] solves {_solves_done}/{_solves_total} "
-                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min)",
+                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min, {_memory_status_mb()})",
                             flush=True,
                         )
 
@@ -1240,6 +1403,8 @@ def _solver_permutation_calibration(
                     "solver_null_binning": resolved_binning,
                     "solver_null_ogs": len(selected_ogs),
                     "solver_null_perms": int(null_phenotypes.shape[0]),
+                    "solver_null_error_count": int(sum(solve_errors.values())),
+                    "solver_null_errors_by_mode": dict(solve_errors),
                 }
             )
             out_df.loc[sub.index, "p_val_calibrated"] = p_cal
@@ -1295,6 +1460,7 @@ def _solver_permutation_calibration(
         f"x {null_phenotypes.shape[0]} null phenotypes = {_solves_total} solves",
         flush=True,
     )
+    solve_errors_by_mode = Counter()
     for mode_name, by_bin in selected_by_mode.items():
         family = mode_family[mode_name]
         resp_idx = mode_response_idx[mode_name]
@@ -1312,7 +1478,17 @@ def _solver_permutation_calibration(
                         z_val = _solve_z(null_response, family, null_pheno)
                         if np.isfinite(z_val):
                             pool.append(z_val)
-                    except Exception:
+                    except Exception as exc:
+                        err_key = f"{mode_name}:{type(exc).__name__}"
+                        solve_errors_by_mode[err_key] += 1
+                        if sum(solve_errors_by_mode.values()) <= 3:
+                            warnings.warn(
+                                "Solver-permutation matched-bin null solve failed; emitting NaN and continuing: "
+                                f"og_id={og_id}, bin_id={bin_id}, perm_index={perm_index}, mode={mode_name}, "
+                                f"error={type(exc).__name__}: {exc}",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
                         z_val = float("nan")
                     _solves_done += 1
                     if _solves_done % 50 == 0:
@@ -1321,7 +1497,7 @@ def _solver_permutation_calibration(
                         _eta = (_solves_total - _solves_done) / max(_rate, 1e-6)
                         print(
                             f"[calibrate] solves {_solves_done}/{_solves_total} "
-                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min)",
+                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min, {_memory_status_mb()})",
                             flush=True,
                         )
 
@@ -1373,6 +1549,12 @@ def _solver_permutation_calibration(
             "solver_null_binning": resolved_binning,
             "solver_null_ogs": int(sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())),
             "solver_null_perms": int(null_phenotypes.shape[0]),
+            "solver_null_error_count": int(
+                sum(count for key, count in solve_errors_by_mode.items() if key.startswith(f"{mode_name}:"))
+            ),
+            "solver_null_errors_by_mode": {
+                key: count for key, count in solve_errors_by_mode.items() if key.startswith(f"{mode_name}:")
+            },
             "solver_reps_per_bin": args.solver_reps_per_bin,
             "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
             "bin_edges": bin_payload.get(mode_name, {}),

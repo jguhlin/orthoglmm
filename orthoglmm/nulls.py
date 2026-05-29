@@ -18,6 +18,9 @@ import numpy as np
 from jax import random as jrandom
 from scipy import optimize
 
+from orthoglmm.statistics import mid_p_upper as _statistics_mid_p_upper
+from orthoglmm.statistics import mid_p_upper_array
+
 
 # ---------------------------------------------------------------------------
 # Lambda estimation
@@ -177,14 +180,7 @@ def fit_isotonic_calibrator(null_z: np.ndarray, real_z: np.ndarray) -> IsotonicC
 
 
 def _mid_p(obs: np.ndarray, pool: np.ndarray) -> np.ndarray:
-    obs = np.asarray(obs, dtype=float)
-    pool = np.asarray(pool, dtype=float)
-    p = np.empty_like(obs)
-    for i, z in enumerate(obs):
-        gt = np.sum(pool > z)
-        eq = np.sum(pool == z)
-        p[i] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
-    return p
+    return mid_p_upper_array(obs, pool)
 
 
 def apply_isotonic_calibrator(z_scores: np.ndarray, calibrator: dict) -> np.ndarray:
@@ -203,12 +199,7 @@ def apply_isotonic_calibrator(z_scores: np.ndarray, calibrator: dict) -> np.ndar
 def lambda_null_quantile(z_score: float, null_z: np.ndarray) -> float:
     """Return the upper-tail quantile of a z-score under the lambda null."""
 
-    null = np.asarray(null_z, dtype=float)
-    if null.size == 0 or not np.isfinite(z_score):
-        return math.nan
-    gt = np.sum(null > z_score)
-    eq = np.sum(null == z_score)
-    return float((1.0 + gt + 0.5 * eq) / (1.0 + null.size))
+    return mid_p_upper(z_score, null_z)
 
 
 # ---------------------------------------------------------------------------
@@ -259,12 +250,7 @@ def isotonic_decreasing_fit(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, n
 
 def mid_p_upper(obs: float, vals: Iterable[float]) -> float:
     """Upper-tail mid-p against a pool."""
-    arr = np.array([v for v in vals if np.isfinite(v)], dtype=float)
-    if not np.isfinite(obs) or arr.size == 0:
-        return float("nan")
-    gt = int(np.sum(arr > obs))
-    eq = int(np.sum(arr == obs))
-    return (1.0 + gt + 0.5 * eq) / (1.0 + arr.size)
+    return _statistics_mid_p_upper(obs, vals)
 
 
 def collect_calibrator_pairs(null_dirs: Iterable[Path]) -> Dict[str, List[Tuple[float, float]]]:

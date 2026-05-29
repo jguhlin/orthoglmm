@@ -8,6 +8,7 @@ import sys
 
 import pandas as pd
 from hypothesis import assume, given, settings, strategies as st
+from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
 from orthoglmm.nulls import simulate_liability_threshold_nulls, simulate_rank_matched_nulls
@@ -32,6 +33,7 @@ _mid_p_from_abs = _MODULE._mid_p_from_abs
 _select_representatives_by_bin = _MODULE._select_representatives_by_bin
 _solver_state = _MODULE._solver_state
 _solver_null_tasks = _MODULE._solver_null_tasks
+_solver_null_task_count = _MODULE._solver_null_task_count
 
 
 def test_bh_fdr_matches_known_example():
@@ -115,7 +117,7 @@ def test_uniform_ks_reports_distance_and_sample_size():
 def test_lambda_gc_tail90_reports_finite_positive_tail_value():
     chi2_vals = np.array([0.1, 0.2, 1.0, 4.0, 9.0], dtype=float)
     value = lambda_gc_tail90_from_chi2(chi2_vals)
-    expected = np.quantile(chi2_vals, 0.9) / _MODULE.sps.chi2.ppf(0.9, 1)
+    expected = np.quantile(chi2_vals, 0.9) / stats.chi2.ppf(0.9, 1)
 
     assert np.isfinite(value)
     assert value > 0
@@ -527,6 +529,36 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(set(pd.read_csv(shard1)["task_index"]))
 
 
+def test_cached_solver_design_reuses_identical_phenotype_design():
+    prep = {
+        "phenotype": np.array([0.0, 1.0, 0.0, 1.0]),
+        "phylo_cov": np.eye(4),
+        "busco": np.array([0.9, 0.8, 0.95, 0.85]),
+        "covariates": None,
+        "pc_covariates": None,
+        "n_eff": 4.0,
+    }
+    _MODULE._SOLVER_DESIGN_CACHE.clear()
+    first = _MODULE._cached_solver_design(
+        prep=prep,
+        phenotype=prep["phenotype"],
+        neff_threshold=15.0,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    second = _MODULE._cached_solver_design(
+        prep=prep,
+        phenotype=prep["phenotype"].copy(),
+        neff_threshold=15.0,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    assert len(_MODULE._SOLVER_DESIGN_CACHE) == 1
+    assert first[0] is second[0]
+    assert first[1] is second[1]
+    assert first[2] is second[2]
+
+
 def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(tmp_path: Path):
     prep_path = tmp_path / "prep.npz"
     phenotype = np.array([1.0, 1.0, 0.0, 0.0], dtype=float)
@@ -589,6 +621,7 @@ def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_bloc
     tasks = _solver_null_tasks(state)
 
     assert state["resolved_scheme"] == "fixed_trait_clade"
+    assert _solver_null_task_count(state) == len(tasks)
     assert len(tasks) == 8
     assert all(np.array_equal(task["null_pheno"], phenotype) for task in tasks)
 
