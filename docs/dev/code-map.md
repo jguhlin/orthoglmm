@@ -4,16 +4,13 @@ This page walks through every top-level module/script so you can find the right 
 
 | Path | Purpose |
 | --- | --- |
-| `orthoglmm/__init__.py` | Package exports for solver + pipeline CLIs. |
+| `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
 | `orthoglmm/pipeline.py` | Deprecated candidate-level Bayesian SVI CLI; not the recommended genome-wide discovery path. |
 | `orthoglmm/pipeline_io.py` | Trait/covariate loaders, BUSCO scaling, manifest parsing. |
 | `orthoglmm/pipeline_models.py` | NumPyro model definitions, SVI runner, guide builders. |
 | `orthoglmm/pipeline_nodes.py` | Node-level tests, permutation blocks, posterior sampling helpers. |
-| `orthoglmm/pipeline_cli.py` | Deprecated compatibility wrapper around `orthoglmm.pipeline`. |
-| `orthoglmm/cli.py` | Deprecated compatibility shim; no longer exposed as a package console script. |
 | `orthoglmm/cli_filter_verify.py` | CLI wrapper for verification step. |
-| `orthoglmm/cli_calibrate.py` | Deprecated CLI wrapper that builds a calibrator JSON from `NULL_*.json` null-suite outputs. |
 | `orthoglmm/nulls.py` | Pagel λ estimation, null draws, isotonic calibration utilities (single source of truth). |
 | `orthoglmm/qq_plots.py` | Command-line QQ plot generator for calibrated stats. |
 | `orthoglmm/tools.py` | Multi-tool CLI (null evaluation, summarize OG JSON, node calibrator builder). |

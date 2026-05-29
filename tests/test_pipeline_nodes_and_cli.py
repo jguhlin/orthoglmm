@@ -1,9 +1,7 @@
-import json
-
 import jax.numpy as jnp
 import numpy as np
 
-from orthoglmm import cli_calibrate, cli_filter_verify, pipeline_nodes
+from orthoglmm import cli_filter_verify, pipeline_nodes
 
 
 def test_node_worker_eval_reports_uninitialized_worker():
@@ -63,22 +61,6 @@ def test_node_worker_eval_summarizes_fake_svi_output(monkeypatch):
     np.testing.assert_allclose(out["phylo_var_mean"], 0.3, rtol=0, atol=1e-7)
     assert out["conv"]["stalled"] is False
     np.testing.assert_array_equal(calls["clade"], np.array([1, 0, 1]))
-
-
-def test_cli_calibrate_writes_json_from_null_builder(tmp_path, monkeypatch, capsys):
-    out_path = tmp_path / "calibrator.json"
-
-    def fake_builder(paths):
-        assert [p.name for p in paths] == ["nulls"]
-        return {"presence": {"z": [0.0], "p": [1.0]}}
-
-    monkeypatch.setattr(cli_calibrate, "build_calibrator_from_null_dirs", fake_builder)
-
-    status = cli_calibrate.main([str(tmp_path / "nulls"), "--out", str(out_path)])
-
-    assert status == 0
-    assert json.loads(out_path.read_text()) == {"presence": {"z": [0.0], "p": [1.0]}}
-    assert "Wrote calibrator" in capsys.readouterr().out
 
 
 def test_cli_filter_verify_delegates_to_verify_main(monkeypatch):

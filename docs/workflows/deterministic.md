@@ -36,7 +36,7 @@ Two input modes:
 - Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` with matched per-mode bins is the production backend.
 - Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. After reviewing QQ plots, copy the JSON to the repo root as `calibrator_zbeta.json` so `run_orthogroups.sh`, Nextflow, and `orthoglmm/concat_results.py` automatically pass `--calibration-file calibrator_zbeta.json`.
 - Use `--null-mode mix --null-mix pagel,iid` for diagnostic experiments only; production calibration should target null solver statistics.
-- `orthoglmm-calibrate` is currently the legacy null-suite builder. Use it only when you already have `NULL_*.json` files and want to build a standalone isotonic calibrator JSON.
+- The old `orthoglmm-calibrate` null-suite builder has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for production calibration.
 
 All three deterministic production scripts write `*_provenance.json`. If the source tree is dirty, they warn and snapshot the diff next to the provenance file rather than failing the run.
 

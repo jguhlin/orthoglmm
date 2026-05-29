@@ -93,7 +93,7 @@ When phylogenetic signal is strong, the default `rho=0.0` (full phylogenetic cov
 Legacy/candidate-level only. Use this for per-OG deep dives with posterior distributions, credible intervals, and node-level tests after deterministic screening:
 
 ```bash
-pixi run orthoglmm-pipeline \
+pixi run python -m orthoglmm.pipeline \
   --orthogroup_id OG0000123 \
   --gene_tree_dir data \
   --species_list species_list.txt \
@@ -112,10 +112,8 @@ See [HOW_TO_RUN.md](HOW_TO_RUN.md) for full SVI pipeline options and HPC recipes
 | Command | Purpose |
 |---------|---------|
 | `pixi run pipeline` | **Full pipeline in one command** (prepare → solve → calibrate → QQ) |
-| `orthoglmm-pipeline` | Bayesian/variational GLMM per orthogroup with node tests |
 | `orthoglmm-laplace` | Deterministic ridge/Laplace solver (single OG) |
 | `orthoglmm-filter-verify` | Candidate verification heuristics (specificity, dosage, LOCO) |
-| `orthoglmm-calibrate` | Legacy isotonic calibrator from `NULL_*.json` files |
 | `orthoglmm-tools` | Utilities (concatenate results, QQ plots, etc.) |
 
 Helper scripts: `scripts/prepare_data.py`, `scripts/run_ridge_solver.py`, `scripts/calibrate.py`, `scripts/verify_candidates.py`, `scripts/summarize_candidates.py`.

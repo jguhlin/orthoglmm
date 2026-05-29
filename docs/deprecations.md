@@ -2,13 +2,13 @@
 
 This page tracks legacy surfaces that remain importable for compatibility but are no longer recommended for production analyses.
 
-## Deprecated CLI Surfaces
+## Removed CLI Surfaces
 
 | Surface | Status | Replacement |
 | --- | --- | --- |
 | `orthoglmm-pipeline` console script | Removed from package entry points. The underlying `python -m orthoglmm.pipeline` path remains available for legacy Bayesian/SVI runs. | `pixi run pipeline`, or explicitly run `scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py -> orthoglmm-filter-verify`. |
-| `orthoglmm.pipeline_cli` / `orthoglmm.cli` | Deprecated compatibility shims; direct calls emit `FutureWarning`. | Deterministic workflow. |
-| `orthoglmm-calibrate` | Deprecated for production genome-wide calibration; still useful only for old `NULL_*.json` null-suite outputs. | `scripts/calibrate.py --calibration-backend solver_permutation`. |
+| `orthoglmm.pipeline_cli` / `orthoglmm.cli` | Removed compatibility shims. | Deterministic workflow, or `python -m orthoglmm.pipeline` for legacy candidate-level SVI runs. |
+| `orthoglmm-calibrate` / `orthoglmm.cli_calibrate` | Removed legacy `NULL_*.json` calibrator builder. | `scripts/calibrate.py --calibration-backend solver_permutation`. |
 
 ## Low-Coverage Legacy Modules
 

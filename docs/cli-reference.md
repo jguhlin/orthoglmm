@@ -76,19 +76,11 @@ This is the calibration entry point used by the deterministic DAG and Nextflow. 
 
 For whole-genome transitions, target about 10,000 nulls per populated matched bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
 
-## `orthoglmm-calibrate`
-Deprecated legacy helper that builds a calibrator JSON from precomputed `NULL_*.json` files. It emits a `FutureWarning` when called and should not be used for production genome-wide calibration.
-
-| Flag | Purpose |
-| --- | --- |
-| `null_dir` | Directory containing null-suite JSON outputs. |
-| `--out` | Output calibrator JSON path. |
-
 ## `orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
 
 ## Legacy Bayesian pipeline
-The `orthoglmm-pipeline` console script has been removed from package entry points. The underlying compatibility path remains available as `python -m orthoglmm.pipeline` for old candidate-level SVI workflows. Options mirror the argparse definitions in `orthoglmm/pipeline.py`: `--vi-guide-presence`, `--vi-guide-counts`, `--svi-steps`, `--run-node-tests`, `--run-canary-null`, etc. See [Bayesian workflow](workflows/bayesian.md) and [Deprecations](deprecations.md).
+The `orthoglmm-pipeline` console script and wrapper shims have been removed. The underlying compatibility path remains available as `python -m orthoglmm.pipeline` for old candidate-level SVI workflows. Options mirror the argparse definitions in `orthoglmm/pipeline.py`: `--vi-guide-presence`, `--vi-guide-counts`, `--svi-steps`, `--run-node-tests`, `--run-canary-null`, etc. See [Bayesian workflow](workflows/bayesian.md) and [Deprecations](deprecations.md).
 
 ## `orthoglmm-merge-parquet`
 Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.

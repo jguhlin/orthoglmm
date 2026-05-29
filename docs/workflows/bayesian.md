@@ -1,6 +1,6 @@
 # Bayesian / Variational Workflow
 
-The NumPyro/SVI pipeline is a **legacy, candidate-level workflow**. It remains available through `orthoglmm-pipeline` or Nextflow `--mode legacy` for posterior summaries, node-level tests, or cross-checking deterministic hits. Do not use it as the recommended genome-wide discovery backend; use the deterministic workflow plus solver-permutation calibration for that.
+The NumPyro/SVI pipeline is a **legacy, candidate-level workflow**. It remains available through `python -m orthoglmm.pipeline` or Nextflow `--mode legacy` for posterior summaries, node-level tests, or cross-checking deterministic hits. Do not use it as the recommended genome-wide discovery backend; use the deterministic workflow plus solver-permutation calibration for that.
 
 ## Key stages
 1. **Trait preparation** via `orthoglmm.pipeline_io.prepare_trait_inputs` (called internally) mirrors the deterministic prep, including BUSCO scaling and covariate standardization.
@@ -11,7 +11,7 @@ The NumPyro/SVI pipeline is a **legacy, candidate-level workflow**. It remains a
 
 ## Minimal example
 ```bash
-pixi run orthoglmm-pipeline \
+pixi run python -m orthoglmm.pipeline \
   --gene_tree_dir data/ \
   --species_list species_names.txt \
   --cov_matrix covariance_matrix_new_regularized.txt \
@@ -29,7 +29,7 @@ Outputs per-orthogroup JSON files (presence & copy-number blocks, posterior summ
 When you already have a gene-family-by-species count table, you can skip gene trees and still run Bayesian presence/copy-number models:
 
 ```bash
-pixi run orthoglmm-pipeline \
+pixi run python -m orthoglmm.pipeline \
   --count_matrix counts.tsv \
   --species_list species_names.txt \
   --cov_matrix covariance_matrix_new_regularized.txt \

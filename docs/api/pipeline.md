@@ -30,8 +30,7 @@ run_pipeline(args)
 - `pipeline_io.py`: parsing CSVs, scaling covariates/BUSCO, packaging arrays.
 - `pipeline_models.py`: NumPyro models and the `run_svi` helper.
 - `pipeline_nodes.py`: node-test utilities, permutation logic.
-- `pipeline_cli.py`: argparse wrapper used by `orthoglmm-pipeline`.
-- `pipeline.py`: high-level orchestration and CLI entry point (imports everything above).
+- `pipeline.py`: high-level orchestration and legacy CLI entry point (`python -m orthoglmm.pipeline`).
 
 !!! note
     Full API docs (function-by-function reference) will be added after we stabilize type hints and public interfaces.

@@ -59,7 +59,7 @@ This is the preferred production calibration shape for highly structured binary 
 
 For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated bin to avoid empirical p-value floor saturation.
 
-`orthoglmm-calibrate` is a separate legacy helper that builds an isotonic calibrator JSON from `NULL_*.json` null-suite outputs. It is not the preferred command for direct genome-wide calibration in the deterministic DAG.
+The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for direct genome-wide calibration in the deterministic DAG.
 
 ## 6. Verify candidates
 ```bash

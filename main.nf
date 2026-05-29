@@ -125,7 +125,7 @@ process run_pipeline {
     script:
     def orthogroup_id = gene_tree.name.replace("_tree.txt", "")
     """
-    pixi run orthoglmm-pipeline \
+    pixi run python -m orthoglmm.pipeline \
         --orthogroup_id ${orthogroup_id} \
         --gene_tree_dir . \
         --species_list ${baseDir}/${params.species_list} \
@@ -157,7 +157,7 @@ process run_pipeline_matrix {
 
     script:
     """
-    pixi run orthoglmm-pipeline \
+    pixi run python -m orthoglmm.pipeline \
         --orthogroup_id ${family_id} \
         --count_matrix ${baseDir}/${params.count_matrix} \
         --species_list ${baseDir}/${params.species_list} \

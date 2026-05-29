@@ -77,7 +77,6 @@ dev = [
 [project.scripts]
 orthoglmm-tools = "orthoglmm.tools:main"
 orthoglmm-filter-verify = "orthoglmm.cli_filter_verify:main"
-orthoglmm-calibrate = "orthoglmm.cli_calibrate:main"
 orthoglmm-laplace = "scripts.run_ridge_solver:main"
 orthoglmm-merge-parquet = "scripts.merge_parquet:main"
 

@@ -29,6 +29,6 @@ dropping species where `BUSCO` is missing and removing the entire column if \(\s
 - Files like `OG0000123_tree.txt` (Newick). Deterministic solver expects duplicates/losses encoded via branch labels.
 
 ## Null suites / calibration artifacts
-- Stored under `null_suite*/` directories as JSON or parquet; consumed by `orthoglmm-calibrate` when reusing legacy null draws.
+- Stored under `null_suite*/` directories as JSON or parquet; this legacy null-suite format is no longer consumed by an installed package CLI. Production calibration uses solver-rerun nulls through `scripts/calibrate.py --calibration-backend solver_permutation`.
 
 For concrete file examples, inspect `tests/data/` fixtures or the tarball smoke runs under `runs/test_tarball/`.
