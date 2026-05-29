@@ -2,7 +2,7 @@ import dendropy
 import jax.numpy as jnp
 import numpy as np
 
-from orthoglmm.pipeline import generate_predictors_from_tree
+from orthoglmm.predictors import generate_predictors_from_tree
 
 
 def _make_tree(newick: str) -> dendropy.Tree:
@@ -70,4 +70,3 @@ def test_generate_predictors_multiple_copies_accumulate_counts():
     expected = np.array([3, 1, 0], dtype=int)
     np.testing.assert_array_equal(np.asarray(x_copynumber), expected)
     np.testing.assert_array_equal(np.asarray(x_presence), (expected > 0).astype(int))
-

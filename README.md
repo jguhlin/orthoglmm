@@ -11,14 +11,13 @@ pixi run pytest       # run tests
 
 For a complete production workflow (multiple phenotypes, hundreds of thousands of OGs, HPC batching), see **[PIPELINE.md](PIPELINE.md)**.
 
-## Two Inference Backends
+## Production Backend
 
 | Backend | Script | Best for |
 |---------|--------|----------|
 | **Deterministic ridge/Laplace** | `scripts/run_ridge_solver.py` | Genome-wide screening (fast, reproducible) |
-| **Legacy Bayesian SVI (NumPyro)** | `orthoglmm/pipeline.py` | Candidate-level deep dives only (posteriors, node tests) |
 
-The deterministic solver is the recommended production path for genome-wide scans. The SVI path is retained for legacy analyses and candidate-level posterior checks; do not use it as the primary high-throughput discovery backend.
+The deterministic solver is the supported production path for genome-wide scans. The old Bayesian/SVI `orthoglmm.pipeline` runner has been retired; reusable IO and predictor helpers now live in smaller modules.
 
 ## Deterministic Pipeline (Recommended)
 
@@ -88,25 +87,6 @@ For highly structured binary traits, use `--solver-null-scheme fixed_trait_clade
 
 When phylogenetic signal is strong, the default `rho=0.0` (full phylogenetic covariance) can produce such low effective sample size that every OG falls back to ridge GLM without phylogenetic correction. Use `--auto-rho` on both `run_ridge_solver.py` and `calibrate.py` to automatically find the minimum covariance blending that achieves the target n_eff.
 
-## Bayesian SVI Pipeline
-
-Legacy/candidate-level only. Use this for per-OG deep dives with posterior distributions, credible intervals, and node-level tests after deterministic screening:
-
-```bash
-pixi run python -m orthoglmm.pipeline \
-  --orthogroup_id OG0000123 \
-  --gene_tree_dir data \
-  --species_list species_list.txt \
-  --cov_matrix covariance_matrix.txt \
-  --phenotype_file phenotypes.tsv \
-  --phenotype_column Eusocial \
-  --species_tree SpeciesTree.tre \
-  --run-node-tests \
-  --output_file OG0000123.json
-```
-
-See [HOW_TO_RUN.md](HOW_TO_RUN.md) for full SVI pipeline options and HPC recipes.
-
 ## CLI Entry Points
 
 | Command | Purpose |
@@ -128,11 +108,13 @@ pixi run bench-laplace       # solver micro-benchmark
 ## Repository Layout
 
 - `orthoglmm/solver.py` — deterministic ridge/Laplace/PQL solver
-- `orthoglmm/pipeline.py`, `pipeline_models.py`, `pipeline_nodes.py` — Bayesian SVI pipeline
+- `orthoglmm/pipeline.py` — retired compatibility shim for old imports
+- `orthoglmm/predictors.py`, `pipeline_io.py` — predictor and input preparation helpers
+- `orthoglmm/pipeline_models.py`, `pipeline_nodes.py` — internal legacy model/node helpers
 - `orthoglmm/nulls.py` — Pagel's lambda estimation, null simulation, isotonic calibration
 - `orthoglmm/permutation.py` — clade block derivation and within-block permutation
 - `orthoglmm/concat_results.py`, `qq_plots.py` — aggregation and QC utilities
 - `scripts/` — production CLI scripts for the deterministic DAG
 - `tests/` — unit and property-based tests
 - `PIPELINE.md` — full production workflow guide
-- `HOW_TO_RUN.md` — detailed HPC playbook and SVI pipeline reference
+- `HOW_TO_RUN.md` — historical HPC notes; prefer MkDocs workflow pages for current runs

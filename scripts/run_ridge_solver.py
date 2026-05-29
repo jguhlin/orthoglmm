@@ -18,8 +18,8 @@ import time
 import numpy as np
 import dendropy
 
-from orthoglmm.pipeline import generate_predictors_from_tree
 from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
+from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix, find_optimal_rho
 

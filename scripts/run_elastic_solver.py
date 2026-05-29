@@ -17,8 +17,8 @@ import json
 import numpy as np
 import dendropy
 
-from orthoglmm.pipeline import generate_predictors_from_tree
 from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
+from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.solver import assemble_design_matrix
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
 

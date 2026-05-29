@@ -22,7 +22,7 @@ except Exception:  # pragma: no cover - optional dependency
     Tree = None  # sentinel so we can raise a friendlier error later
 
 from orthoglmm.nulls import lambda_null_quantile
-from orthoglmm.pipeline import generate_predictors_from_tree
+from orthoglmm.predictors import generate_predictors_from_tree
 
 # Dating functionality (optional)
 try:

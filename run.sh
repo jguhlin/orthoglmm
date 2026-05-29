@@ -1,1 +1,0 @@
-pixi run python orthoglmm/pipeline.py --orthogroup_id OG0002328 --gene_tree_dir . --species_list species_names.txt --cov_matrix covariance_matrix.txt --phenotype_file GC_master.csv --phenotype_column "Eusocial" --species_tree SpeciesTree.tre

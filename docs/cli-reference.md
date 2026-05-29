@@ -79,8 +79,8 @@ For whole-genome transitions, target about 10,000 nulls per populated matched bi
 ## `orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
 
-## Legacy Bayesian pipeline
-The `orthoglmm-pipeline` console script and wrapper shims have been removed. The underlying compatibility path remains available as `python -m orthoglmm.pipeline` for old candidate-level SVI workflows. Options mirror the argparse definitions in `orthoglmm/pipeline.py`: `--vi-guide-presence`, `--vi-guide-counts`, `--svi-steps`, `--run-node-tests`, `--run-canary-null`, etc. See [Bayesian workflow](workflows/bayesian.md) and [Deprecations](deprecations.md).
+## Retired Bayesian pipeline
+The `orthoglmm-pipeline` console script, wrapper shims, and runnable `python -m orthoglmm.pipeline` candidate workflow have been removed. `orthoglmm.pipeline` remains only as a small compatibility module that re-exports selected IO and predictor helpers for old imports, and its CLI exits with a migration message. Use `pixi run pipeline` or the explicit deterministic DAG instead.
 
 ## `orthoglmm-merge-parquet`
 Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.

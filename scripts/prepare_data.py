@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from orthoglmm.pipeline import prepare_trait_inputs
+from orthoglmm.pipeline_io import prepare_trait_inputs
 from orthoglmm.nulls import estimate_pagels_lambda
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver import calculate_neff_from_cov

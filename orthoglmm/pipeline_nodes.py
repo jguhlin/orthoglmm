@@ -1,7 +1,7 @@
 """Worker-side helpers for node permutation tests.
 
-Separated from the main pipeline CLI so we can import cleanly from
-ProcessPool executors and keep `pipeline.py` thinner.
+Separated from the retired pipeline CLI so these helpers can be imported
+cleanly from ProcessPool executors and tests.
 """
 
 from __future__ import annotations

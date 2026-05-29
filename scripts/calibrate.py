@@ -40,8 +40,8 @@ from orthoglmm.nulls import (
     isotonic_decreasing_fit,
 )
 from orthoglmm.permutation import derive_clade_blocks
-from orthoglmm.pipeline import generate_predictors_from_tree
 from orthoglmm.pipeline_io import compute_bridge_weights, load_count_matrix, matrix_to_predictors
+from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust, find_optimal_rho
 

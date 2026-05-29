@@ -6,15 +6,16 @@ This page tracks legacy surfaces that remain importable for compatibility but ar
 
 | Surface | Status | Replacement |
 | --- | --- | --- |
-| `orthoglmm-pipeline` console script | Removed from package entry points. The underlying `python -m orthoglmm.pipeline` path remains available for legacy Bayesian/SVI runs. | `pixi run pipeline`, or explicitly run `scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py -> orthoglmm-filter-verify`. |
-| `orthoglmm.pipeline_cli` / `orthoglmm.cli` | Removed compatibility shims. | Deterministic workflow, or `python -m orthoglmm.pipeline` for legacy candidate-level SVI runs. |
+| `orthoglmm-pipeline` console script and `python -m orthoglmm.pipeline` | Removed as runnable workflows. The module now emits a retirement message when executed. | `pixi run pipeline`, or explicitly run `scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py -> orthoglmm-filter-verify`. |
+| `orthoglmm.pipeline_cli` / `orthoglmm.cli` | Removed compatibility shims. | Deterministic workflow. |
 | `orthoglmm-calibrate` / `orthoglmm.cli_calibrate` | Removed legacy `NULL_*.json` calibrator builder. | `scripts/calibrate.py --calibration-backend solver_permutation`. |
 
 ## Low-Coverage Legacy Modules
 
 These modules are not deletion candidates yet, but should not gain new feature work:
 
-- `orthoglmm/pipeline.py`: monolithic Bayesian/SVI candidate workflow.
+- `orthoglmm/pipeline.py`: retired compatibility shim; do not add new behavior here.
+- `orthoglmm/pipeline_models.py` and `orthoglmm/pipeline_nodes.py`: legacy model/node helpers retained for tests and future extraction.
 - `orthoglmm/tools.py`: broad multi-tool CLI; prefer focused modules or scripts for new commands.
 - Standalone runner scripts under `scripts/` that are not part of the deterministic DAG.
 

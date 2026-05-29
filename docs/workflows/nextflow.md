@@ -1,15 +1,13 @@
 # Nextflow Integration
 
-`main.nf` wraps the CLI building blocks so you can launch HPC jobs with consistent environments. Both modes rely on the Pixi environment by default (`-profile pixi`).
+`main.nf` wraps the deterministic CLI building blocks so you can launch HPC jobs with consistent environments. It relies on the Pixi environment by default (`-profile pixi`).
 
-## Modes
-| Mode | Description |
-| --- | --- |
-| `legacy` | Full Bayesian SVI pipeline per orthogroup (JSON outputs). |
-| `filter_verify` | Deterministic DAG: prepare → solve → calibrate → verify. |
+## Mode
+Only `filter_verify` is supported. The retired Bayesian/SVI `legacy` and `legacy_matrix` modes now fail fast with a migration error.
 
 ## Common parameters
 - `--gene_trees` glob of OG trees.
+- `--count_matrix` optional gene-family-by-species count table; when set, the solver uses matrix mode instead of gene trees.
 - `--phenotype_file`, `--phenotype_column`, `--species_list`, `--cov_matrix`, `--species_tree`.
 - `--traits_csv` lets you batch multiple phenotypes; otherwise specify a single `--phenotype_column`.
 - `--n_null`, `--top_n`, `--output_dir` control calibration/summary stages in `filter_verify`.

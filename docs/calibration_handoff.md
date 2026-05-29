@@ -184,12 +184,12 @@ The preferred high-throughput path is:
 The one-command wrapper `scripts/run_pipeline.py` runs these steps with current
 recommended defaults.
 
-### Bayesian/SVI Path
+### Retired Bayesian/SVI Path
 
-The older `orthoglmm.pipeline.py` path fits richer per-orthogroup models using
-NumPyro/SVI and can emit posterior summaries and node/clade tests. It is useful
-for candidate follow-up and model exploration, but it is slower and not the
-recommended high-throughput screening path.
+The older `orthoglmm.pipeline.py` path fit richer per-orthogroup models using
+NumPyro/SVI and emitted posterior summaries and node/clade tests. That runner is
+now retired; the supported production path is the deterministic solver plus
+solver-permutation calibration.
 
 ### Shared Libraries
 
@@ -198,7 +198,8 @@ recommended high-throughput screening path.
 - `orthoglmm/nulls.py`: Pagel lambda estimation, null phenotype simulation,
   isotonic calibration helpers.
 - `orthoglmm/permutation.py`: clade blocks and constrained permutation helpers.
-- `orthoglmm/pipeline_io.py`: count-matrix loading and matrix predictors.
+- `orthoglmm/pipeline_io.py`: count-matrix loading and input preparation.
+- `orthoglmm/predictors.py`: gene-tree and reconciliation predictor generation.
 - `orthoglmm/concat_results.py`: legacy aggregation for older JSON outputs.
 - `orthoglmm/qq_plots.py`: QQ plotting and lambda from p-values.
 

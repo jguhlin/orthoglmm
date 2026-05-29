@@ -6,8 +6,9 @@ This page walks through every top-level module/script so you can find the right 
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
-| `orthoglmm/pipeline.py` | Deprecated candidate-level Bayesian SVI CLI; not the recommended genome-wide discovery path. |
+| `orthoglmm/pipeline.py` | Retired compatibility shim; re-exports selected helpers and raises on legacy CLI execution. |
 | `orthoglmm/pipeline_io.py` | Trait/covariate loaders, BUSCO scaling, manifest parsing. |
+| `orthoglmm/predictors.py` | Gene-tree presence/copy-number predictors and reconciliation-derived duplication/loss vectors. |
 | `orthoglmm/pipeline_models.py` | NumPyro model definitions, SVI runner, guide builders. |
 | `orthoglmm/pipeline_nodes.py` | Node-level tests, permutation blocks, posterior sampling helpers. |
 | `orthoglmm/cli_filter_verify.py` | CLI wrapper for verification step. |
@@ -22,7 +23,7 @@ This page walks through every top-level module/script so you can find the right 
 | `scripts/summarize_candidates.py` | Formats hit summaries/plots for downstream analysis. |
 | `scripts/bench_laplace.py` | Benchmark harness for deterministic solver throughput. |
 | `scripts/merge_parquet.py` | New helper to merge Parquet shards from solver/calibrator outputs. |
-| `main.nf` | Nextflow workflow orchestrating either legacy (Bayesian) or filter+verify DAGs. |
+| `main.nf` | Nextflow workflow orchestrating the deterministic filter+verify DAG. |
 | `nextflow.config`, `local.config` | Profiles and resource settings for Nextflow runs. |
 | `tests/` | Pytest suite covering IO, solver, calibrator, verifier, CLI glue. Each file mirrors a subsystem: e.g., `test_nulls_calibrator.py`, `test_pipeline_cli.py`. |
 | `analysis/` | Historical notebooks and one-off studies (not part of the shipping pipeline). |

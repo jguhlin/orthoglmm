@@ -1,7 +1,7 @@
 """Model and inference utilities for the OrthoGLMM pipeline.
 
-This module isolates the numpyro models and the shared SVI runner so the
-entrypoint script (`pipeline.py`) can stay thin and easier to test.
+This module isolates the NumPyro models and the shared SVI runner from the
+retired monolithic `pipeline.py` entry point.
 """
 
 from __future__ import annotations

@@ -9,7 +9,7 @@ import dendropy
 import numpy as np
 import pandas as pd
 
-from orthoglmm.pipeline import generate_predictors_from_tree
+from orthoglmm.predictors import generate_predictors_from_tree
 
 
 def main():

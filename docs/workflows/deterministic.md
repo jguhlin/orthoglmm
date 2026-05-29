@@ -34,7 +34,7 @@ Two input modes:
 - Final high-structure production runs should target 10,000 nulls per populated bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. Smaller smoke tests are acceptable, but `lambda90` can saturate at the empirical p-value floor.
 - Chunking: for large jobs, run `--solver-null-task fit` across a SLURM array with `--solver-null-n-chunks` / `--solver-null-chunk-index`, then run `--solver-null-task apply --solver-null-input 'null_*.parquet'` (or `.csv`) to emit the calibrated CSV/JSON outputs.
 - Current status: `--calibration-backend parametric` is still available for diagnostics, but it should not be treated as final calibrated inference. `solver_permutation` with matched per-mode bins is the production backend.
-- Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. After reviewing QQ plots, copy the JSON to the repo root as `calibrator_zbeta.json` so `run_orthogroups.sh`, Nextflow, and `orthoglmm/concat_results.py` automatically pass `--calibration-file calibrator_zbeta.json`.
+- Output JSON stores `modes.presence_absence` and `modes.copy_number` plus legacy `presence` / `copynumber` aliases. Production calibration is consumed directly by `scripts/calibrate.py`, the one-command pipeline, and Nextflow filter/verify runs.
 - Use `--null-mode mix --null-mix pagel,iid` for diagnostic experiments only; production calibration should target null solver statistics.
 - The old `orthoglmm-calibrate` null-suite builder has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for production calibration.
 
