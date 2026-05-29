@@ -1,31 +1,35 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl=2
 
-params.mode = params.mode ?: 'filter_verify'
-// filter/verify params
-params.trait            = params.trait ?: params.phenotype_column
-params.traits_csv       = params.traits_csv ?: null
-params.busco_column     = params.busco_column ?: 'BUSCO'
-params.covariate_columns = params.covariate_columns ?: 'GC'
-params.bridge_scale     = params.bridge_scale ?: 5.0
-params.bridge_r2_disable = params.bridge_r2_disable ?: 0.95
-params.top_n            = params.top_n ?: 2000
-params.n_null           = params.n_null ?: 200000
-params.target_branches  = params.target_branches ?: ''
-// Optional count-matrix for solver runs (no gene trees)
-params.count_matrix     = params.count_matrix ?: null
+def param_or = { name, defaultValue ->
+    params.containsKey(name) && params[name] != null ? params[name] : defaultValue
+}
 
 // ---
 // --- Main pipeline parameters ---
 // ---
-params.gene_trees       = "data/OG*_tree.txt"
-params.phenotype_file   = "GC_master.csv"
-params.species_list     = "species_names_new.txt"
-params.cov_matrix       = "covariance_matrix_new_regularized.txt"
-params.phenotype_column = "Eusocial"
-params.species_tree     = "SpeciesTree.tre"
-params.output_dir       = "nextflow_results"
-params.gene_tree_glob   = params.gene_tree_glob ?: params.gene_trees
+params.gene_trees       = param_or('gene_trees', 'data/OG*_tree.txt')
+params.phenotype_file   = param_or('phenotype_file', 'GC_master.csv')
+params.species_list     = param_or('species_list', 'species_names_new.txt')
+params.cov_matrix       = param_or('cov_matrix', 'covariance_matrix_new_regularized.txt')
+params.phenotype_column = param_or('phenotype_column', 'Eusocial')
+params.species_tree     = param_or('species_tree', 'SpeciesTree.tre')
+params.output_dir       = param_or('output_dir', 'nextflow_results')
+
+params.mode = param_or('mode', 'filter_verify')
+// filter/verify params
+params.trait            = param_or('trait', params.phenotype_column)
+params.traits_csv       = param_or('traits_csv', null)
+params.busco_column     = param_or('busco_column', 'BUSCO')
+params.covariate_columns = param_or('covariate_columns', 'GC')
+params.bridge_scale     = param_or('bridge_scale', 5.0)
+params.bridge_r2_disable = param_or('bridge_r2_disable', 0.95)
+params.top_n            = param_or('top_n', 2000)
+params.n_null           = param_or('n_null', 200000)
+params.target_branches  = param_or('target_branches', '')
+// Optional count-matrix for solver runs (no gene trees)
+params.count_matrix     = param_or('count_matrix', null)
+params.gene_tree_glob   = param_or('gene_tree_glob', params.gene_trees)
 
 // ---
 // --- Workflow Definition ---

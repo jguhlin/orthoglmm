@@ -19,4 +19,4 @@ Reusable pieces from the old monolith were kept in focused modules:
 
 - `orthoglmm.pipeline_io`: trait/covariate loading, BUSCO scaling, count-matrix helpers.
 - `orthoglmm.predictors`: gene-tree predictor construction and reconciliation counts.
-- `orthoglmm.pipeline_models` and `orthoglmm.pipeline_nodes`: internal legacy model/node utilities kept for tests and future extraction, not a runnable pipeline.
+- `orthoglmm.node_scan`: supported internal-node scan and convergence follow-up.

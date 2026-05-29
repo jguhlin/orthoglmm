@@ -7,8 +7,7 @@ Calling `run_pipeline()` or `python -m orthoglmm.pipeline` raises a migration er
 ## Submodules
 - `pipeline_io.py`: parsing CSVs, scaling covariates/BUSCO, packaging arrays.
 - `predictors.py`: gene-tree predictor generation and reconciliation-derived duplication/loss vectors.
-- `pipeline_models.py`: NumPyro models and the `run_svi` helper.
-- `pipeline_nodes.py`: node-test utilities, permutation logic.
+- `node_scan.py`: supported internal-node scan utilities.
 - `pipeline.py`: retired shim that re-exports selected helpers for old imports.
 
 !!! note

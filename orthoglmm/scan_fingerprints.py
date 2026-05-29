@@ -42,7 +42,6 @@ def main():
             "presence_sum": (fp.get("summary") or {}).get("presence_sum"),
             "copynumber_sum": (fp.get("summary") or {}).get("copynumber_sum"),
             "python": env.get("python"),
-            "numpyro": env.get("numpyro"),
             "jax": env.get("jax"),
             "jaxlib": env.get("jaxlib"),
         })
@@ -64,4 +63,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

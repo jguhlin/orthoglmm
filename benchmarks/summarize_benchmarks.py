@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aggregate benchmark outputs into comparison summary tables.
 
-This script is invoked by ``run_benchmark.bash`` after all frameworks have
+This script summarizes benchmark outputs after all frameworks have
 finished.  It collects the canonical simulation outputs (phyloglm, phylolm,
 brms, MCMCglmm, OrthoGLMM), computes accuracy/power metrics, and writes the
 ``benchmark_comparison_summary*.csv`` files.  Any stale chunk artifacts are

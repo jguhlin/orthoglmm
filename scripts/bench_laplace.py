@@ -66,7 +66,7 @@ def run_once(cfg: BenchConfig):
 def benchmark(cfg: BenchConfig):
     if solve_glmm_robust is None:
         raise RuntimeError(
-            "JAX/numpyro solver unavailable: " f"{_IMPORT_ERROR!r}" if _IMPORT_ERROR else "Unknown import error"
+            "JAX solver unavailable: " f"{_IMPORT_ERROR!r}" if _IMPORT_ERROR else "Unknown import error"
         )
 
     # Warmup
@@ -131,4 +131,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

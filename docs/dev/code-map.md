@@ -9,8 +9,7 @@ This page walks through every top-level module/script so you can find the right 
 | `orthoglmm/pipeline.py` | Retired compatibility shim; re-exports selected helpers and raises on legacy CLI execution. |
 | `orthoglmm/pipeline_io.py` | Trait/covariate loaders, BUSCO scaling, manifest parsing. |
 | `orthoglmm/predictors.py` | Gene-tree presence/copy-number predictors and reconciliation-derived duplication/loss vectors. |
-| `orthoglmm/pipeline_models.py` | NumPyro model definitions, SVI runner, guide builders. |
-| `orthoglmm/pipeline_nodes.py` | Node-level tests, permutation blocks, posterior sampling helpers. |
+| `orthoglmm/node_scan.py` | Production internal-node scan, scan-adjusted nulls, convergence steps, and sharded fit/apply helpers. |
 | `orthoglmm/cli_filter_verify.py` | CLI wrapper for verification step. |
 | `orthoglmm/nulls.py` | Pagel λ estimation, null draws, isotonic calibration utilities (single source of truth). |
 | `orthoglmm/qq_plots.py` | Command-line QQ plot generator for calibrated stats. |

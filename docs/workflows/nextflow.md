@@ -1,6 +1,6 @@
 # Nextflow Integration
 
-`main.nf` wraps the deterministic CLI building blocks so you can launch HPC jobs with consistent environments. It relies on the Pixi environment by default (`-profile pixi`).
+`main.nf` wraps the deterministic CLI building blocks so you can launch HPC jobs with consistent environments. It relies on the Pixi environment by default (`-profile pixi`). On the cluster, load Java first, for example `module load java/17`.
 
 ## Mode
 Only `filter_verify` is supported. The retired Bayesian/SVI `legacy` and `legacy_matrix` modes now fail fast with a migration error.

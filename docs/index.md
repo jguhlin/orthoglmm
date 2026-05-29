@@ -1,9 +1,9 @@
 # OrthoGLMM Documentation
 
-OrthoGLMM is a phylogenetic genome-wide association toolkit focused on orthogroup-level phenotypes. The project now exposes a CLI-first workflow with two complementary inference paths:
+OrthoGLMM is a phylogenetic genome-wide association toolkit focused on orthogroup-level phenotypes. The project now exposes a CLI-first workflow centered on the deterministic production path:
 
 - **Deterministic Laplace / ridge solver ("OrthoGLMM-Laplace")** for fast, reproducible screening of thousands of orthogroups with calibrated Wald statistics.
-- **Bayesian / Variational GLMM pipeline** (NumPyro + SVI) with node-level tests, posterior predictive checks, and permutation-based canaries.
+- **Internal-node and sequence-triage follow-up** for localizing clade effects and routing sequence-evolution candidates to external tools.
 
 This documentation site is organized around the production DAG (prepare → solve → calibrate → verify) plus supporting APIs, validation guidance, and developer notes. All examples assume you created the Pixi environment via `pixi install`.
 

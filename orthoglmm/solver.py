@@ -1,6 +1,6 @@
 """Deterministic GLMM solver for OrthoGLMM (Laplace/PQL).
 
-This module provides a deterministic alternative to the SVI pipeline using
+This module provides the deterministic production solver using
 Penalized Quasi-Likelihood (PQL) with a Laplace-style Hessian for Wald
 statistics. The implementation follows the design in
 "Deterministic GLMM Solver (OrthoGLMM-Laplace)".

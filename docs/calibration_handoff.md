@@ -186,10 +186,10 @@ recommended defaults.
 
 ### Retired Bayesian/SVI Path
 
-The older `orthoglmm.pipeline.py` path fit richer per-orthogroup models using
-NumPyro/SVI and emitted posterior summaries and node/clade tests. That runner is
-now retired; the supported production path is the deterministic solver plus
-solver-permutation calibration.
+The older `orthoglmm.pipeline.py` path fit per-orthogroup Bayesian/SVI models
+and emitted posterior summaries and node/clade tests. That runner and its
+NumPyro helper modules are now removed; the supported production path is the
+deterministic solver plus solver-permutation calibration.
 
 ### Shared Libraries
 

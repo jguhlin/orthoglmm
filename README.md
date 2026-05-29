@@ -110,7 +110,6 @@ pixi run bench-laplace       # solver micro-benchmark
 - `orthoglmm/solver.py` — deterministic ridge/Laplace/PQL solver
 - `orthoglmm/pipeline.py` — retired compatibility shim for old imports
 - `orthoglmm/predictors.py`, `pipeline_io.py` — predictor and input preparation helpers
-- `orthoglmm/pipeline_models.py`, `pipeline_nodes.py` — internal legacy model/node helpers
 - `orthoglmm/nulls.py` — Pagel's lambda estimation, null simulation, isotonic calibration
 - `orthoglmm/permutation.py` — clade block derivation and within-block permutation
 - `orthoglmm/concat_results.py`, `qq_plots.py` — aggregation and QC utilities
