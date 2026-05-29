@@ -3839,7 +3839,7 @@ packages:
 - pypi: ./
   name: orthoglmm
   version: 0.1.0
-  sha256: 2f7e02be5e1763a128f9cd9ed0018b96a6b2dbdce079309cc60b0b0d2dbe6114
+  sha256: f7257fa9249c4fa0cabb2e22263f9332b13eac6ac66395657d6c2fe4251967a1
   requires_dist:
   - dendropy>=4.5
   - numpy>=2.1,<2.3
