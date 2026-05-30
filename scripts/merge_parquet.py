@@ -36,48 +36,104 @@ def _iter_input_paths(patterns: List[str]) -> list[Path]:
     return ordered
 
 
-def merge_parquet(inputs: list[Path], output: Path, source_column: str | None, compression: str, overwrite: bool) -> None:
+def _validate_merge_request(inputs: list[Path], output: Path, overwrite: bool) -> None:
     if not inputs:
-        raise SystemExit("No Parquet inputs discovered; supply files, directories, or glob patterns.")
+        raise SystemExit(
+            "No Parquet inputs discovered; supply files, directories, or glob patterns."
+        )
+
+    output_resolved = output.resolve()
+    input_resolved = {path.resolve() for path in inputs}
+    if output_resolved in input_resolved:
+        raise SystemExit("Output path must not be one of the input shards.")
 
     if output.exists():
         if not overwrite:
-            raise SystemExit(f"Output already exists: {output}. Pass --overwrite to replace it.")
+            raise SystemExit(
+                f"Output already exists: {output}. Pass --overwrite to replace it."
+            )
         output.unlink()
+    output.parent.mkdir(parents=True, exist_ok=True)
 
-    try:
-        import pyarrow as pa  # type: ignore
-        import pyarrow.parquet as pq  # type: ignore
-    except ImportError as exc:  # pragma: no cover - pyarrow is part of the pixi env
-        raise SystemExit("pyarrow is required to merge Parquet shards; install pyarrow and retry.") from exc
+
+def _append_source_column(table, source_column: str | None, path: Path):
+    if not source_column:
+        return table
+    import pyarrow as pa  # type: ignore
+
+    src = pa.array([str(path)] * table.num_rows)
+    return table.append_column(source_column, src)
+
+
+def _write_tables(
+    inputs: list[Path], output: Path, source_column: str | None, compression: str
+) -> int:
+    import pyarrow.parquet as pq  # type: ignore
 
     writer: pq.ParquetWriter | None = None
     total_rows = 0
-    for path in inputs:
-        table = pq.read_table(path)
-        if source_column:
-            src = pa.array([str(path)] * table.num_rows)
-            table = table.append_column(source_column, src)
-        if writer is None:
-            writer = pq.ParquetWriter(str(output), table.schema, compression=compression)
-        writer.write_table(table)
-        total_rows += table.num_rows
-        print(f"Appended {table.num_rows} rows from {path}")
+    try:
+        for path in inputs:
+            table = pq.read_table(path)
+            table = _append_source_column(table, source_column, path)
+            if writer is None:
+                writer = pq.ParquetWriter(
+                    str(output), table.schema, compression=compression
+                )
+            writer.write_table(table)
+            total_rows += table.num_rows
+            print(f"Appended {table.num_rows} rows from {path}")
+    finally:
+        if writer is not None:
+            writer.close()
+    return total_rows
 
-    if writer is None:
-        raise SystemExit("Nothing was written; verify the input shard list is non-empty.")
 
-    writer.close()
+def merge_parquet(
+    inputs: list[Path],
+    output: Path,
+    source_column: str | None,
+    compression: str,
+    overwrite: bool,
+) -> None:
+    _validate_merge_request(inputs, output, overwrite)
+
+    try:
+        import pyarrow.parquet as pq  # type: ignore
+    except ImportError as exc:  # pragma: no cover - pyarrow is part of the pixi env
+        raise SystemExit(
+            "pyarrow is required to merge Parquet shards; install pyarrow and retry."
+        ) from exc
+
+    total_rows = _write_tables(inputs, output, source_column, compression)
     print(f"Wrote {total_rows} rows to {output}")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Merge multiple Parquet shards into one file")
-    p.add_argument("inputs", nargs="+", help="Parquet files, directories, or glob patterns (e.g., runs/*/*stats.parquet)")
+    p = argparse.ArgumentParser(
+        description="Merge multiple Parquet shards into one file"
+    )
+    p.add_argument(
+        "inputs",
+        nargs="+",
+        help="Parquet files, directories, or glob patterns (e.g., runs/*/*stats.parquet)",
+    )
     p.add_argument("--output", required=True, help="Destination Parquet file")
-    p.add_argument("--source-column", default=None, help="Optional column name capturing the shard path for each row")
-    p.add_argument("--compression", default="snappy", help="Parquet compression codec (default: snappy)")
-    p.add_argument("--overwrite", action="store_true", help="Replace the output file if it already exists")
+    p.add_argument(
+        "--source-column",
+        default=None,
+        help="Optional column name capturing the shard path for each row",
+    )
+    p.add_argument(
+        "--compression",
+        default="snappy",
+        help="Parquet compression codec (default: snappy)",
+    )
+    p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace the output file if it already exists",
+    )
     return p
 
 
@@ -85,7 +141,9 @@ def main(argv: list[str] | None = None) -> None:
     p = build_parser()
     args = p.parse_args(argv)
     inputs = _iter_input_paths(args.inputs)
-    merge_parquet(inputs, Path(args.output), args.source_column, args.compression, args.overwrite)
+    merge_parquet(
+        inputs, Path(args.output), args.source_column, args.compression, args.overwrite
+    )
 
 
 if __name__ == "__main__":

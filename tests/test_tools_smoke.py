@@ -3,9 +3,386 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import dendropy
+import numpy as np
 import pandas as pd
+import pytest
 
 from orthoglmm import tools
+
+
+def test_mapping_genus_and_tree_helper_edges(tmp_path: Path) -> None:
+    assert tools._parse_cols(None) is None
+    assert tools._parse_cols("left,right") == ("left", "right")
+    with pytest.raises(SystemExit, match="Expected two"):
+        tools._parse_cols("only_one")
+
+    mapping = tmp_path / "mapping.csv"
+    mapping.write_text("alias,canonical\nA_old,A\nb_old,B\n", encoding="utf-8")
+    loaded, cols = tools._load_mapping(
+        mapping,
+        cols=None,
+        casefold=True,
+        left_candidates=("alias",),
+        right_candidates=("canonical",),
+    )
+    assert cols == ("alias", "canonical")
+    assert loaded == {"a_old": "A", "b_old": "B"}
+    assert tools._apply_name_map("A_OLD", loaded, casefold=True) == "A"
+    assert tools._apply_name_map("C", loaded, casefold=True) == "C"
+
+    conflict = tmp_path / "conflict.csv"
+    conflict.write_text("alias,canonical\nA_old,A\nA_old,X\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="conflicting mapping"):
+        tools._load_mapping(
+            conflict,
+            cols=("alias", "canonical"),
+            casefold=False,
+            left_candidates=("alias",),
+            right_candidates=("canonical",),
+        )
+
+    assert tools._infer_genus("Canis_lupus", None, ["_"], casefold=False) == "Canis"
+    assert tools._infer_genus("Canis lupus", None, ["_"], casefold=False) == "Canis"
+    assert (
+        tools._infer_genus(
+            "CANIS_LUPUS", {"canis_lupus": "Canis"}, ["_"], casefold=True
+        )
+        == "Canis"
+    )
+
+    tree = dendropy.Tree.get(data="(A:1,B:1);", schema="newick")
+    assert tools._tree_leaf_labels(tree) == ["A", "B"]
+    tools._ensure_unique_tree_labels(["A", "B"], "dupes")
+    with pytest.raises(SystemExit, match="dupes"):
+        tools._ensure_unique_tree_labels(["A", "A"], "dupes")
+
+
+def test_tree_and_sweep_table_helper_edges(tmp_path: Path) -> None:
+    t1 = tmp_path / "a.tre"
+    t2 = tmp_path / "b.tre"
+    t1.write_text("(A:1);", encoding="utf-8")
+    t2.write_text("(B:1);", encoding="utf-8")
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{t2}\n{t1}\n", encoding="utf-8")
+
+    assert tools._iter_tree_paths(None, str(tree_list)) == [t1, t2]
+    assert tools._iter_tree_paths(str(tmp_path / "*.tre"), None) == [t1, t2]
+    with pytest.raises(SystemExit, match="Provide --tree-glob"):
+        tools._iter_tree_paths(None, None)
+    with pytest.raises(SystemExit, match="No trees found"):
+        tools._iter_tree_paths(str(tmp_path / "missing*.tre"), None)
+
+    args = argparse.Namespace(
+        tree_list=str(tree_list), trees=None, labels=["one", "two"]
+    )
+    assert tools._iter_tree_inputs(args) == [(str(t2), "one"), (str(t1), "two")]
+    with pytest.raises(SystemExit, match="labels length"):
+        tools._iter_tree_inputs(
+            argparse.Namespace(tree_list=str(tree_list), trees=None, labels=["one"])
+        )
+
+    sweep = tmp_path / "sweep.csv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG3"],
+            "test_mode": ["presence_absence", "copy_number", "presence_absence"],
+            "z_score": [2.0, 1.0, np.nan],
+        }
+    ).to_csv(sweep, index=False)
+    loaded = tools._load_sweep_table(
+        sweep,
+        id_col="orthogroup_id",
+        test_col="test_mode",
+        test_value="presence_absence",
+        z_col=None,
+    )
+    assert loaded["orthogroup_id"].tolist() == ["OG1"]
+    assert loaded["z"].tolist() == [2.0]
+    with pytest.raises(SystemExit, match="missing id column"):
+        tools._load_sweep_table(
+            sweep, id_col="missing", test_col=None, test_value=None, z_col=None
+        )
+
+    assert np.isnan(tools._top_k_overlap(pd.Series([1.0]), pd.Series([1.0]), 0))
+    assert tools._top_k_overlap(
+        pd.Series([3.0, 1.0], index=["A", "B"]),
+        pd.Series([2.0, 4.0], index=["A", "C"]),
+        1,
+    ) in {
+        0.0,
+        1.0,
+    }
+
+
+def test_residualization_helpers_cover_ols_sma_and_validation() -> None:
+    df = pd.DataFrame(
+        {
+            "trait": [1.0, 2.0, 4.0, np.nan],
+            "size": [1.0, 2.0, 3.0, 4.0],
+            "mass": [2.0, 1.0, 0.0, 5.0],
+        }
+    )
+    sub, y, X = tools._prepare_residualization_inputs(
+        df,
+        trait_column="trait",
+        covariate_columns=["size", "mass"],
+        log10_trait=False,
+        log10_covariates=False,
+    )
+    assert sub.index.tolist() == [0, 1, 2]
+    assert y.tolist() == [1.0, 2.0, 4.0]
+    assert X.shape == (3, 2)
+
+    ols_resid = tools._residualize_vectors(y, X, "ols")
+    design = np.column_stack([np.ones(len(y)), X])
+    np.testing.assert_allclose(
+        design.T @ ols_resid, np.zeros(design.shape[1]), atol=1e-12
+    )
+
+    sma_x = np.array([[1.0], [2.0], [3.0], [4.0]])
+    sma_y = np.array([2.0, 4.0, 6.0, 8.0])
+    np.testing.assert_allclose(
+        tools._residualize_vectors(sma_y, sma_x, "sma"), 0.0, atol=1e-12
+    )
+
+    _, log_y, log_X = tools._prepare_residualization_inputs(
+        pd.DataFrame({"trait": [10.0, 100.0], "size": [1.0, 10.0]}),
+        trait_column="trait",
+        covariate_columns=["size"],
+        log10_trait=True,
+        log10_covariates=True,
+    )
+    np.testing.assert_allclose(log_y, [1.0, 2.0])
+    np.testing.assert_allclose(log_X[:, 0], [0.0, 1.0])
+
+    with pytest.raises(SystemExit, match="Missing columns"):
+        tools._prepare_residualization_inputs(
+            df,
+            trait_column="missing",
+            covariate_columns=["size"],
+            log10_trait=False,
+            log10_covariates=False,
+        )
+    with pytest.raises(SystemExit, match="non-positive"):
+        tools._prepare_residualization_inputs(
+            pd.DataFrame({"trait": [0.0], "size": [1.0]}),
+            trait_column="trait",
+            covariate_columns=["size"],
+            log10_trait=True,
+            log10_covariates=False,
+        )
+    with pytest.raises(SystemExit, match="SMA requires exactly one"):
+        tools._residualize_vectors(y, X, "sma")
+    with pytest.raises(SystemExit, match="zero variance"):
+        tools._residualize_vectors(
+            np.array([1.0, 1.0, 1.0]), np.array([[1.0], [2.0], [3.0]]), "sma"
+        )
+
+
+def _node_scan_args(**overrides):
+    values = {
+        "min_clade_size": 3,
+        "min_out_size": 10,
+        "min_total_positives": 2,
+        "node_prefilter_topk": 100,
+        "node_prefilter_min_abs_score": 0.25,
+        "node_screen_backend": "jax-ridge",
+        "node_screen_topk": 50,
+        "node_screen_ridge_lambda": 0.01,
+        "node_screen_irls_steps": 4,
+        "node_screen_pad_nodes": 128,
+        "node_prune_similarity": 0.95,
+        "node_null_perms": 99,
+        "clade_blocks": 4,
+        "ridge_lambda": 1e-4,
+        "focal_ridge_lambda": 1e-4,
+        "neff_threshold": 20.0,
+        "rho_blend": 0.75,
+        "pad_length": 128,
+        "seed": 123,
+        "run_stepwise": True,
+        "stepwise_alpha": 0.01,
+        "max_origins": 3,
+        "node_null_task": "full",
+        "observed_summary": None,
+        "node_null_input": None,
+        "prep_npz": "prep.npz",
+        "species_tree": "species.nwk",
+        "gene_tree_glob": "*.nwk",
+        "gene_tree_list": None,
+        "out_prefix": "out",
+        "workers": 2,
+        "worker_threads": 1,
+        "node_null_shard_index": 0,
+        "node_null_n_shards": 1,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def test_node_scan_config_validation_and_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = _node_scan_args()
+    config = tools._node_scan_config_from_args(args)
+    assert config.min_clade_size == 3
+    assert config.node_screen_backend == "jax-ridge"
+    assert config.run_stepwise is True
+
+    tools._validate_node_scan_args(args)
+    tools._validate_node_scan_args(
+        _node_scan_args(
+            node_null_task="apply",
+            prep_npz=None,
+            species_tree=None,
+            gene_tree_glob=None,
+            observed_summary="observed.csv",
+            node_null_input=["null.csv"],
+        )
+    )
+    with pytest.raises(SystemExit, match="apply requires"):
+        tools._validate_node_scan_args(_node_scan_args(node_null_task="apply"))
+    with pytest.raises(SystemExit, match="fit requires"):
+        tools._validate_node_scan_args(
+            _node_scan_args(
+                node_null_task="fit", gene_tree_glob=None, gene_tree_list=None
+            )
+        )
+
+    calls = []
+
+    def fake_apply(**kwargs):
+        calls.append(("apply", kwargs))
+        return {"summary": "apply.csv"}
+
+    def fake_fit(**kwargs):
+        calls.append(("fit", kwargs))
+        return {"null": "fit.csv"}
+
+    def fake_full(**kwargs):
+        calls.append(("full", kwargs))
+        return {"summary": "full.csv"}
+
+    monkeypatch.setattr(tools, "run_node_scan_apply_shards", fake_apply, raising=False)
+    monkeypatch.setattr(tools, "run_node_scan_fit_shard", fake_fit, raising=False)
+    monkeypatch.setattr(tools, "run_node_scan", fake_full, raising=False)
+
+    # Patch the imported functions by intercepting the helper's module globals after import.
+    import orthoglmm.node_scan as node_scan
+
+    monkeypatch.setattr(node_scan, "run_node_scan_apply_shards", fake_apply)
+    monkeypatch.setattr(node_scan, "run_node_scan_fit_shard", fake_fit)
+    monkeypatch.setattr(node_scan, "run_node_scan", fake_full)
+
+    assert tools._run_node_scan_for_task(
+        _node_scan_args(
+            node_null_task="apply",
+            observed_summary="obs.csv",
+            node_null_input=["n.csv"],
+        ),
+        config,
+    ) == {"summary": "apply.csv"}
+    assert tools._run_node_scan_for_task(
+        _node_scan_args(node_null_task="fit"), config
+    ) == {"null": "fit.csv"}
+    assert tools._run_node_scan_for_task(
+        _node_scan_args(node_null_task="full"), config
+    ) == {"summary": "full.csv"}
+    assert [name for name, _ in calls] == ["apply", "fit", "full"]
+
+
+def _sequence_triage_args(**overrides):
+    values = {
+        "prep_npz": "prep.npz",
+        "out_csv": "sequence.csv",
+        "gene_tree_glob": "*.nwk",
+        "gene_tree_list": None,
+        "species_tree": "species.nwk",
+        "orthogroup_sequences_dir": "seqs",
+        "targets_csv": "targets.csv",
+        "stem_clades_csv": "stems.csv",
+        "count_matrix": "counts.tsv",
+        "count_matrix_sep": "\t",
+        "min_prevalence": 0.8,
+        "length_sd_frac": 0.15,
+        "rer_epsilon": 1e-6,
+        "relaxed_max_copy": 2,
+        "relaxed_max_multicopy_species": 1,
+        "relaxed_max_multicopy_fraction": 0.05,
+        "disable_count_copy_prefilter": True,
+        "stem_min_clade_size": 3,
+        "stem_min_out_size": 10,
+        "stem_min_positive_count": 2,
+        "stem_min_positive_fraction": 0.5,
+        "stem_null_perms": 99,
+        "stem_seed": 7,
+        "prime_fdr_alpha": 0.05,
+        "weak_fdr_alpha": 0.1,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def test_trait_evolution_and_sequence_triage_argument_plumbing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trait_args = argparse.Namespace(
+        tree="tree.nwk",
+        phenotype_csv="traits.csv",
+        species_column="Species",
+        trait_column="Trait",
+        out_csv="out.csv",
+        out_json="out.json",
+        rscript="/usr/bin/Rscript",
+    )
+    script = Path("diagnostics.R")
+    assert tools._trait_evolution_command(
+        trait_args, rscript=trait_args.rscript, script_path=script
+    ) == [
+        "/usr/bin/Rscript",
+        "diagnostics.R",
+        "--tree",
+        "tree.nwk",
+        "--phenotype-csv",
+        "traits.csv",
+        "--species-column",
+        "Species",
+        "--trait-column",
+        "Trait",
+        "--out-csv",
+        "out.csv",
+        "--out-json",
+        "out.json",
+    ]
+    trait_args.out_json = None
+    assert "--out-json" not in tools._trait_evolution_command(
+        trait_args, rscript=trait_args.rscript, script_path=script
+    )
+
+    seq_args = _sequence_triage_args()
+    kwargs = tools._sequence_triage_kwargs(seq_args)
+    assert set(kwargs) == set(tools._SEQUENCE_TRIAGE_ARG_NAMES)
+    assert kwargs["prep_npz"] == "prep.npz"
+    assert kwargs["disable_count_copy_prefilter"] is True
+
+    import orthoglmm.sequence_triage as sequence_triage
+
+    calls = []
+
+    def fake_run_sequence_triage(**run_kwargs):
+        calls.append(run_kwargs)
+        return {"targets": "sequence.csv", "summary": "summary.json"}
+
+    monkeypatch.setattr(
+        sequence_triage, "run_sequence_triage", fake_run_sequence_triage
+    )
+    tools.cmd_flag_sequence_targets(seq_args)
+
+    assert calls == [kwargs]
+    out = capsys.readouterr().out
+    assert "Wrote sequence triage targets to sequence.csv" in out
+    assert "Wrote sequence triage summary to summary.json" in out
 
 
 def test_tree_batch_rename_residualize_and_sweep_summary(tmp_path: Path) -> None:
@@ -37,7 +414,13 @@ def test_tree_batch_rename_residualize_and_sweep_summary(tmp_path: Path) -> None
     assert report.exists()
 
     trait_csv = tmp_path / "traits.csv"
-    df = pd.DataFrame({"Species": ["A", "B", "C"], "trait": [1.0, 2.0, 3.0], "size": [10.0, 11.0, 13.0]})
+    df = pd.DataFrame(
+        {
+            "Species": ["A", "B", "C"],
+            "trait": [1.0, 2.0, 3.0],
+            "size": [10.0, 11.0, 13.0],
+        }
+    )
     df.to_csv(trait_csv, index=False)
     resid_out = tmp_path / "traits_resid.csv"
     resid_args = argparse.Namespace(

@@ -1,7 +1,20 @@
 import os
+from argparse import Namespace
 import subprocess
 import sys
 from pathlib import Path
+
+from scripts.run_pipeline import (
+    _run,
+    build_calibrate_command,
+    build_parser,
+    build_prepare_command,
+    build_qq_command,
+    build_solver_command,
+    main as pipeline_main,
+    run_one_trait,
+    validate_pipeline_args,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -52,4 +65,243 @@ def test_run_pipeline_requires_species_tree_for_fixed_trait_clade(tmp_path: Path
     )
 
     assert proc.returncode != 0
-    assert "--species-tree is required when using --solver-null-scheme fixed_trait_clade" in proc.stderr
+    assert (
+        "--species-tree is required when using --solver-null-scheme fixed_trait_clade"
+        in proc.stderr
+    )
+
+
+def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "--species-list",
+            "species.txt",
+            "--cov-matrix",
+            "cov.txt",
+            "--phenotype-file",
+            "traits.tsv",
+            "--phenotype-columns",
+            "TraitA",
+            "TraitB",
+            "--count-matrix",
+            "counts.tsv",
+            "--covariate-columns",
+            "GC",
+            "BUSCO",
+            "--solver-null-scheme",
+            "fixed_trait_clade",
+            "--species-tree",
+            "species.nwk",
+            "--outdir",
+            str(tmp_path),
+        ]
+    )
+
+    validate_pipeline_args(args, parser)
+    assert args.phenotype_columns == ["TraitA", "TraitB"]
+    assert args.covariate_columns == ["GC", "BUSCO"]
+    assert args.count_matrix == "counts.tsv"
+
+    missing_tree = parser.parse_args(
+        [
+            "--species-list",
+            "species.txt",
+            "--cov-matrix",
+            "cov.txt",
+            "--phenotype-file",
+            "traits.tsv",
+            "--phenotype-columns",
+            "TraitA",
+            "--count-matrix",
+            "counts.tsv",
+            "--solver-null-scheme",
+            "clade",
+        ]
+    )
+    try:
+        validate_pipeline_args(missing_tree, parser)
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError(
+            "expected parser error for clade calibration without species tree"
+        )
+
+
+def _pipeline_args(**overrides):
+    base = dict(
+        species_list="species.txt",
+        cov_matrix="cov.txt",
+        phenotype_file="traits.tsv",
+        busco_column=None,
+        covariate_columns=None,
+        count_matrix="counts.tsv",
+        count_matrix_sep="\t",
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        ridge_lambda=0.05,
+        neff_threshold=15.0,
+        solver_null_ogs=11,
+        solver_null_perms=22,
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_binning="matched",
+        solver_null_min_pool=33,
+        solver_presence_bins=4,
+        solver_copy_bins=5,
+        solver_reps_per_bin=6,
+        seed=7,
+        top_n=8,
+        species_tree="species.nwk",
+        outdir="runs",
+    )
+    base.update(overrides)
+    return Namespace(**base)
+
+
+def test_run_pipeline_command_builders_preserve_multi_covariates_and_count_matrix():
+    args = _pipeline_args(covariate_columns=["GC", "BUSCO"], busco_column="BUSCO")
+
+    prep = build_prepare_command(args, "Trait", "out/Trait/prep")
+    solver = build_solver_command(args, "out/Trait/prep", "stats.csv", "meta.json")
+    calibrate = build_calibrate_command(
+        args, "out/Trait/prep", "stats.csv", "meta.json", "calibrated"
+    )
+    qq = build_qq_command("calibrated", "qq")
+
+    cov_idx = prep.index("--covariate-columns")
+    assert prep[cov_idx : cov_idx + 3] == ["--covariate-columns", "GC", "BUSCO"]
+    assert prep[prep.index("--busco-column") + 1] == "BUSCO"
+    assert solver[solver.index("--count-matrix") + 1] == "counts.tsv"
+    assert solver[solver.index("--count-matrix-sep") + 1] == "\t"
+    assert calibrate[calibrate.index("--species-tree") + 1] == "species.nwk"
+    assert calibrate[calibrate.index("--solver-null-ogs") + 1] == "11"
+    assert qq == [
+        sys.executable,
+        "-m",
+        "orthoglmm.qq_plots",
+        "--summary_csv",
+        "calibrated_genome_wide_stats.csv",
+        "--outdir",
+        "qq",
+    ]
+
+
+def test_run_pipeline_gene_tree_sources_and_non_clade_calibration():
+    list_args = _pipeline_args(
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_list="trees.txt",
+        solver_null_scheme="phylo_matched",
+    )
+    glob_args = _pipeline_args(
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_glob="data/*.nwk",
+        gene_tree_list=None,
+        species_tree=None,
+        solver_null_scheme="iid",
+    )
+
+    list_solver = build_solver_command(list_args, "prep", "stats.csv", "meta.json")
+    glob_cal = build_calibrate_command(
+        glob_args, "prep", "stats.csv", "meta.json", "calibrated"
+    )
+
+    assert list_solver[list_solver.index("--gene-tree-list") + 1] == "trees.txt"
+    assert "--species-tree" not in glob_cal
+    assert glob_cal[glob_cal.index("--gene-tree-glob") + 1] == "data/*.nwk"
+
+
+def test_run_one_trait_uses_builders_without_executing_subprocesses(
+    tmp_path: Path, monkeypatch
+):
+    args = _pipeline_args(
+        outdir=str(tmp_path),
+        covariate_columns=["GC"],
+        busco_column="BUSCO",
+    )
+    calls = []
+
+    def fake_run(cmd, label):
+        calls.append((cmd, label))
+
+    monkeypatch.setattr("scripts.run_pipeline._run", fake_run)
+
+    trait_dir = run_one_trait(args, "Trait")
+
+    assert trait_dir == tmp_path / "Trait"
+    assert trait_dir.exists()
+    assert len(calls) == 4
+    assert calls[0][0][1] == "scripts/prepare_data.py"
+    assert calls[1][0][1] == "scripts/run_ridge_solver.py"
+    assert calls[2][0][1] == "scripts/calibrate.py"
+    assert calls[3][0][1:3] == ["-m", "orthoglmm.qq_plots"]
+    assert all("[Trait]" in label for _, label in calls)
+
+
+def test_run_pipeline_run_helper_success_and_failure(monkeypatch, capsys):
+    class Result:
+        def __init__(self, returncode):
+            self.returncode = returncode
+
+    calls = []
+
+    def fake_run(cmd, check=False):
+        calls.append((cmd, check))
+        return Result(0)
+
+    monkeypatch.setattr("scripts.run_pipeline.subprocess.run", fake_run)
+    _run(["echo", "ok"], "success step")
+    assert calls == [(["echo", "ok"], False)]
+    assert "success step" in capsys.readouterr().out
+
+    def fake_fail(cmd, check=False):
+        return Result(9)
+
+    monkeypatch.setattr("scripts.run_pipeline.subprocess.run", fake_fail)
+    try:
+        _run(["false"], "failed step")
+    except SystemExit as exc:
+        assert exc.code == 9
+    else:
+        raise AssertionError("expected SystemExit from failed subprocess")
+    assert "FAILED" in capsys.readouterr().err
+
+
+def test_run_pipeline_main_orchestrates_multiple_traits_without_subprocesses(
+    tmp_path: Path, monkeypatch, capsys
+):
+    seen_traits = []
+
+    def fake_run_one_trait(args, trait):
+        seen_traits.append((trait, args.outdir))
+        path = Path(args.outdir) / trait
+        path.mkdir(parents=True)
+        return path
+
+    monkeypatch.setattr("scripts.run_pipeline.run_one_trait", fake_run_one_trait)
+
+    pipeline_main(
+        [
+            "--species-list",
+            "species.txt",
+            "--cov-matrix",
+            "cov.txt",
+            "--phenotype-file",
+            "traits.tsv",
+            "--phenotype-columns",
+            "TraitA",
+            "TraitB",
+            "--count-matrix",
+            "counts.tsv",
+            "--outdir",
+            str(tmp_path),
+        ]
+    )
+
+    assert seen_traits == [("TraitA", str(tmp_path)), ("TraitB", str(tmp_path))]
+    out = capsys.readouterr().out
+    assert "Pipeline complete" in out
+    assert "TraitA:" in out
+    assert "TraitB:" in out

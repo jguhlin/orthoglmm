@@ -7,15 +7,37 @@ from pathlib import Path
 import pandas as pd
 
 
-def main(args: argparse.Namespace) -> None:
-    gw = pd.read_csv(args.genome_wide)
-    rich = pd.read_csv(args.top_rich) if Path(args.top_rich).exists() else pd.read_csv(args.top_simple)
+def choose_rich_candidates_path(top_rich: str | Path, top_simple: str | Path) -> Path:
+    rich = Path(top_rich)
+    return rich if rich.exists() else Path(top_simple)
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    gw.to_csv(out_dir / "genome_wide_stats.csv", index=False)
-    rich.to_csv(out_dir / "top_candidates_rich.csv", index=False)
-    print(f"Wrote summaries to {out_dir}")
+
+def load_summary_tables(
+    genome_wide: str | Path, top_simple: str | Path, top_rich: str | Path
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    gw = pd.read_csv(genome_wide)
+    rich = pd.read_csv(choose_rich_candidates_path(top_rich, top_simple))
+    return gw, rich
+
+
+def write_summary_tables(
+    gw: pd.DataFrame, rich: pd.DataFrame, out_dir: str | Path
+) -> dict[str, Path]:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    outputs = {
+        "genome_wide": out / "genome_wide_stats.csv",
+        "top_candidates_rich": out / "top_candidates_rich.csv",
+    }
+    gw.to_csv(outputs["genome_wide"], index=False)
+    rich.to_csv(outputs["top_candidates_rich"], index=False)
+    return outputs
+
+
+def main(args: argparse.Namespace) -> None:
+    gw, rich = load_summary_tables(args.genome_wide, args.top_simple, args.top_rich)
+    write_summary_tables(gw, rich, args.out_dir)
+    print(f"Wrote summaries to {Path(args.out_dir)}")
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -40,7 +40,11 @@ from orthoglmm.nulls import (
     isotonic_decreasing_fit,
 )
 from orthoglmm.permutation import derive_clade_blocks
-from orthoglmm.pipeline_io import compute_bridge_weights, load_count_matrix, matrix_to_predictors
+from orthoglmm.pipeline_io import (
+    compute_bridge_weights,
+    load_count_matrix,
+    matrix_to_predictors,
+)
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust, find_optimal_rho
@@ -53,8 +57,14 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
 def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
     """Rank calibrated hits with deterministic tie-breaking at empirical floors."""
     ranked = df.copy()
-    ranked["_rank_p_calibrated"] = pd.to_numeric(ranked["p_val_calibrated"], errors="coerce")
-    z_values = ranked["z_score"] if "z_score" in ranked.columns else pd.Series(np.nan, index=ranked.index)
+    ranked["_rank_p_calibrated"] = pd.to_numeric(
+        ranked["p_val_calibrated"], errors="coerce"
+    )
+    z_values = (
+        ranked["z_score"]
+        if "z_score" in ranked.columns
+        else pd.Series(np.nan, index=ranked.index)
+    )
     ranked["_rank_abs_z"] = pd.to_numeric(z_values, errors="coerce").abs()
     ranked = ranked.sort_values(
         ["_rank_p_calibrated", "_rank_abs_z", "orthogroup_id", "test_mode"],
@@ -89,7 +99,9 @@ def _memory_status_mb() -> str:
                     rss_mb = float(line.split()[1]) / 1024.0
                     break
     except Exception as exc:
-        warnings.warn(f"Could not read /proc/self/status for memory log: {exc}", RuntimeWarning)
+        warnings.warn(
+            f"Could not read /proc/self/status for memory log: {exc}", RuntimeWarning
+        )
 
     maxrss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # Linux reports ru_maxrss in KiB; macOS reports bytes. The cluster is Linux,
@@ -124,10 +136,14 @@ def _selected_predictor_fingerprint(
     return hash_jsonable(payload)
 
 
-def _clade_blocks_payload(clade_blocks: list[np.ndarray] | None) -> list[list[int]] | None:
+def _clade_blocks_payload(
+    clade_blocks: list[np.ndarray] | None,
+) -> list[list[int]] | None:
     if clade_blocks is None:
         return None
-    return [list(map(int, np.asarray(block, dtype=int).tolist())) for block in clade_blocks]
+    return [
+        list(map(int, np.asarray(block, dtype=int).tolist())) for block in clade_blocks
+    ]
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
@@ -141,7 +157,9 @@ def _generate_chunk(entry: dict, ctx: dict) -> np.ndarray:
     n_species = ctx["n_species"]
     if mode == "pagel":
         return np.asarray(
-            simulate_lambda_nulls(entry["jax_key"], sims, ctx["phylo_cov"], ctx["lam_hat"])
+            simulate_lambda_nulls(
+                entry["jax_key"], sims, ctx["phylo_cov"], ctx["lam_hat"]
+            )
         ).reshape(-1)
     rng = np.random.default_rng(entry["np_seed"])
     if mode == "iid":
@@ -149,7 +167,9 @@ def _generate_chunk(entry: dict, ctx: dict) -> np.ndarray:
     if mode == "clade":
         block_map = ctx.get("block_map")
         if block_map is None:
-            raise ValueError("Clade null mode requested but no species tree blocks were provided")
+            raise ValueError(
+                "Clade null mode requested but no species tree blocks were provided"
+            )
         block_vals = rng.standard_normal((ctx["n_blocks"], sims))
         chunk = block_vals[block_map]
         noise = ctx.get("clade_noise", 0.0)
@@ -159,7 +179,9 @@ def _generate_chunk(entry: dict, ctx: dict) -> np.ndarray:
     raise ValueError(f"Unsupported null mode: {mode}")
 
 
-def _build_plan(mode_sequence: list[str], total_draws: int, batch: int, seed: int) -> tuple[list[dict], dict[str, int]]:
+def _build_plan(
+    mode_sequence: list[str], total_draws: int, batch: int, seed: int
+) -> tuple[list[dict], dict[str, int]]:
     base = total_draws // len(mode_sequence)
     rem = total_draws % len(mode_sequence)
     entry_targets: list[tuple[str, int]] = []
@@ -168,7 +190,9 @@ def _build_plan(mode_sequence: list[str], total_draws: int, batch: int, seed: in
         if alloc > 0:
             entry_targets.append((mode, alloc))
     if not entry_targets:
-        raise ValueError("Number of null draws must be at least the number of mix components")
+        raise ValueError(
+            "Number of null draws must be at least the number of mix components"
+        )
 
     mode_counts: dict[str, int] = {}
     for mode, alloc in entry_targets:
@@ -230,10 +254,16 @@ def _load_prep_bundle(prep_path: str) -> dict:
 
 def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
     pcs = prep.get("pc_covariates", None)
-    return bool(pcs is not None and getattr(pcs, "size", 0) > 0 and prep.get("n_eff", np.nan) < neff_threshold)
+    return bool(
+        pcs is not None
+        and getattr(pcs, "size", 0) > 0
+        and prep.get("n_eff", np.nan) < neff_threshold
+    )
 
 
-def _permute_within_blocks(values: np.ndarray, blocks: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+def _permute_within_blocks(
+    values: np.ndarray, blocks: list[np.ndarray], rng: np.random.Generator
+) -> np.ndarray:
     out = np.asarray(values, float).copy()
     for block in blocks:
         block = np.asarray(block, dtype=int)
@@ -288,11 +318,20 @@ def _generate_solver_null_batch(
     if n_null <= 0:
         return np.empty((0, phenotype.size), dtype=float)
     if resolved_scheme == "iid":
-        return np.vstack([rng.permutation(phenotype) for _ in range(n_null)]).astype(float)
+        return np.vstack([rng.permutation(phenotype) for _ in range(n_null)]).astype(
+            float
+        )
     if resolved_scheme == "clade":
         if clade_blocks is None:
-            raise ValueError("--species-tree is required for --solver-null-scheme clade")
-        return np.vstack([_permute_within_blocks(phenotype, clade_blocks, rng) for _ in range(n_null)]).astype(float)
+            raise ValueError(
+                "--species-tree is required for --solver-null-scheme clade"
+            )
+        return np.vstack(
+            [
+                _permute_within_blocks(phenotype, clade_blocks, rng)
+                for _ in range(n_null)
+            ]
+        ).astype(float)
     if resolved_scheme == "liability":
         return simulate_liability_threshold_nulls(
             phenotype,
@@ -326,9 +365,14 @@ def _generate_solver_response_permutation_indices(
         return np.empty((0, int(n_species)), dtype=int)
     if resolved_scheme == "fixed_trait_clade":
         if clade_blocks is None:
-            raise ValueError("--species-tree is required for --solver-null-scheme fixed_trait_clade")
+            raise ValueError(
+                "--species-tree is required for --solver-null-scheme fixed_trait_clade"
+            )
         return np.vstack(
-            [_clade_permutation_indices(n_species, clade_blocks, rng) for _ in range(n_null)]
+            [
+                _clade_permutation_indices(n_species, clade_blocks, rng)
+                for _ in range(n_null)
+            ]
         ).astype(int)
     raise ValueError(f"Unsupported solver response null scheme: {resolved_scheme}")
 
@@ -392,7 +436,9 @@ def _build_solver_bin_metadata(
         mode_meta["copy_number"][og_id] = {
             "mean_count": mean_count,
             "zero_fraction": zero_fraction,
-            "valid_representative": bool(np.isfinite(mean_count) and np.nanvar(counts) > 0),
+            "valid_representative": bool(
+                np.isfinite(mean_count) and np.nanvar(counts) > 0
+            ),
         }
 
     mean_edges = _quantile_edges(copy_means, copy_bins)
@@ -438,15 +484,19 @@ def _attach_solver_raw_p_metadata(
         "copy_number": "copy_number",
     }
     tmp = df.copy()
-    tmp["_solver_mode"] = tmp.get("test_mode", pd.Series("presence_absence", index=tmp.index)).map(
-        lambda x: mode_alias.get(str(x), str(x))
-    )
+    tmp["_solver_mode"] = tmp.get(
+        "test_mode", pd.Series("presence_absence", index=tmp.index)
+    ).map(lambda x: mode_alias.get(str(x), str(x)))
     tmp["_solver_raw_p"] = pd.to_numeric(tmp[p_col], errors="coerce")
-    grouped = tmp.groupby(["_solver_mode", tmp["orthogroup_id"].astype(str)])["_solver_raw_p"].min()
+    grouped = tmp.groupby(["_solver_mode", tmp["orthogroup_id"].astype(str)])[
+        "_solver_raw_p"
+    ].min()
     for (mode_name, og_id), raw_p in grouped.items():
         meta = mode_meta.get(str(mode_name), {}).get(str(og_id))
         if meta is not None:
-            meta["observed_raw_p"] = float(raw_p) if np.isfinite(raw_p) else float("nan")
+            meta["observed_raw_p"] = (
+                float(raw_p) if np.isfinite(raw_p) else float("nan")
+            )
 
 
 def _select_representatives_by_bin(
@@ -483,11 +533,19 @@ def _select_representatives_by_bin(
         for bin_id in sorted(set(neutral) | set(fallback)):
             pool = neutral.get(bin_id, [])[:]
             rng.shuffle(pool)
-            fallback_pool = [og_id for _, og_id in sorted(fallback.get(bin_id, []), reverse=True)]
-            pools[bin_id] = pool + [og_id for og_id in fallback_pool if og_id not in set(pool)]
+            fallback_pool = [
+                og_id for _, og_id in sorted(fallback.get(bin_id, []), reverse=True)
+            ]
+            pools[bin_id] = pool + [
+                og_id for og_id in fallback_pool if og_id not in set(pool)
+            ]
 
     reps_per_bin = max(1, int(reps_per_bin))
-    cap = int(n_select) if int(n_select) > 0 else sum(min(len(v), reps_per_bin) for v in pools.values())
+    cap = (
+        int(n_select)
+        if int(n_select) > 0
+        else sum(min(len(v), reps_per_bin) for v in pools.values())
+    )
     selected: dict[str, list[str]] = {bin_id: [] for bin_id in sorted(pools)}
     while sum(len(v) for v in selected.values()) < cap:
         added = False
@@ -505,7 +563,9 @@ def _select_representatives_by_bin(
     return {k: v for k, v in selected.items() if v}
 
 
-_SOLVER_DESIGN_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+_SOLVER_DESIGN_CACHE: dict[
+    tuple, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
+] = {}
 
 
 def _cached_solver_design(
@@ -605,12 +665,18 @@ def _solver_result_for_mode(
     )
 
 
-def _load_predictor_map(args: argparse.Namespace, species_list: list[str]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+def _load_predictor_map(
+    args: argparse.Namespace, species_list: list[str]
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     predictors: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     if getattr(args, "count_matrix", None):
-        family_ids, counts = load_count_matrix(args.count_matrix, species_list, sep=args.count_matrix_sep)
+        family_ids, counts = load_count_matrix(
+            args.count_matrix, species_list, sep=args.count_matrix_sep
+        )
         for fam_id, row in zip(family_ids, counts):
-            predictors[str(fam_id)] = tuple(np.asarray(x, float) for x in matrix_to_predictors(row))
+            predictors[str(fam_id)] = tuple(
+                np.asarray(x, float) for x in matrix_to_predictors(row)
+            )
         return predictors
 
     if getattr(args, "gene_tree_list", None):
@@ -662,7 +728,9 @@ def _select_solver_null_orthogroups(
         meta.append({"og_id": og_id, "n_present": n_present, "prevalence": prevalence})
 
     if not meta:
-        raise ValueError("No overlapping orthogroups available for solver-permutation calibration")
+        raise ValueError(
+            "No overlapping orthogroups available for solver-permutation calibration"
+        )
 
     if n_select <= 0 or n_select >= len(meta):
         return sorted(m["og_id"] for m in meta)
@@ -722,7 +790,11 @@ def _calibrate_mode_from_pooled_null(
 
     p_emp = mid_p_from_abs_array(obs, null_pool)
     finite_pairs = np.isfinite(abs_obs) & np.isfinite(p_emp)
-    unique_obs = np.unique(abs_obs[finite_pairs]) if np.any(finite_pairs) else np.array([], dtype=float)
+    unique_obs = (
+        np.unique(abs_obs[finite_pairs])
+        if np.any(finite_pairs)
+        else np.array([], dtype=float)
+    )
 
     if null_pool.size < min_pool or unique_obs.size < 2:
         return p_emp, {
@@ -760,20 +832,108 @@ def _expand_paths(patterns: list[str]) -> list[Path]:
     return sorted(out)
 
 
-def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool) -> dict:
+def _validate_solver_null_chunk(chunk_index: int, n_chunks: int) -> None:
+    if chunk_index < 0 or chunk_index >= n_chunks:
+        raise ValueError(
+            "--solver-null-chunk-index must be in [0, --solver-null-n-chunks)"
+        )
+
+
+def _solver_null_chunk_task_count(
+    total_task_count: int, n_chunks: int, chunk_index: int
+) -> int:
+    _validate_solver_null_chunk(chunk_index, n_chunks)
+    if chunk_index >= total_task_count:
+        return 0
+    return ((total_task_count - 1 - chunk_index) // n_chunks) + 1
+
+
+def _task_belongs_to_solver_null_chunk(
+    task_index: int, n_chunks: int, chunk_index: int
+) -> bool:
+    _validate_solver_null_chunk(chunk_index, n_chunks)
+    return int(task_index) % int(n_chunks) == int(chunk_index)
+
+
+def _selected_ogs_for_settings_hash(state: dict) -> list[str]:
+    if state["resolved_binning"] == "global":
+        return list(state.get("selected_ogs", []))
+    return [
+        og_id
+        for by_bin in state.get("selected_by_mode", {}).values()
+        for og_ids in by_bin.values()
+        for og_id in og_ids
+    ]
+
+
+def _solver_settings_payload(
+    *,
+    args: argparse.Namespace,
+    state: dict,
+    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    clade_blocks: list[np.ndarray] | None,
+    resolved_scheme: str,
+    resolved_binning: str,
+) -> dict[str, object]:
+    selected_for_hash = _selected_ogs_for_settings_hash(state)
+    return {
+        "version": 2,
+        "calibration_backend": "solver_permutation",
+        "resolved_scheme": resolved_scheme,
+        "requested_scheme": args.solver_null_scheme,
+        "resolved_binning": resolved_binning,
+        "requested_binning": args.solver_null_binning,
+        "solver_null_ogs": args.solver_null_ogs,
+        "solver_null_perms": args.solver_null_perms,
+        "solver_presence_bins": args.solver_presence_bins,
+        "solver_copy_bins": args.solver_copy_bins,
+        "solver_reps_per_bin": args.solver_reps_per_bin,
+        "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
+        "clade_blocks": _clade_blocks_payload(clade_blocks),
+        "clade_blocks_target": args.clade_blocks,
+        "seed": args.seed,
+        "rho_blend": args.rho_blend,
+        "ridge_lambda": args.ridge_lambda,
+        "neff_threshold": args.neff_threshold,
+        "pad_length": state["pad_length"],
+        "bridge_scale": args.bridge_scale,
+        "bridge_r2_disable": args.bridge_r2_disable,
+        "selected_ogs": state.get("selected_ogs"),
+        "selected_by_mode": state.get("selected_by_mode"),
+        "selected_predictor_fingerprint": _selected_predictor_fingerprint(
+            predictor_map, selected_for_hash
+        ),
+    }
+
+
+def _solver_state(
+    df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool
+) -> dict:
     species_list = prep.get("species_list")
     if not species_list:
-        raise ValueError("prep NPZ must include species_list for solver-permutation calibration")
+        raise ValueError(
+            "prep NPZ must include species_list for solver-permutation calibration"
+        )
     predictor_map = _load_predictor_map(args, species_list)
     candidate_ids = set(df["orthogroup_id"].astype(str))
-    lam_hat, _ = estimate_pagels_lambda(np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float))
-    resolved_scheme = _resolve_solver_null_scheme(args.solver_null_scheme, np.asarray(prep["phenotype"], float))
-    resolved_binning = _resolve_solver_null_binning(args.solver_null_binning, resolved_scheme)
+    lam_hat, _ = estimate_pagels_lambda(
+        np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float)
+    )
+    resolved_scheme = _resolve_solver_null_scheme(
+        args.solver_null_scheme, np.asarray(prep["phenotype"], float)
+    )
+    resolved_binning = _resolve_solver_null_binning(
+        args.solver_null_binning, resolved_scheme
+    )
     clade_blocks = None
     if resolved_scheme in {"clade", "fixed_trait_clade"}:
         if not args.species_tree:
-            raise ValueError(f"--species-tree is required for --solver-null-scheme {resolved_scheme}")
-        clade_blocks = derive_clade_blocks(args.species_tree, species_list, target_blocks=args.clade_blocks)
+            raise ValueError(
+                f"--species-tree is required for --solver-null-scheme {resolved_scheme}"
+            )
+        clade_blocks = derive_clade_blocks(
+            args.species_tree, species_list, target_blocks=args.clade_blocks
+        )
 
     null_phenotypes = None
     null_response_permutation_indices = None
@@ -785,12 +945,14 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
                 int(args.solver_null_perms),
                 axis=0,
             )
-            null_response_permutation_indices = _generate_solver_response_permutation_indices(
-                n_species=len(species_list),
-                resolved_scheme=resolved_scheme,
-                n_null=args.solver_null_perms,
-                clade_blocks=clade_blocks,
-                rng=rng,
+            null_response_permutation_indices = (
+                _generate_solver_response_permutation_indices(
+                    n_species=len(species_list),
+                    resolved_scheme=resolved_scheme,
+                    n_null=args.solver_null_perms,
+                    clade_blocks=clade_blocks,
+                    rng=rng,
+                )
             )
         else:
             null_phenotypes = _generate_solver_null_batch(
@@ -811,7 +973,9 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
         "resolved_binning": resolved_binning,
         "null_phenotypes": null_phenotypes,
         "null_response_permutation_indices": null_response_permutation_indices,
-        "pad_length": args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"])),
+        "pad_length": (
+            args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
+        ),
     }
 
     if resolved_binning == "global":
@@ -822,7 +986,9 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
             args.seed,
         )
         if not selected_ogs:
-            raise ValueError("Solver-permutation calibration did not select any orthogroups")
+            raise ValueError(
+                "Solver-permutation calibration did not select any orthogroups"
+            )
         state["selected_ogs"] = selected_ogs
     elif resolved_binning == "matched":
         mode_meta, bin_payload = _build_solver_bin_metadata(
@@ -849,55 +1015,36 @@ def _solver_state(df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, inc
             ),
         }
         if not any(selected_by_mode[mode] for mode in selected_by_mode):
-            raise ValueError("Matched solver-permutation calibration did not select any representative orthogroups")
+            raise ValueError(
+                "Matched solver-permutation calibration did not select any representative orthogroups"
+            )
         state["mode_meta"] = mode_meta
         state["bin_payload"] = bin_payload
         state["selected_by_mode"] = selected_by_mode
     else:
         raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
 
-    if resolved_binning == "global":
-        selected_for_hash = list(state.get("selected_ogs", []))
-    else:
-        selected_for_hash = [
-            og_id
-            for by_bin in state.get("selected_by_mode", {}).values()
-            for og_ids in by_bin.values()
-            for og_id in og_ids
-        ]
-
-    settings_payload = {
-        "version": 2,
-        "calibration_backend": "solver_permutation",
-        "resolved_scheme": resolved_scheme,
-        "requested_scheme": args.solver_null_scheme,
-        "resolved_binning": resolved_binning,
-        "requested_binning": args.solver_null_binning,
-        "solver_null_ogs": args.solver_null_ogs,
-        "solver_null_perms": args.solver_null_perms,
-        "solver_presence_bins": args.solver_presence_bins,
-        "solver_copy_bins": args.solver_copy_bins,
-        "solver_reps_per_bin": args.solver_reps_per_bin,
-        "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
-        "clade_blocks": _clade_blocks_payload(clade_blocks),
-        "clade_blocks_target": args.clade_blocks,
-        "seed": args.seed,
-        "rho_blend": args.rho_blend,
-        "ridge_lambda": args.ridge_lambda,
-        "neff_threshold": args.neff_threshold,
-        "pad_length": state["pad_length"],
-        "bridge_scale": args.bridge_scale,
-        "bridge_r2_disable": args.bridge_r2_disable,
-        "selected_ogs": state.get("selected_ogs"),
-        "selected_by_mode": state.get("selected_by_mode"),
-        "selected_predictor_fingerprint": _selected_predictor_fingerprint(predictor_map, selected_for_hash),
-    }
+    settings_payload = _solver_settings_payload(
+        args=args,
+        state=state,
+        predictor_map=predictor_map,
+        clade_blocks=clade_blocks,
+        resolved_scheme=resolved_scheme,
+        resolved_binning=resolved_binning,
+    )
     state["settings_payload"] = settings_payload
     state["settings_hash"] = hash_jsonable(settings_payload)
     return state
 
 
-def _solve_z_for_fit(prep: dict, args: argparse.Namespace, state: dict, response: np.ndarray, family: str, null_pheno: np.ndarray) -> float:
+def _solve_z_for_fit(
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict,
+    response: np.ndarray,
+    family: str,
+    null_pheno: np.ndarray,
+) -> float:
     res = _solver_result_for_mode(
         prep=prep,
         phenotype=null_pheno,
@@ -925,13 +1072,19 @@ def _iter_solver_null_tasks(state: dict):
             if predictors is None:
                 continue
             for perm_index, null_pheno in enumerate(null_phenotypes):
-                perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                perm_idx = (
+                    None
+                    if null_response_permutation_indices is None
+                    else null_response_permutation_indices[perm_index]
+                )
                 yield {
                     "mode": "presence_absence",
                     "bin_id": "global",
                     "og_id": og_id,
                     "perm_index": perm_index,
-                    "response": predictors[0] if perm_idx is None else predictors[0][perm_idx],
+                    "response": (
+                        predictors[0] if perm_idx is None else predictors[0][perm_idx]
+                    ),
                     "family": "bernoulli",
                     "null_pheno": null_pheno,
                 }
@@ -940,7 +1093,9 @@ def _iter_solver_null_tasks(state: dict):
                     "bin_id": "global",
                     "og_id": og_id,
                     "perm_index": perm_index,
-                    "response": predictors[1] if perm_idx is None else predictors[1][perm_idx],
+                    "response": (
+                        predictors[1] if perm_idx is None else predictors[1][perm_idx]
+                    ),
                     "family": "poisson",
                     "null_pheno": null_pheno,
                 }
@@ -955,7 +1110,11 @@ def _iter_solver_null_tasks(state: dict):
                 if predictors is None:
                     continue
                 for perm_index, null_pheno in enumerate(null_phenotypes):
-                    perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                    perm_idx = (
+                        None
+                        if null_response_permutation_indices is None
+                        else null_response_permutation_indices[perm_index]
+                    )
                     response = predictors[mode_response_idx[mode_name]]
                     if perm_idx is not None:
                         response = response[perm_idx]
@@ -981,7 +1140,11 @@ def _solver_null_task_count(state: dict) -> int:
         raise ValueError("Null phenotypes were not generated")
     n_perms = int(np.asarray(null_phenotypes).shape[0])
     if state["resolved_binning"] == "global":
-        selected = [og_id for og_id in state["selected_ogs"] if predictor_map.get(og_id) is not None]
+        selected = [
+            og_id
+            for og_id in state["selected_ogs"]
+            if predictor_map.get(og_id) is not None
+        ]
         return len(selected) * n_perms * 2
     return n_perms * sum(
         1
@@ -992,23 +1155,27 @@ def _solver_null_task_count(state: dict) -> int:
     )
 
 
-def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespace) -> Path:
+def _write_solver_null_fit(
+    df: pd.DataFrame, prep: dict, args: argparse.Namespace
+) -> Path:
     state = _solver_state(df, prep, args, include_nulls=True)
     total_task_count = _solver_null_task_count(state)
     n_chunks = max(1, int(args.solver_null_n_chunks))
     chunk_index = int(args.solver_null_chunk_index)
-    if chunk_index < 0 or chunk_index >= n_chunks:
-        raise ValueError("--solver-null-chunk-index must be in [0, --solver-null-n-chunks)")
-    output = Path(args.solver_null_output or f"{args.out_prefix}_null_chunk{chunk_index}.parquet")
+    _validate_solver_null_chunk(chunk_index, n_chunks)
+    output = Path(
+        args.solver_null_output or f"{args.out_prefix}_null_chunk{chunk_index}.parquet"
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     import time as _time
     import queue as _queue
     import threading as _threading
+
     t0 = _time.time()
-    selected_task_count = 0
-    if chunk_index < total_task_count:
-        selected_task_count = ((total_task_count - 1 - chunk_index) // n_chunks) + 1
+    selected_task_count = _solver_null_chunk_task_count(
+        total_task_count, n_chunks, chunk_index
+    )
     finite_by_mode: Counter[str] = Counter()
     nonfinite_by_mode: Counter[str] = Counter()
     error_by_mode: Counter[str] = Counter()
@@ -1019,6 +1186,7 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
     # stdout/file flush will only block the daemon thread; the main solve
     # loop drops messages on a full queue and never touches stdout itself.
     _log_q: _queue.Queue = _queue.Queue(maxsize=512)
+
     def _log_writer():
         while True:
             msg = _log_q.get()
@@ -1027,9 +1195,14 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
             try:
                 print(msg, flush=True)
             except Exception as exc:
-                warnings.warn(f"Could not write calibration progress log message: {exc}", RuntimeWarning)
+                warnings.warn(
+                    f"Could not write calibration progress log message: {exc}",
+                    RuntimeWarning,
+                )
+
     _log_thread = _threading.Thread(target=_log_writer, daemon=True)
     _log_thread.start()
+
     def _emit(msg):
         try:
             _log_q.put_nowait(msg)
@@ -1042,7 +1215,7 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
     )
     done = 0
     for task_index, task in enumerate(_iter_solver_null_tasks(state)):
-        if task_index % n_chunks != chunk_index:
+        if not _task_belongs_to_solver_null_chunk(task_index, n_chunks, chunk_index):
             continue
         done += 1
         mode_key = str(task["mode"])
@@ -1050,7 +1223,9 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
         selected_by_mode[mode_key] += 1
         selected_by_bin[bin_key] += 1
         try:
-            z_val = _solve_z_for_fit(prep, args, state, task["response"], task["family"], task["null_pheno"])
+            z_val = _solve_z_for_fit(
+                prep, args, state, task["response"], task["family"], task["null_pheno"]
+            )
         except Exception as exc:
             error_by_mode[mode_key] += 1
             z_val = float("nan")
@@ -1086,7 +1261,15 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
     _log_thread.join(timeout=10)
     out_df = pd.DataFrame(
         rows,
-        columns=["mode", "bin_id", "orthogroup_id", "perm_index", "task_index", "z", "settings_hash"],
+        columns=[
+            "mode",
+            "bin_id",
+            "orthogroup_id",
+            "perm_index",
+            "task_index",
+            "z",
+            "settings_hash",
+        ],
     )
     if output.suffix.lower() == ".csv":
         out_df.to_csv(output, index=False)
@@ -1113,10 +1296,17 @@ def _write_solver_null_fit(df: pd.DataFrame, prep: dict, args: argparse.Namespac
     return output
 
 
-def _load_solver_null_pools(paths: list[Path], expected_hash: str) -> dict[str, dict[str, list[float]]]:
-    pools: dict[str, dict[str, list[float]]] = {"presence_absence": {}, "copy_number": {}}
+def _load_solver_null_pools(
+    paths: list[Path], expected_hash: str
+) -> dict[str, dict[str, list[float]]]:
+    pools: dict[str, dict[str, list[float]]] = {
+        "presence_absence": {},
+        "copy_number": {},
+    }
     if not paths:
-        raise ValueError("--solver-null-input is required when --solver-null-task=apply")
+        raise ValueError(
+            "--solver-null-input is required when --solver-null-task=apply"
+        )
     for path in paths:
         if path.suffix.lower() == ".csv":
             sub = pd.read_csv(path)
@@ -1126,7 +1316,9 @@ def _load_solver_null_pools(paths: list[Path], expected_hash: str) -> dict[str, 
             raise ValueError(f"Null shard lacks settings_hash column: {path}")
         hashes = {str(x) for x in sub["settings_hash"].dropna().unique()}
         if hashes and hashes != {expected_hash}:
-            raise ValueError(f"Null shard settings hash mismatch for {path}: {hashes} != {expected_hash}")
+            raise ValueError(
+                f"Null shard settings hash mismatch for {path}: {hashes} != {expected_hash}"
+            )
         for row in sub.itertuples(index=False):
             mode = str(getattr(row, "mode"))
             bin_id = str(getattr(row, "bin_id"))
@@ -1156,8 +1348,12 @@ def _apply_solver_pools_to_df(
             obs_z = sub["z_score"].to_numpy(dtype=float)
             lambda_gc = lambda_gc_from_z(obs_z)
             lambda_raw_map[mode_name] = lambda_gc
-            null_pool = np.asarray(bin_pools.get(mode_name, {}).get("global", []), dtype=float)
-            p_cal, payload = _calibrate_mode_from_pooled_null(obs_z, null_pool, min_pool=args.solver_null_min_pool)
+            null_pool = np.asarray(
+                bin_pools.get(mode_name, {}).get("global", []), dtype=float
+            )
+            p_cal, payload = _calibrate_mode_from_pooled_null(
+                obs_z, null_pool, min_pool=args.solver_null_min_pool
+            )
             payload.update(
                 {
                     "solver_null_scheme": args.solver_null_scheme,
@@ -1176,7 +1372,13 @@ def _apply_solver_pools_to_df(
             payload["lambda_gc_calibrated"] = lambda_gc_cal
             lambda_cal_map[mode_name] = lambda_gc_cal
             mode_payload[mode_name] = payload
-        return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(state["lam_hat"])
+        return (
+            out_df,
+            mode_payload,
+            lambda_raw_map,
+            lambda_cal_map,
+            float(state["lam_hat"]),
+        )
 
     mode_meta = state["mode_meta"]
     bin_payload = state["bin_payload"]
@@ -1190,7 +1392,10 @@ def _apply_solver_pools_to_df(
         row_pool_sizes: list[int] = []
         fallback_count = 0
         unavailable_count = 0
-        global_pool = np.asarray([z for vals in bin_pools.get(mode_name, {}).values() for z in vals], dtype=float)
+        global_pool = np.asarray(
+            [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
+            dtype=float,
+        )
         for pos, (_, row) in enumerate(sub.iterrows()):
             og_id = str(row["orthogroup_id"])
             bin_id = mode_meta.get(mode_name, {}).get(og_id, {}).get("bin")
@@ -1199,7 +1404,9 @@ def _apply_solver_pools_to_df(
                 row_pool_sizes.append(0)
                 unavailable_count += 1
                 continue
-            bin_pool = np.asarray(bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float)
+            bin_pool = np.asarray(
+                bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float
+            )
             if bin_pool.size >= args.solver_null_min_pool:
                 pool = bin_pool
                 row_bins.append(f"{mode_name}:{bin_id}")
@@ -1223,14 +1430,18 @@ def _apply_solver_pools_to_df(
             "solver_null_scheme": args.solver_null_scheme,
             "solver_null_scheme_resolved": state["resolved_scheme"],
             "solver_null_binning": state["resolved_binning"],
-            "solver_null_ogs": int(sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())),
+            "solver_null_ogs": int(
+                sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())
+            ),
             "solver_null_perms": args.solver_null_perms,
             "solver_reps_per_bin": args.solver_reps_per_bin,
             "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
             "bin_edges": bin_payload.get(mode_name, {}),
             "bins": {
                 bin_id: {
-                    "representative_ogs": selected_by_mode.get(mode_name, {}).get(bin_id, []),
+                    "representative_ogs": selected_by_mode.get(mode_name, {}).get(
+                        bin_id, []
+                    ),
                     "null_pool_size": int(len(vals)),
                 }
                 for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
@@ -1238,7 +1449,14 @@ def _apply_solver_pools_to_df(
             "global_fallback_rows": int(fallback_count),
             "unavailable_rows": int(unavailable_count),
             "min_p_resolution": float(
-                1.0 / (1.0 + max([len(vals) for vals in bin_pools.get(mode_name, {}).values()] or [0]))
+                1.0
+                / (
+                    1.0
+                    + max(
+                        [len(vals) for vals in bin_pools.get(mode_name, {}).values()]
+                        or [0]
+                    )
+                )
             ),
         }
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
@@ -1260,18 +1478,30 @@ def _solver_permutation_calibration(
 ) -> tuple[pd.DataFrame, dict[str, dict], dict[str, float], dict[str, float], float]:
     species_list = prep.get("species_list")
     if not species_list:
-        raise ValueError("prep NPZ must include species_list for solver-permutation calibration")
+        raise ValueError(
+            "prep NPZ must include species_list for solver-permutation calibration"
+        )
     predictor_map = _load_predictor_map(args, species_list)
     candidate_ids = set(df["orthogroup_id"].astype(str))
-    lam_hat, _ = estimate_pagels_lambda(np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float))
-    resolved_scheme = _resolve_solver_null_scheme(args.solver_null_scheme, np.asarray(prep["phenotype"], float))
-    resolved_binning = _resolve_solver_null_binning(args.solver_null_binning, resolved_scheme)
+    lam_hat, _ = estimate_pagels_lambda(
+        np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float)
+    )
+    resolved_scheme = _resolve_solver_null_scheme(
+        args.solver_null_scheme, np.asarray(prep["phenotype"], float)
+    )
+    resolved_binning = _resolve_solver_null_binning(
+        args.solver_null_binning, resolved_scheme
+    )
 
     clade_blocks = None
     if resolved_scheme in {"clade", "fixed_trait_clade"}:
         if not args.species_tree:
-            raise ValueError(f"--species-tree is required for --solver-null-scheme {resolved_scheme}")
-        clade_blocks = derive_clade_blocks(args.species_tree, species_list, target_blocks=args.clade_blocks)
+            raise ValueError(
+                f"--species-tree is required for --solver-null-scheme {resolved_scheme}"
+            )
+        clade_blocks = derive_clade_blocks(
+            args.species_tree, species_list, target_blocks=args.clade_blocks
+        )
 
     rng = np.random.default_rng(args.seed)
     pad_length = args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
@@ -1282,12 +1512,14 @@ def _solver_permutation_calibration(
             int(args.solver_null_perms),
             axis=0,
         )
-        null_response_permutation_indices = _generate_solver_response_permutation_indices(
-            n_species=len(species_list),
-            resolved_scheme=resolved_scheme,
-            n_null=args.solver_null_perms,
-            clade_blocks=clade_blocks,
-            rng=rng,
+        null_response_permutation_indices = (
+            _generate_solver_response_permutation_indices(
+                n_species=len(species_list),
+                resolved_scheme=resolved_scheme,
+                n_null=args.solver_null_perms,
+                clade_blocks=clade_blocks,
+                rng=rng,
+            )
         )
     else:
         null_phenotypes = _generate_solver_null_batch(
@@ -1300,6 +1532,7 @@ def _solver_permutation_calibration(
         )
 
     import time as _time
+
     _t_start = _time.time()
 
     mode_payload: dict[str, dict] = {}
@@ -1334,9 +1567,14 @@ def _solver_permutation_calibration(
             args.seed,
         )
         if not selected_ogs:
-            raise ValueError("Solver-permutation calibration did not select any orthogroups")
+            raise ValueError(
+                "Solver-permutation calibration did not select any orthogroups"
+            )
 
-        pooled_nulls: dict[str, list[float]] = {"presence_absence": [], "copy_number": []}
+        pooled_nulls: dict[str, list[float]] = {
+            "presence_absence": [],
+            "copy_number": [],
+        }
         _solves_done = 0
         _solves_total = len(selected_ogs) * int(null_phenotypes.shape[0]) * 2
         print(
@@ -1352,9 +1590,15 @@ def _solver_permutation_calibration(
                 continue
             x_presence, x_copynumber = predictors
             for perm_index, null_pheno in enumerate(null_phenotypes):
-                perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                perm_idx = (
+                    None
+                    if null_response_permutation_indices is None
+                    else null_response_permutation_indices[perm_index]
+                )
                 null_presence = x_presence if perm_idx is None else x_presence[perm_idx]
-                null_copynumber = x_copynumber if perm_idx is None else x_copynumber[perm_idx]
+                null_copynumber = (
+                    x_copynumber if perm_idx is None else x_copynumber[perm_idx]
+                )
                 for mode_name, response, family in (
                     ("presence_absence", null_presence, "bernoulli"),
                     ("copy_number", null_copynumber, "poisson"),
@@ -1445,9 +1689,14 @@ def _solver_permutation_calibration(
         ),
     }
     if not any(selected_by_mode[mode] for mode in selected_by_mode):
-        raise ValueError("Matched solver-permutation calibration did not select any representative orthogroups")
+        raise ValueError(
+            "Matched solver-permutation calibration did not select any representative orthogroups"
+        )
 
-    bin_pools: dict[str, dict[str, list[float]]] = {"presence_absence": {}, "copy_number": {}}
+    bin_pools: dict[str, dict[str, list[float]]] = {
+        "presence_absence": {},
+        "copy_number": {},
+    }
     mode_family = {"presence_absence": "bernoulli", "copy_number": "poisson"}
     mode_response_idx = {"presence_absence": 0, "copy_number": 1}
     _solves_total = int(null_phenotypes.shape[0]) * sum(
@@ -1472,7 +1721,11 @@ def _solver_permutation_calibration(
                     continue
                 response = predictors[resp_idx]
                 for perm_index, null_pheno in enumerate(null_phenotypes):
-                    perm_idx = None if null_response_permutation_indices is None else null_response_permutation_indices[perm_index]
+                    perm_idx = (
+                        None
+                        if null_response_permutation_indices is None
+                        else null_response_permutation_indices[perm_index]
+                    )
                     null_response = response if perm_idx is None else response[perm_idx]
                     try:
                         z_val = _solve_z(null_response, family, null_pheno)
@@ -1522,7 +1775,9 @@ def _solver_permutation_calibration(
                 row_pool_sizes.append(0)
                 unavailable_count += 1
                 continue
-            bin_pool = np.asarray(bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float)
+            bin_pool = np.asarray(
+                bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float
+            )
             if bin_pool.size >= args.solver_null_min_pool:
                 pool = bin_pool
                 row_bins.append(f"{mode_name}:{bin_id}")
@@ -1547,20 +1802,30 @@ def _solver_permutation_calibration(
             "solver_null_scheme": args.solver_null_scheme,
             "solver_null_scheme_resolved": resolved_scheme,
             "solver_null_binning": resolved_binning,
-            "solver_null_ogs": int(sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())),
+            "solver_null_ogs": int(
+                sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())
+            ),
             "solver_null_perms": int(null_phenotypes.shape[0]),
             "solver_null_error_count": int(
-                sum(count for key, count in solve_errors_by_mode.items() if key.startswith(f"{mode_name}:"))
+                sum(
+                    count
+                    for key, count in solve_errors_by_mode.items()
+                    if key.startswith(f"{mode_name}:")
+                )
             ),
             "solver_null_errors_by_mode": {
-                key: count for key, count in solve_errors_by_mode.items() if key.startswith(f"{mode_name}:")
+                key: count
+                for key, count in solve_errors_by_mode.items()
+                if key.startswith(f"{mode_name}:")
             },
             "solver_reps_per_bin": args.solver_reps_per_bin,
             "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
             "bin_edges": bin_payload.get(mode_name, {}),
             "bins": {
                 bin_id: {
-                    "representative_ogs": selected_by_mode.get(mode_name, {}).get(bin_id, []),
+                    "representative_ogs": selected_by_mode.get(mode_name, {}).get(
+                        bin_id, []
+                    ),
                     "null_pool_size": int(len(vals)),
                 }
                 for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
@@ -1568,7 +1833,14 @@ def _solver_permutation_calibration(
             "global_fallback_rows": int(fallback_count),
             "unavailable_rows": int(unavailable_count),
             "min_p_resolution": float(
-                1.0 / (1.0 + max([len(vals) for vals in bin_pools.get(mode_name, {}).values()] or [0]))
+                1.0
+                / (
+                    1.0
+                    + max(
+                        [len(vals) for vals in bin_pools.get(mode_name, {}).values()]
+                        or [0]
+                    )
+                )
             ),
         }
         out_df.loc[sub.index, "p_val_calibrated"] = p_cal
@@ -1623,17 +1895,23 @@ def _parametric_calibration(
         raise ValueError("At least one null mode must be specified")
     for mode in mode_sequence:
         if mode not in allowed_modes:
-            raise ValueError(f"Unsupported null mode '{mode}'. Choose from {sorted(allowed_modes)}")
+            raise ValueError(
+                f"Unsupported null mode '{mode}'. Choose from {sorted(allowed_modes)}"
+            )
 
     needs_clade = "clade" in mode_sequence
     block_map = None
     n_blocks = 0
     if needs_clade:
         if species_list is None or not species_list:
-            raise ValueError("prep NPZ must include species_list when using clade null mode")
+            raise ValueError(
+                "prep NPZ must include species_list when using clade null mode"
+            )
         if not args.species_tree:
             raise ValueError("--species-tree is required when using clade null mode")
-        blocks = derive_clade_blocks(args.species_tree, species_list, target_blocks=args.clade_blocks)
+        blocks = derive_clade_blocks(
+            args.species_tree, species_list, target_blocks=args.clade_blocks
+        )
         block_map = np.full(len(species_list), -1, dtype=int)
         for idx, blk in enumerate(blocks):
             for sp_idx in blk:
@@ -1660,7 +1938,9 @@ def _parametric_calibration(
     except ImportError:
         pa = pq = None  # type: ignore
 
-    parquet_enabled = (not args.skip_null_parquet) and (pa is not None and pq is not None)
+    parquet_enabled = (not args.skip_null_parquet) and (
+        pa is not None and pq is not None
+    )
     out_df = df.copy()
     mode_payload: dict[str, dict] = {}
     lambda_raw_map: dict[str, float] = {}
@@ -1680,7 +1960,9 @@ def _parametric_calibration(
             continue
 
         plan_seed = args.seed + offset
-        plan, mode_counts = _build_plan(mode_sequence, args.n_null, args.null_batch_size, plan_seed)
+        plan, mode_counts = _build_plan(
+            mode_sequence, args.n_null, args.null_batch_size, plan_seed
+        )
         mode_stats = _compute_null_stats(plan, ctx)
         pool_size = len(pheno) * args.n_null
 
@@ -1703,7 +1985,9 @@ def _parametric_calibration(
             pq_path = Path(f"{args.out_prefix}_{mode_name}_null_chunks.parquet")
             if pq_path.exists():
                 pq_path.unlink()
-            pq_writer = pq.ParquetWriter(str(pq_path), pa.schema([("chunk", pa.int32()), ("z", pa.float32())]))
+            pq_writer = pq.ParquetWriter(
+                str(pq_path), pa.schema([("chunk", pa.int32()), ("z", pa.float32())])
+            )
 
         gt = np.zeros(obs_z.size, dtype=np.int64)
         eq = np.zeros(obs_z.size, dtype=np.int64)
@@ -1718,7 +2002,9 @@ def _parametric_calibration(
 
             if pq_writer is not None:
                 chunk_col = np.full(chunk_scaled.size, chunk_counter, dtype=np.int32)
-                table = pa.Table.from_pydict({"chunk": chunk_col, "z": chunk_scaled.astype(np.float32)})
+                table = pa.Table.from_pydict(
+                    {"chunk": chunk_col, "z": chunk_scaled.astype(np.float32)}
+                )
                 pq_writer.write_table(table)
 
             abs_norm = np.abs(chunk_scaled)
@@ -1774,7 +2060,9 @@ def _parametric_calibration(
         payload["pool_size"] = pool_size
         mode_payload[mode_name] = payload
 
-    mode_payload["_parquet"] = parquet_map  # internal helper removed before JSON aliases
+    mode_payload["_parquet"] = (
+        parquet_map  # internal helper removed before JSON aliases
+    )
     mode_payload["_meta"] = {
         "n_null": args.n_null,
         "null_batch_size": args.null_batch_size,
@@ -1802,10 +2090,13 @@ def main(args: argparse.Namespace) -> None:
             args.rho_blend = solver_meta["rho_blend"]
             print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
         else:
-            rho_opt = find_optimal_rho(np.asarray(prep["phylo_cov"], float),
-                                       target_neff=args.neff_threshold)
+            rho_opt = find_optimal_rho(
+                np.asarray(prep["phylo_cov"], float), target_neff=args.neff_threshold
+            )
             args.rho_blend = min(1.0, rho_opt + 0.05)
-            print(f"Auto-rho: optimal={rho_opt:.4f}, using={args.rho_blend:.4f} (with +0.05 margin)")
+            print(
+                f"Auto-rho: optimal={rho_opt:.4f}, using={args.rho_blend:.4f} (with +0.05 margin)"
+            )
 
     if args.calibration_backend == "solver_permutation":
         if not (args.gene_tree_glob or args.gene_tree_list or args.count_matrix):
@@ -1813,7 +2104,9 @@ def main(args: argparse.Namespace) -> None:
                 "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list or --count-matrix"
             )
         if args.solver_null_perms <= 0:
-            raise ValueError("--solver-null-perms must be > 0 for solver-permutation calibration")
+            raise ValueError(
+                "--solver-null-perms must be > 0 for solver-permutation calibration"
+            )
         if args.solver_null_task == "fit":
             out_null = _write_solver_null_fit(df, prep, args)
             input_paths = [args.genome_wide, args.prep_npz]
@@ -1836,18 +2129,26 @@ def main(args: argparse.Namespace) -> None:
             state = _solver_state(df, prep, args, include_nulls=False)
             inputs = _expand_paths(args.solver_null_input or [])
             bin_pools = _load_solver_null_pools(inputs, str(state["settings_hash"]))
-            df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = _apply_solver_pools_to_df(df, args, state, bin_pools)
+            df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
+                _apply_solver_pools_to_df(df, args, state, bin_pools)
+            )
         else:
-            df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = _solver_permutation_calibration(df, prep, args)
+            df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
+                _solver_permutation_calibration(df, prep, args)
+            )
     else:
         if args.solver_null_task != "full":
-            raise ValueError("--solver-null-task is only supported with --calibration-backend solver_permutation")
+            raise ValueError(
+                "--solver-null-task is only supported with --calibration-backend solver_permutation"
+            )
         print(
             "WARNING: --calibration-backend=parametric is diagnostic-only during the calibration repair; "
             "do not treat its p-values/FDR as final inference.",
             file=sys.stderr,
         )
-        df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = _parametric_calibration(df, prep, args)
+        df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
+            _parametric_calibration(df, prep, args)
+        )
 
     if "wald_p" in df.columns:
         df["p_value_raw"] = df["wald_p"]
@@ -1867,7 +2168,9 @@ def main(args: argparse.Namespace) -> None:
         raw_stats = uniform_ks(sub["p_value_raw"])
         cal_stats = uniform_ks(sub["p_value_calibrated"])
         if "z_score" in sub.columns:
-            lambda90_raw = lambda_gc_tail90_from_chi2(sub["z_score"].to_numpy(dtype=float) ** 2)
+            lambda90_raw = lambda_gc_tail90_from_chi2(
+                sub["z_score"].to_numpy(dtype=float) ** 2
+            )
         else:
             lambda90_raw = lambda_gc_tail90_from_p(sub["p_value_raw"])
         lambda90_cal = lambda_gc_tail90_from_p(sub["p_value_calibrated"])
@@ -1888,12 +2191,24 @@ def main(args: argparse.Namespace) -> None:
             payload["lambda_gc_90_raw"] = lambda90_raw
             payload["lambda_gc_90_calibrated"] = lambda90_cal
 
-    df["ks_d_raw"] = df["test_mode"].map(lambda mode: ks_raw_map.get(mode, {}).get("ks_d", np.nan))
-    df["ks_p_raw"] = df["test_mode"].map(lambda mode: ks_raw_map.get(mode, {}).get("ks_p", np.nan))
-    df["ks_n_raw"] = df["test_mode"].map(lambda mode: ks_raw_map.get(mode, {}).get("ks_n", 0))
-    df["ks_d_calibrated"] = df["test_mode"].map(lambda mode: ks_cal_map.get(mode, {}).get("ks_d", np.nan))
-    df["ks_p_calibrated"] = df["test_mode"].map(lambda mode: ks_cal_map.get(mode, {}).get("ks_p", np.nan))
-    df["ks_n_calibrated"] = df["test_mode"].map(lambda mode: ks_cal_map.get(mode, {}).get("ks_n", 0))
+    df["ks_d_raw"] = df["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_d", np.nan)
+    )
+    df["ks_p_raw"] = df["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_p", np.nan)
+    )
+    df["ks_n_raw"] = df["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_n", 0)
+    )
+    df["ks_d_calibrated"] = df["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_d", np.nan)
+    )
+    df["ks_p_calibrated"] = df["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_p", np.nan)
+    )
+    df["ks_n_calibrated"] = df["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_n", 0)
+    )
     df["lambda_gc_90_raw"] = df["test_mode"].map(lambda90_raw_map)
     df["lambda_gc_90_calibrated"] = df["test_mode"].map(lambda90_cal_map)
 
@@ -1920,7 +2235,9 @@ def main(args: argparse.Namespace) -> None:
     if args.calibration_backend == "parametric":
         meta = mode_payload.get("_meta", {})
         cal_payload["n_null"] = meta.get("n_null", args.n_null)
-        cal_payload["null_batch_size"] = meta.get("null_batch_size", args.null_batch_size)
+        cal_payload["null_batch_size"] = meta.get(
+            "null_batch_size", args.null_batch_size
+        )
         cal_payload["null_modes"] = meta.get("null_modes", [args.null_mode])
         parquet_map = mode_payload.get("_parquet", {})
     else:
@@ -1931,7 +2248,9 @@ def main(args: argparse.Namespace) -> None:
         cal_payload["solver_presence_bins"] = args.solver_presence_bins
         cal_payload["solver_copy_bins"] = args.solver_copy_bins
         cal_payload["solver_reps_per_bin"] = args.solver_reps_per_bin
-        cal_payload["solver_representative_min_raw_p"] = args.solver_representative_min_raw_p
+        cal_payload["solver_representative_min_raw_p"] = (
+            args.solver_representative_min_raw_p
+        )
         parquet_map = {}
     alias_map = {
         "presence": "presence",
@@ -1952,12 +2271,36 @@ def main(args: argparse.Namespace) -> None:
             "calibration_backend": args.calibration_backend,
             "n_null": args.n_null if args.calibration_backend == "parametric" else None,
             "n_species": len(prep["phenotype"]),
-            "batch_size": args.null_batch_size if args.calibration_backend == "parametric" else None,
-            "null_modes": (cal_payload.get("null_modes") if args.calibration_backend == "parametric" else None),
-            "solver_null_ogs": args.solver_null_ogs if args.calibration_backend == "solver_permutation" else None,
-            "solver_null_perms": args.solver_null_perms if args.calibration_backend == "solver_permutation" else None,
-            "solver_null_scheme": args.solver_null_scheme if args.calibration_backend == "solver_permutation" else None,
-            "solver_null_binning": args.solver_null_binning if args.calibration_backend == "solver_permutation" else None,
+            "batch_size": (
+                args.null_batch_size
+                if args.calibration_backend == "parametric"
+                else None
+            ),
+            "null_modes": (
+                cal_payload.get("null_modes")
+                if args.calibration_backend == "parametric"
+                else None
+            ),
+            "solver_null_ogs": (
+                args.solver_null_ogs
+                if args.calibration_backend == "solver_permutation"
+                else None
+            ),
+            "solver_null_perms": (
+                args.solver_null_perms
+                if args.calibration_backend == "solver_permutation"
+                else None
+            ),
+            "solver_null_scheme": (
+                args.solver_null_scheme
+                if args.calibration_backend == "solver_permutation"
+                else None
+            ),
+            "solver_null_binning": (
+                args.solver_null_binning
+                if args.calibration_backend == "solver_permutation"
+                else None
+            ),
             "parquet": parquet_map,
         },
     )
@@ -1975,7 +2318,11 @@ def main(args: argparse.Namespace) -> None:
         argv=sys.argv,
         inputs=input_paths,
         outputs=[out_gw, out_top, out_cal, args.out_prefix + "_null_z.npy"],
-        extra={"stage": "calibrate", "calibration_backend": args.calibration_backend, "solver_null_task": args.solver_null_task},
+        extra={
+            "stage": "calibrate",
+            "calibration_backend": args.calibration_backend,
+            "solver_null_task": args.solver_null_task,
+        },
     )
     print(f"Wrote {out_gw} and {out_top}")
 
@@ -1990,30 +2337,108 @@ def build_parser() -> argparse.ArgumentParser:
         default="parametric",
         help="Calibration backend; preferred current choice is explicit solver_permutation, while parametric remains legacy diagnostic-only",
     )
-    p.add_argument("--n-null", type=int, default=200000, help="Number of Pagel-λ null phenotypes to draw (shared across test modes)")
-    p.add_argument("--top-n", type=int, default=2000, help="Number of rows to keep in the top-candidates CSV (full genome-wide CSV always emitted)")
-    p.add_argument("--null-batch-size", type=int, default=10000, help="Number of phenotypes to simulate per batch when streaming null draws")
-    p.add_argument("--skip-null-parquet", action="store_true", help="Disable writing streamed normalized null chunks to Parquet")
-    p.add_argument("--null-mode", choices=["pagel", "iid", "clade", "mix"], default="pagel", help="Null draw strategy; mix lets you specify multiple modes via --null-mix")
-    p.add_argument("--null-mix", default=None, help="Comma-separated list of null modes when --null-mode=mix (e.g., pagel,iid,clade)")
-    p.add_argument("--species-tree", default=None, help="Species tree (Newick) required for clade null mode")
-    p.add_argument("--clade-blocks", type=int, default=16, help="Target number of monophyletic blocks for clade null mode")
-    p.add_argument("--clade-noise", type=float, default=0.1, help="Extra iid noise added to clade null draws")
-    p.add_argument("--solver-null-ogs", type=int, default=400, help="Number of orthogroups to sample for solver-permutation calibration")
-    p.add_argument("--solver-null-perms", type=int, default=0, help="Permutations per sampled orthogroup for solver-permutation calibration")
+    p.add_argument(
+        "--n-null",
+        type=int,
+        default=200000,
+        help="Number of Pagel-λ null phenotypes to draw (shared across test modes)",
+    )
+    p.add_argument(
+        "--top-n",
+        type=int,
+        default=2000,
+        help="Number of rows to keep in the top-candidates CSV (full genome-wide CSV always emitted)",
+    )
+    p.add_argument(
+        "--null-batch-size",
+        type=int,
+        default=10000,
+        help="Number of phenotypes to simulate per batch when streaming null draws",
+    )
+    p.add_argument(
+        "--skip-null-parquet",
+        action="store_true",
+        help="Disable writing streamed normalized null chunks to Parquet",
+    )
+    p.add_argument(
+        "--null-mode",
+        choices=["pagel", "iid", "clade", "mix"],
+        default="pagel",
+        help="Null draw strategy; mix lets you specify multiple modes via --null-mix",
+    )
+    p.add_argument(
+        "--null-mix",
+        default=None,
+        help="Comma-separated list of null modes when --null-mode=mix (e.g., pagel,iid,clade)",
+    )
+    p.add_argument(
+        "--species-tree",
+        default=None,
+        help="Species tree (Newick) required for clade null mode",
+    )
+    p.add_argument(
+        "--clade-blocks",
+        type=int,
+        default=16,
+        help="Target number of monophyletic blocks for clade null mode",
+    )
+    p.add_argument(
+        "--clade-noise",
+        type=float,
+        default=0.1,
+        help="Extra iid noise added to clade null draws",
+    )
+    p.add_argument(
+        "--solver-null-ogs",
+        type=int,
+        default=400,
+        help="Number of orthogroups to sample for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--solver-null-perms",
+        type=int,
+        default=0,
+        help="Permutations per sampled orthogroup for solver-permutation calibration",
+    )
     p.add_argument(
         "--solver-null-task",
         choices=["full", "fit", "apply"],
         default="full",
         help="Run calibration end-to-end, write null z shards only, or apply precomputed null z shards",
     )
-    p.add_argument("--solver-null-chunk-index", type=int, default=0, help="0-based null task chunk index for --solver-null-task=fit")
-    p.add_argument("--solver-null-n-chunks", type=int, default=1, help="Total null task chunks for --solver-null-task=fit")
-    p.add_argument("--solver-null-output", default=None, help="Null z shard output path for --solver-null-task=fit (.parquet or .csv)")
-    p.add_argument("--solver-null-input", action="append", default=None, help="Null z shard input/glob for --solver-null-task=apply (.parquet or .csv); may be repeated")
+    p.add_argument(
+        "--solver-null-chunk-index",
+        type=int,
+        default=0,
+        help="0-based null task chunk index for --solver-null-task=fit",
+    )
+    p.add_argument(
+        "--solver-null-n-chunks",
+        type=int,
+        default=1,
+        help="Total null task chunks for --solver-null-task=fit",
+    )
+    p.add_argument(
+        "--solver-null-output",
+        default=None,
+        help="Null z shard output path for --solver-null-task=fit (.parquet or .csv)",
+    )
+    p.add_argument(
+        "--solver-null-input",
+        action="append",
+        default=None,
+        help="Null z shard input/glob for --solver-null-task=apply (.parquet or .csv); may be repeated",
+    )
     p.add_argument(
         "--solver-null-scheme",
-        choices=["iid", "clade", "fixed_trait_clade", "phylo_matched", "liability", "rank_match"],
+        choices=[
+            "iid",
+            "clade",
+            "fixed_trait_clade",
+            "phylo_matched",
+            "liability",
+            "rank_match",
+        ],
         default="iid",
         help="Null scheme for solver-permutation calibration; fixed_trait_clade keeps the phenotype fixed and clade-shuffles OG responses",
     )
@@ -2023,10 +2448,30 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Pool solver nulls globally or by representative OG bins; auto uses matched for phylogenetic null schemes",
     )
-    p.add_argument("--solver-null-min-pool", type=int, default=10, help="Minimum pooled null z count required before fitting isotonic in solver-permutation mode")
-    p.add_argument("--solver-presence-bins", type=int, default=20, help="Prevalence bins for matched presence/absence calibration")
-    p.add_argument("--solver-copy-bins", type=int, default=3, help="Mean-count and zero-fraction bins per axis for matched copy-number calibration")
-    p.add_argument("--solver-reps-per-bin", type=int, default=3, help="Maximum representative orthogroups per non-empty calibration bin")
+    p.add_argument(
+        "--solver-null-min-pool",
+        type=int,
+        default=10,
+        help="Minimum pooled null z count required before fitting isotonic in solver-permutation mode",
+    )
+    p.add_argument(
+        "--solver-presence-bins",
+        type=int,
+        default=20,
+        help="Prevalence bins for matched presence/absence calibration",
+    )
+    p.add_argument(
+        "--solver-copy-bins",
+        type=int,
+        default=3,
+        help="Mean-count and zero-fraction bins per axis for matched copy-number calibration",
+    )
+    p.add_argument(
+        "--solver-reps-per-bin",
+        type=int,
+        default=3,
+        help="Maximum representative orthogroups per non-empty calibration bin",
+    )
     p.add_argument(
         "--solver-representative-min-raw-p",
         type=float,
@@ -2034,20 +2479,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="For matched solver nulls, prefer representative OGs with raw p at or above this threshold within each bin; fallback uses highest raw p available",
     )
     group = p.add_mutually_exclusive_group()
-    group.add_argument("--gene-tree-glob", help="Glob for *_tree.txt files used to rebuild predictors for solver-permutation calibration")
-    group.add_argument("--gene-tree-list", help="Text file listing gene tree paths for solver-permutation calibration")
-    group.add_argument("--count-matrix", help="Gene-family-by-species count matrix for solver-permutation calibration")
-    p.add_argument("--count-matrix-sep", default=None, help="Field separator for --count-matrix")
-    p.add_argument("--ridge-lambda", type=float, default=0.25, help="Solver ridge penalty for solver-permutation calibration")
-    p.add_argument("--rho-blend", type=float, default=0.0, help="Solver rho_blend for solver-permutation calibration")
-    p.add_argument("--auto-rho", action="store_true",
-                   help="Auto-tune rho_blend to achieve target n_eff; reads from --solver-meta if available, otherwise computes from prep phylo_cov")
-    p.add_argument("--solver-meta", default="solver_meta.json",
-                   help="Path to solver_meta.json written by run_ridge_solver.py (used by --auto-rho to match rho)")
-    p.add_argument("--neff-threshold", type=float, default=15.0, help="Solver n_eff threshold for solver-permutation calibration")
-    p.add_argument("--pad-length", type=int, default=0, help="Optional pad length for solver-permutation calibration")
-    p.add_argument("--bridge-scale", type=float, default=5.0, help="Bridge-weight scale for solver-permutation calibration")
-    p.add_argument("--bridge-r2-disable", type=float, default=0.95, help="Bridge-weight disable threshold for solver-permutation calibration")
+    group.add_argument(
+        "--gene-tree-glob",
+        help="Glob for *_tree.txt files used to rebuild predictors for solver-permutation calibration",
+    )
+    group.add_argument(
+        "--gene-tree-list",
+        help="Text file listing gene tree paths for solver-permutation calibration",
+    )
+    group.add_argument(
+        "--count-matrix",
+        help="Gene-family-by-species count matrix for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--count-matrix-sep", default=None, help="Field separator for --count-matrix"
+    )
+    p.add_argument(
+        "--ridge-lambda",
+        type=float,
+        default=0.25,
+        help="Solver ridge penalty for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--rho-blend",
+        type=float,
+        default=0.0,
+        help="Solver rho_blend for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--auto-rho",
+        action="store_true",
+        help="Auto-tune rho_blend to achieve target n_eff; reads from --solver-meta if available, otherwise computes from prep phylo_cov",
+    )
+    p.add_argument(
+        "--solver-meta",
+        default="solver_meta.json",
+        help="Path to solver_meta.json written by run_ridge_solver.py (used by --auto-rho to match rho)",
+    )
+    p.add_argument(
+        "--neff-threshold",
+        type=float,
+        default=15.0,
+        help="Solver n_eff threshold for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--pad-length",
+        type=int,
+        default=0,
+        help="Optional pad length for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--bridge-scale",
+        type=float,
+        default=5.0,
+        help="Bridge-weight scale for solver-permutation calibration",
+    )
+    p.add_argument(
+        "--bridge-r2-disable",
+        type=float,
+        default=0.95,
+        help="Bridge-weight disable threshold for solver-permutation calibration",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out-prefix", default="calibrated")
     return p
@@ -2056,6 +2548,7 @@ def build_parser() -> argparse.ArgumentParser:
 if __name__ == "__main__":
     import os
     import jax
+
     _jax_cache = os.path.expanduser("~/.jax_cache")
     os.makedirs(_jax_cache, exist_ok=True)
     jax.config.update("jax_compilation_cache_dir", _jax_cache)

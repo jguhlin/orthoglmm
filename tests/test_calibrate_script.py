@@ -2,22 +2,29 @@ import numpy as np
 import importlib.util
 import json
 import os
+from argparse import Namespace
 from pathlib import Path
 import subprocess
 import sys
 
 import pandas as pd
+import pytest
 from hypothesis import assume, given, settings, strategies as st
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
-from orthoglmm.nulls import simulate_liability_threshold_nulls, simulate_rank_matched_nulls
+from orthoglmm.nulls import (
+    simulate_liability_threshold_nulls,
+    simulate_rank_matched_nulls,
+)
 
 
 _CALIBRATE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "calibrate.py"
 _REPO_ROOT = _CALIBRATE_PATH.parents[1]
 _SUBPROCESS_ENV = os.environ.copy()
-_SUBPROCESS_ENV["PYTHONPATH"] = str(_REPO_ROOT) + os.pathsep + _SUBPROCESS_ENV.get("PYTHONPATH", "")
+_SUBPROCESS_ENV["PYTHONPATH"] = (
+    str(_REPO_ROOT) + os.pathsep + _SUBPROCESS_ENV.get("PYTHONPATH", "")
+)
 _SPEC = importlib.util.spec_from_file_location("calibrate_script", _CALIBRATE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
@@ -59,7 +66,9 @@ def test_bh_fdr_preserves_nan_and_monotone_order():
 def test_bh_fdr_marks_out_of_range_p_values_invalid():
     p = np.array([-0.1, 0.01, 0.5, 1.2, np.nan], dtype=float)
     out = bh_fdr(p)
-    expected_valid = multipletests(np.array([0.01, 0.5], dtype=float), method="fdr_bh")[1]
+    expected_valid = multipletests(np.array([0.01, 0.5], dtype=float), method="fdr_bh")[
+        1
+    ]
 
     assert np.isnan(out[0])
     assert np.isnan(out[3])
@@ -85,7 +94,9 @@ def test_rank_top_candidates_breaks_calibrated_p_ties_by_abs_z():
 @settings(max_examples=100, deadline=None)
 @given(
     z_scores=st.lists(
-        st.floats(allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0),
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0
+        ),
         min_size=1,
         max_size=100,
     )
@@ -142,7 +153,9 @@ def test_selected_predictor_fingerprint_changes_when_values_change():
         "OG2": predictor_map["OG2"],
     }
 
-    original_hash = _MODULE._selected_predictor_fingerprint(predictor_map, ["OG1", "OG2"])
+    original_hash = _MODULE._selected_predictor_fingerprint(
+        predictor_map, ["OG1", "OG2"]
+    )
     changed_hash = _MODULE._selected_predictor_fingerprint(changed, ["OG1", "OG2"])
 
     assert original_hash != changed_hash
@@ -150,7 +163,9 @@ def test_selected_predictor_fingerprint_changes_when_values_change():
 
 def test_liability_threshold_nulls_preserve_binary_case_count():
     observed = np.array([1, 0, 0, 1, 0], dtype=float)
-    sims = simulate_liability_threshold_nulls(observed, np.eye(5), 0.5, 8, np.random.default_rng(3))
+    sims = simulate_liability_threshold_nulls(
+        observed, np.eye(5), 0.5, 8, np.random.default_rng(3)
+    )
 
     assert sims.shape == (8, 5)
     assert set(np.unique(sims)).issubset({0.0, 1.0})
@@ -159,7 +174,9 @@ def test_liability_threshold_nulls_preserve_binary_case_count():
 
 def test_rank_matched_nulls_preserve_observed_values():
     observed = np.array([3.0, 1.0, 2.0, 8.0], dtype=float)
-    sims = simulate_rank_matched_nulls(observed, np.eye(4), 0.25, 6, np.random.default_rng(4))
+    sims = simulate_rank_matched_nulls(
+        observed, np.eye(4), 0.25, 6, np.random.default_rng(4)
+    )
 
     assert sims.shape == (6, 4)
     for row in sims:
@@ -178,8 +195,12 @@ def test_solver_bin_metadata_and_representatives_are_seed_stable():
         presence_bins=4,
         copy_bins=2,
     )
-    selected_a = _select_representatives_by_bin(meta["presence_absence"], n_select=2, reps_per_bin=1, seed=7)
-    selected_b = _select_representatives_by_bin(meta["presence_absence"], n_select=2, reps_per_bin=1, seed=7)
+    selected_a = _select_representatives_by_bin(
+        meta["presence_absence"], n_select=2, reps_per_bin=1, seed=7
+    )
+    selected_b = _select_representatives_by_bin(
+        meta["presence_absence"], n_select=2, reps_per_bin=1, seed=7
+    )
 
     assert payload["presence_absence"]["n_bins"] == 4
     assert payload["copy_number"]["n_bins"] == 2
@@ -192,7 +213,11 @@ def test_representative_selection_prefers_p_neutral_ogs_with_high_p_fallback():
         "signal": {"bin": "p01", "valid_representative": True, "observed_raw_p": 1e-8},
         "neutral": {"bin": "p01", "valid_representative": True, "observed_raw_p": 0.8},
         "weak": {"bin": "p02", "valid_representative": True, "observed_raw_p": 0.04},
-        "less_weak": {"bin": "p02", "valid_representative": True, "observed_raw_p": 0.09},
+        "less_weak": {
+            "bin": "p02",
+            "valid_representative": True,
+            "observed_raw_p": 0.09,
+        },
     }
 
     selected = _select_representatives_by_bin(
@@ -224,7 +249,12 @@ def test_parametric_backend_marks_output_diagnostic_only(tmp_path: Path):
     gw = pd.DataFrame(
         {
             "orthogroup_id": ["OG1", "OG1", "OG2", "OG2"],
-            "test_mode": ["presence_absence", "copy_number", "presence_absence", "copy_number"],
+            "test_mode": [
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+            ],
             "z_score": [0.5, 0.3, 1.2, 0.9],
             "wald_p": [0.6, 0.7, 0.2, 0.4],
         }
@@ -387,7 +417,10 @@ def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path
     cal_payload = json.loads((tmp_path / "cal_calibrator.json").read_text())
     assert cal_payload["solver_null_scheme"] == "phylo_matched"
     assert cal_payload["solver_null_binning"] == "matched"
-    assert cal_payload["modes"]["presence_absence"]["solver_null_scheme_resolved"] == "liability"
+    assert (
+        cal_payload["modes"]["presence_absence"]["solver_null_scheme_resolved"]
+        == "liability"
+    )
     assert "bins" in cal_payload["modes"]["presence_absence"]
 
 
@@ -517,8 +550,16 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr
 
-    full_df = pd.read_csv(tmp_path / "full_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
-    apply_df = pd.read_csv(tmp_path / "apply_genome_wide_stats.csv").sort_values(["orthogroup_id", "test_mode"]).reset_index(drop=True)
+    full_df = (
+        pd.read_csv(tmp_path / "full_genome_wide_stats.csv")
+        .sort_values(["orthogroup_id", "test_mode"])
+        .reset_index(drop=True)
+    )
+    apply_df = (
+        pd.read_csv(tmp_path / "apply_genome_wide_stats.csv")
+        .sort_values(["orthogroup_id", "test_mode"])
+        .reset_index(drop=True)
+    )
     for col in [
         "p_val_calibrated",
         "fdr",
@@ -526,7 +567,9 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     ]:
         np.testing.assert_allclose(full_df[col], apply_df[col], equal_nan=True)
     assert full_df["calibration_bin"].tolist() == apply_df["calibration_bin"].tolist()
-    assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(set(pd.read_csv(shard1)["task_index"]))
+    assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(
+        set(pd.read_csv(shard1)["task_index"])
+    )
 
 
 def test_cached_solver_design_reuses_identical_phenotype_design():
@@ -559,7 +602,95 @@ def test_cached_solver_design_reuses_identical_phenotype_design():
     assert first[2] is second[2]
 
 
-def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(tmp_path: Path):
+def test_solver_null_chunk_helpers_partition_tasks():
+    assert _MODULE._solver_null_chunk_task_count(10, 3, 0) == 4
+    assert _MODULE._solver_null_chunk_task_count(10, 3, 1) == 3
+    assert _MODULE._solver_null_chunk_task_count(10, 3, 2) == 3
+    assert _MODULE._solver_null_chunk_task_count(2, 4, 3) == 0
+
+    assigned = {
+        chunk: [
+            task
+            for task in range(10)
+            if _MODULE._task_belongs_to_solver_null_chunk(task, 3, chunk)
+        ]
+        for chunk in range(3)
+    }
+    assert assigned == {0: [0, 3, 6, 9], 1: [1, 4, 7], 2: [2, 5, 8]}
+
+    with pytest.raises(ValueError, match="solver-null-chunk-index"):
+        _MODULE._solver_null_chunk_task_count(10, 3, 3)
+
+
+def test_solver_settings_payload_hash_inputs_global_and_matched():
+    predictor_map = {
+        "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
+        "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
+    }
+    args = Namespace(
+        solver_null_scheme="phylo_matched",
+        solver_null_binning="matched",
+        solver_null_ogs=2,
+        solver_null_perms=3,
+        solver_presence_bins=4,
+        solver_copy_bins=2,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.1,
+        clade_blocks=2,
+        seed=11,
+        rho_blend=0.5,
+        ridge_lambda=1e-4,
+        neff_threshold=15.0,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    global_state = {
+        "resolved_binning": "global",
+        "pad_length": 2,
+        "selected_ogs": ["OG1"],
+    }
+    matched_state = {
+        "resolved_binning": "matched",
+        "pad_length": 2,
+        "selected_by_mode": {
+            "presence_absence": {"p00": ["OG1"]},
+            "copy_number": {"m00_z00": ["OG2"]},
+        },
+    }
+
+    global_payload = _MODULE._solver_settings_payload(
+        args=args,
+        state=global_state,
+        predictor_map=predictor_map,
+        clade_blocks=[np.array([0, 1])],
+        resolved_scheme="liability",
+        resolved_binning="global",
+    )
+    matched_payload = _MODULE._solver_settings_payload(
+        args=args,
+        state=matched_state,
+        predictor_map=predictor_map,
+        clade_blocks=[np.array([0, 1])],
+        resolved_scheme="liability",
+        resolved_binning="matched",
+    )
+
+    assert _MODULE._selected_ogs_for_settings_hash(global_state) == ["OG1"]
+    assert _MODULE._selected_ogs_for_settings_hash(matched_state) == ["OG1", "OG2"]
+    assert global_payload["selected_ogs"] == ["OG1"]
+    assert global_payload["selected_by_mode"] is None
+    assert matched_payload["selected_ogs"] is None
+    assert matched_payload["selected_by_mode"] == matched_state["selected_by_mode"]
+    assert global_payload["clade_blocks"] == [[0, 1]]
+    assert (
+        global_payload["selected_predictor_fingerprint"]
+        != matched_payload["selected_predictor_fingerprint"]
+    )
+
+
+def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(
+    tmp_path: Path,
+):
     prep_path = tmp_path / "prep.npz"
     phenotype = np.array([1.0, 1.0, 0.0, 0.0], dtype=float)
     np.savez(
@@ -630,16 +761,26 @@ def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_bloc
     saw_changed_response = False
     for task in tasks:
         response = np.asarray(task["response"], dtype=float)
-        original = original_presence if task["mode"] == "presence_absence" else original_copy
-        np.testing.assert_array_equal(np.sort(response[[0, 1]]), np.sort(original[[0, 1]]))
-        np.testing.assert_array_equal(np.sort(response[[2, 3]]), np.sort(original[[2, 3]]))
-        saw_changed_response = saw_changed_response or not np.array_equal(response, original)
+        original = (
+            original_presence if task["mode"] == "presence_absence" else original_copy
+        )
+        np.testing.assert_array_equal(
+            np.sort(response[[0, 1]]), np.sort(original[[0, 1]])
+        )
+        np.testing.assert_array_equal(
+            np.sort(response[[2, 3]]), np.sort(original[[2, 3]])
+        )
+        saw_changed_response = saw_changed_response or not np.array_equal(
+            response, original
+        )
     assert saw_changed_response
 
 
 def test_pooled_null_calibration_is_monotone_when_pool_is_large():
     obs_z = np.array([0.1, 0.5, 1.0, 2.0], dtype=float)
-    null_z = np.array([-1.5, -0.4, 0.2, 0.3, 0.8, 1.7, -2.1, 0.0, 0.6, -0.9], dtype=float)
+    null_z = np.array(
+        [-1.5, -0.4, 0.2, 0.3, 0.8, 1.7, -2.1, 0.0, 0.6, -0.9], dtype=float
+    )
 
     p_cal, payload = _calibrate_mode_from_pooled_null(obs_z, null_z, min_pool=4)
 
@@ -663,7 +804,13 @@ def test_pooled_null_calibration_falls_back_to_empirical_when_pool_is_sparse():
 
 
 @settings(max_examples=100, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=1, max_size=200))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
+        min_size=1,
+        max_size=200,
+    )
+)
 def test_bh_fdr_matches_statsmodels_on_finite_inputs(pvals):
     p = np.array(pvals, dtype=float)
     out = bh_fdr(p)
@@ -675,7 +822,9 @@ def test_bh_fdr_matches_statsmodels_on_finite_inputs(pvals):
 @given(
     st.lists(
         st.one_of(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0
+            ),
             st.just(float("nan")),
         ),
         min_size=1,
@@ -696,12 +845,16 @@ def test_bh_fdr_preserves_nan_mask_and_matches_statsmodels_on_finite_subset(pval
 @settings(max_examples=100, deadline=None)
 @given(
     obs_vals=st.lists(
-        st.floats(allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0),
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0
+        ),
         min_size=1,
         max_size=50,
     ),
     null_vals=st.lists(
-        st.floats(allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0),
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0
+        ),
         min_size=1,
         max_size=50,
     ),
@@ -710,7 +863,9 @@ def test_pooled_null_empirical_fallback_matches_midp(obs_vals, null_vals):
     obs_z = np.array(obs_vals, dtype=float)
     null_z = np.array(null_vals, dtype=float)
 
-    p_cal, payload = _calibrate_mode_from_pooled_null(obs_z, null_z, min_pool=len(null_z) + 1)
+    p_cal, payload = _calibrate_mode_from_pooled_null(
+        obs_z, null_z, min_pool=len(null_z) + 1
+    )
     expected = np.array([_mid_p_from_abs(z, null_z) for z in obs_z], dtype=float)
 
     assert payload["mode"] == "solver_permutation_pooled_empirical"
@@ -720,18 +875,24 @@ def test_pooled_null_empirical_fallback_matches_midp(obs_vals, null_vals):
 @settings(max_examples=100, deadline=None)
 @given(
     obs_vals=st.lists(
-        st.floats(allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0),
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0
+        ),
         min_size=3,
         max_size=60,
     ),
     null_vals=st.lists(
-        st.floats(allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0),
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-10.0, max_value=10.0
+        ),
         min_size=5,
         max_size=120,
     ),
     min_pool=st.integers(min_value=1, max_value=5),
 )
-def test_pooled_null_isotonic_path_is_bounded_and_monotone(obs_vals, null_vals, min_pool):
+def test_pooled_null_isotonic_path_is_bounded_and_monotone(
+    obs_vals, null_vals, min_pool
+):
     obs_z = np.array(obs_vals, dtype=float)
     null_z = np.array(null_vals, dtype=float)
     assume(np.unique(np.abs(obs_z)).size >= 2)

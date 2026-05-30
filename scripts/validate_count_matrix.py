@@ -17,7 +17,11 @@ import pandas as pd
 
 
 def _load_species_list(path: str) -> list[str]:
-    return np.loadtxt(path, dtype=str, comments=None).tolist()
+    return [
+        line.strip()
+        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def validate_count_matrix(
@@ -67,7 +71,9 @@ def validate_count_matrix(
     if phenotype_file:
         ph = pd.read_csv(phenotype_file, sep=None, engine="python")
         if phenotype_species_col not in ph.columns:
-            print(f"WARNING: phenotype file missing '{phenotype_species_col}' column; skipping phenotype cross-check")
+            print(
+                f"WARNING: phenotype file missing '{phenotype_species_col}' column; skipping phenotype cross-check"
+            )
         else:
             ph_species = set(ph[phenotype_species_col].astype(str))
             missing_in_pheno = [sp for sp in species_list if sp not in ph_species]
@@ -80,12 +86,30 @@ def validate_count_matrix(
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="Validate a count matrix against species_list and phenotype tables")
-    p.add_argument("--count-matrix", required=True, help="Gene-family-by-species count table (first column IDs, others species)")
+    p = argparse.ArgumentParser(
+        description="Validate a count matrix against species_list and phenotype tables"
+    )
+    p.add_argument(
+        "--count-matrix",
+        required=True,
+        help="Gene-family-by-species count table (first column IDs, others species)",
+    )
     p.add_argument("--species-list", required=True, help="Species list text file")
-    p.add_argument("--phenotype-file", default=None, help="Optional phenotype CSV/TSV with a species column")
-    p.add_argument("--phenotype-species-col", default="Species", help="Species column name in phenotype file")
-    p.add_argument("--sep", default=None, help="Field separator for the count matrix (default: auto-detect)")
+    p.add_argument(
+        "--phenotype-file",
+        default=None,
+        help="Optional phenotype CSV/TSV with a species column",
+    )
+    p.add_argument(
+        "--phenotype-species-col",
+        default="Species",
+        help="Species column name in phenotype file",
+    )
+    p.add_argument(
+        "--sep",
+        default=None,
+        help="Field separator for the count matrix (default: auto-detect)",
+    )
     args = p.parse_args(argv)
 
     rc = validate_count_matrix(
@@ -100,4 +124,3 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
-

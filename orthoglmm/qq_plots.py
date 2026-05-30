@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import warnings
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 from scipy.stats import chi2
 
 import pandas as pd
 
-from orthoglmm.statistics import lambda_gc_from_p, lambda_tail_from_p, two_sided_p_from_z, uniform_ks
+from orthoglmm.statistics import (
+    lambda_gc_from_p,
+    lambda_tail_from_p,
+    two_sided_p_from_z,
+    uniform_ks,
+)
 
 
 def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -55,12 +60,15 @@ def _qc_suffix_from_p(pvals: np.ndarray) -> str:
 
 
 def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
+    outfile.parent.mkdir(parents=True, exist_ok=True)
     try:
         import matplotlib.pyplot as plt  # type: ignore
 
         plt.figure(figsize=(6, 5.5))
         plt.plot(x, y, marker="o", linestyle="", markersize=3, alpha=0.7)
-        lim = max(float(x.max()) if x.size else 0.0, float(y.max()) if y.size else 0.0, 1.0)
+        lim = max(
+            float(x.max()) if x.size else 0.0, float(y.max()) if y.size else 0.0, 1.0
+        )
         plt.plot([0, lim], [0, lim], color="black", linewidth=1)
         plt.xlabel("Expected -log10(p)")
         plt.ylabel("Observed -log10(p)")
@@ -75,10 +83,160 @@ def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
         df.to_csv(outcsv, index=False)
 
 
+def _summary_test_mapping(df: pd.DataFrame) -> tuple[str, dict[str, str]]:
+    """Return the test column and canonical mode mapping for a summary table."""
+
+    if "test" in df.columns:
+        return "test", {
+            "gene_presence_enrichment": "presence",
+            "gene_copynumber_enrichment": "copynumber",
+        }
+    if "test_mode" in df.columns:
+        return "test_mode", {
+            "presence_absence": "presence",
+            "copy_number": "copynumber",
+        }
+    raise KeyError("summary_csv must have `test` or `test_mode` column")
+
+
+def _plot_summary_qq(df: pd.DataFrame, outdir: Path) -> None:
+    test_col, test_map = _summary_test_mapping(df)
+    for label, test_key in [
+        ("presence", [k for k, v in test_map.items() if v == "presence"]),
+        ("copynumber", [k for k, v in test_map.items() if v == "copynumber"]),
+    ]:
+        sub = df[df[test_col].isin(test_key)].copy()
+        # Bayesian p
+        if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
+            p = sub["bayes_p"].astype(float).values
+            x, y = _qq_data(p)
+            ttl = f"QQ – {label} (Bayesian two-sided)" + _qc_suffix_from_p(p)
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
+        # Empirical p
+        p_emp_cols = [c for c in ["p_empirical", "p_val_empirical"] if c in sub.columns]
+        if p_emp_cols:
+            p = sub[p_emp_cols[0]].astype(float).values
+            x, y = _qq_data(p)
+            ttl = f"QQ – {label} (empirical perm)" + _qc_suffix_from_p(p)
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
+        # Calibrated isotonic p (if provided by pipeline/concat)
+        p_iso_cols = [
+            c for c in ["p_calibrated_iso", "p_val_calibrated"] if c in sub.columns
+        ]
+        if p_iso_cols and sub[p_iso_cols[0]].notna().any():
+            p = sub[p_iso_cols[0]].astype(float).values
+            x, y = _qq_data(p)
+            ttl = f"QQ – {label} (calibrated iso)" + _qc_suffix_from_p(p)
+            _save_plot(x, y, ttl, outdir / f"qq_{label}_iso.png")
+
+
+def _plot_node_qq(nodes_csv: str | None, outdir: Path) -> None:
+    if not nodes_csv or not os.path.exists(nodes_csv):
+        return
+    nd = pd.read_csv(nodes_csv)
+    if "clade_bayes_p" in nd.columns and nd["clade_bayes_p"].notna().any():
+        p = nd["clade_bayes_p"].astype(float).values
+        x, y = _qq_data(p)
+        ttl = "QQ – nodes (Bayesian two-sided)" + _qc_suffix_from_p(p)
+        _save_plot(x, y, ttl, outdir / "qq_nodes_bayes.png")
+    if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
+        p = nd["clade_p_empirical"].astype(float).values
+        x, y = _qq_data(p)
+        ttl = "QQ – nodes (empirical perm)" + _qc_suffix_from_p(p)
+        _save_plot(x, y, ttl, outdir / "qq_nodes_emp.png")
+    if (
+        "clade_p_calibrated_iso" in nd.columns
+        and nd["clade_p_calibrated_iso"].notna().any()
+    ):
+        p = nd["clade_p_calibrated_iso"].astype(float).values
+        x, y = _qq_data(p)
+        ttl = "QQ – nodes (calibrated iso)" + _qc_suffix_from_p(p)
+        _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
+
+
+def _load_null_z_scores(null_dir: str | Path) -> list[float]:
+    ndir = Path(null_dir)
+    z_null: list[float] = []
+    for jf in ndir.glob("NULL_*.json"):
+        try:
+            obj = json.loads(jf.read_text())
+        except Exception:
+            continue
+        pres = obj.get("gene_presence_enrichment", {})
+        z = pres.get("stat_z_beta")
+        if z is not None:
+            try:
+                z_null.append(float(z))
+            except Exception:
+                continue
+    return z_null
+
+
+def _eval_stepwise_iso(zv: float, xs: list[float], ys: list[float]) -> float:
+    if not xs:
+        return float("nan")
+    p = ys[0]
+    for xi, yi in zip(xs, ys):
+        if zv >= xi:
+            p = yi
+        else:
+            break
+    return float(p)
+
+
+def _load_presence_calibrator(path: str | Path) -> tuple[list[float], list[float]]:
+    with open(path, "r") as fh:
+        cal = json.load(fh)
+    pres_map = cal.get("presence") or {}
+    xs = [float(v) for v in (pres_map.get("z") or [])]
+    ys = [float(v) for v in (pres_map.get("p") or [])]
+    return xs, ys
+
+
+def _plot_null_suite(
+    null_dir: str | None, null_calibrator: str | None, outdir: Path
+) -> None:
+    if not null_dir:
+        return
+    z_null = _load_null_z_scores(null_dir)
+    if not z_null:
+        return
+
+    z_arr = np.asarray(z_null, dtype=float)
+    p_raw = two_sided_p_from_z(z_arr)
+    x, y = _qq_data(p_raw)
+    ttl = "QQ – null presence (raw)" + _qc_suffix_from_p(p_raw)
+    _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")
+
+    if null_calibrator and os.path.exists(null_calibrator):
+        try:
+            xs, ys = _load_presence_calibrator(null_calibrator)
+            p_iso = np.array(
+                [_eval_stepwise_iso(z, xs, ys) for z in z_arr], dtype=float
+            )
+            x2, y2 = _qq_data(p_iso)
+            ttl2 = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
+            _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
+        except Exception as exc:
+            warnings.warn(
+                f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning
+            )
+
+
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Generate QQ plots from orthoglmm summaries")
-    ap.add_argument("--summary_csv", default="summary_main_tests.csv", help="CSV from concat_results for main tests")
-    ap.add_argument("--nodes_csv", default=None, help="Optional nodes CSV from concat_results for node tests")
+    ap = argparse.ArgumentParser(
+        description="Generate QQ plots from orthoglmm summaries"
+    )
+    ap.add_argument(
+        "--summary_csv",
+        default="summary_main_tests.csv",
+        help="CSV from concat_results for main tests",
+    )
+    ap.add_argument(
+        "--nodes_csv",
+        default=None,
+        help="Optional nodes CSV from concat_results for node tests",
+    )
     ap.add_argument("--outdir", default=".", help="Output directory for QQ images")
     ap.add_argument(
         "--null-dir",
@@ -97,122 +255,13 @@ def main(argv: list[str] | None = None) -> None:
 
     df = pd.read_csv(args.summary_csv)
 
-    # Accept either legacy column names (test=gene_presence_enrichment/...) or
-    # newer deterministic solver outputs that use test_mode=presence_absence/copy_number.
-    test_col = None
-    if "test" in df.columns:
-        test_col = "test"
-        test_map = {
-            "gene_presence_enrichment": "presence",
-            "gene_copynumber_enrichment": "copynumber",
-        }
-    elif "test_mode" in df.columns:
-        test_col = "test_mode"
-        test_map = {
-            "presence_absence": "presence",
-            "copy_number": "copynumber",
-        }
-    else:
-        raise KeyError("summary_csv must have `test` or `test_mode` column")
-
-    for label, test_key in [("presence", list(k for k, v in test_map.items() if v == "presence")),
-                            ("copynumber", list(k for k, v in test_map.items() if v == "copynumber"))]:
-        sub = df[df[test_col].isin(test_key)].copy()
-        # Bayesian p
-        if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
-            p = sub["bayes_p"].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (Bayesian two-sided)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
-        # Empirical p
-        p_emp_cols = [c for c in ["p_empirical", "p_val_empirical"] if c in sub.columns]
-        if p_emp_cols:
-            p = sub[p_emp_cols[0]].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (empirical perm)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
-        # Calibrated isotonic p (if provided by pipeline/concat)
-        p_iso_cols = [c for c in ["p_calibrated_iso", "p_val_calibrated"] if c in sub.columns]
-        if p_iso_cols and sub[p_iso_cols[0]].notna().any():
-            p = sub[p_iso_cols[0]].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (calibrated iso)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_iso.png")
+    _plot_summary_qq(df, outdir)
 
     # Node-level (optional)
-    if args.nodes_csv and os.path.exists(args.nodes_csv):
-        nd = pd.read_csv(args.nodes_csv)
-        if "clade_bayes_p" in nd.columns and nd["clade_bayes_p"].notna().any():
-            p = nd["clade_bayes_p"].astype(float).values
-            x, y = _qq_data(p)
-            ttl = "QQ – nodes (Bayesian two-sided)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / "qq_nodes_bayes.png")
-        if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
-            p = nd["clade_p_empirical"].astype(float).values
-            x, y = _qq_data(p)
-            ttl = "QQ – nodes (empirical perm)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / "qq_nodes_emp.png")
-        if "clade_p_calibrated_iso" in nd.columns and nd["clade_p_calibrated_iso"].notna().any():
-            p = nd["clade_p_calibrated_iso"].astype(float).values
-            x, y = _qq_data(p)
-            ttl = "QQ – nodes (calibrated iso)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
+    _plot_node_qq(args.nodes_csv, outdir)
 
     # Optional: QQ on deterministic null suite (presence)
-    if args.null_dir:
-        import json
-        from pathlib import Path as _P
-
-        ndir = _P(args.null_dir)
-        z_null: list[float] = []
-        for jf in ndir.glob("NULL_*.json"):
-            try:
-                obj = json.loads(jf.read_text())
-            except Exception:
-                continue
-            pres = obj.get("gene_presence_enrichment", {})
-            z = pres.get("stat_z_beta")
-            if z is not None:
-                try:
-                    z_null.append(float(z))
-                except Exception:
-                    continue
-        if z_null:
-            z_arr = np.asarray(z_null, dtype=float)
-            # Raw p-values from z
-            p_raw = two_sided_p_from_z(z_arr)
-            x, y = _qq_data(p_raw)
-            ttl = "QQ – null presence (raw)" + _qc_suffix_from_p(p_raw)
-            _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")
-
-            # Calibrated p-values from calibrator, if provided
-            if args.null_calibrator and os.path.exists(args.null_calibrator):
-                try:
-                    with open(args.null_calibrator, "r") as fh:
-                        cal = json.load(fh)
-                    pres_map = cal.get("presence") or {}
-                    xs = pres_map.get("z") or []
-                    ys = pres_map.get("p") or []
-                    xs = [float(v) for v in xs]
-                    ys = [float(v) for v in ys]
-
-                    def _eval_iso(zv: float) -> float:
-                        if not xs:
-                            return float("nan")
-                        p = ys[0]
-                        for xi, yi in zip(xs, ys):
-                            if zv >= xi:
-                                p = yi
-                            else:
-                                break
-                        return float(p)
-
-                    p_iso = np.array([_eval_iso(z) for z in z_arr], dtype=float)
-                    x2, y2 = _qq_data(p_iso)
-                    ttl2 = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
-                    _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
-                except Exception as exc:
-                    warnings.warn(f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning)
+    _plot_null_suite(args.null_dir, args.null_calibrator, outdir)
 
     print("QQ outputs written to:")
     for fn in sorted(outdir.glob("qq_*.png")):

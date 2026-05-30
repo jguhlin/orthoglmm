@@ -21,3 +21,19 @@ def test_cli_filter_verify_delegates_to_verify_main(monkeypatch):
     assert status == 0
     assert calls["argv"] == ["--input", "x"]
     assert calls["args"] == {"parsed": True}
+
+
+def test_cli_filter_verify_converts_none_return_to_success(monkeypatch):
+    monkeypatch.setattr(cli_filter_verify, "_run_verify", lambda args: None)
+
+    assert cli_filter_verify.run({"parsed": True}) == 0
+
+
+def test_cli_filter_verify_parse_args_uses_underlying_parser(monkeypatch):
+    class DummyParser:
+        def parse_args(self, argv):
+            return tuple(argv)
+
+    monkeypatch.setattr(cli_filter_verify, "build_parser", lambda: DummyParser())
+
+    assert cli_filter_verify.parse_args(["--flag"]) == ("--flag",)

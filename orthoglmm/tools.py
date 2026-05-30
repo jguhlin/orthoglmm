@@ -22,7 +22,10 @@ from orthoglmm.statistics import mid_p_upper_array, uniform_ks, valid_p_mask
 
 # ------------------------------ evaluate-null ------------------------------
 
-def _summarize_uniform_pvalues(name: str, arr: np.ndarray, bins: int, alpha: float) -> dict:
+
+def _summarize_uniform_pvalues(
+    name: str, arr: np.ndarray, bins: int, alpha: float
+) -> dict:
     from scipy.stats import chisquare  # local import to keep base deps minimal
 
     x = np.asarray(arr, dtype=float)
@@ -80,7 +83,9 @@ def cmd_evaluate_null(args: argparse.Namespace) -> None:
         if col not in df.columns:
             print(f"- {col}: [missing column]")
             continue
-        res = _summarize_uniform_pvalues(col, df[col].dropna().to_numpy(), bins=args.bins, alpha=args.alpha)
+        res = _summarize_uniform_pvalues(
+            col, df[col].dropna().to_numpy(), bins=args.bins, alpha=args.alpha
+        )
         print(
             f"- {res['name']}: n={res['n']}, KS D={res['ks_D']:.3f}, p={res['ks_p']:.3g}; "
             f"chi2={res['chi2']:.2f}, p={res['chi2_p']:.3g}; "
@@ -103,12 +108,15 @@ def cmd_build_calibrator(args: argparse.Namespace) -> None:
     print(f"Wrote calibrator to {args.out}")
     for k in ("presence", "copynumber"):
         if out.get(k):
-            print(f"  {k}: {out['n_points'][k]} points, {len(out[k]['z'])} steps; p@z=[{out[k]['p'][0]:.3f} @ {out[k]['z'][0]:.2f} ... {out[k]['p'][-1]:.3e} @ {out[k]['z'][-1]:.2f}]")
+            print(
+                f"  {k}: {out['n_points'][k]} points, {len(out[k]['z'])} steps; p@z=[{out[k]['p'][0]:.3f} @ {out[k]['z'][0]:.2f} ... {out[k]['p'][-1]:.3e} @ {out[k]['z'][-1]:.2f}]"
+            )
         else:
             print(f"  {k}: no data")
 
 
 # ------------------------------- summarize-og -------------------------------
+
 
 def cmd_summarize_og(args: argparse.Namespace) -> None:
     try:
@@ -119,11 +127,18 @@ def cmd_summarize_og(args: argparse.Namespace) -> None:
         obj = json.loads(Path(args.json_file).read_text())
     except Exception as e:
         raise SystemExit(f"Failed to read JSON: {e}")
-    txt = _sr.summarize(obj, alpha=args.alpha, emp_alpha=args.emp_alpha, markdown=args.markdown, metrics_csv=args.metrics_csv)
+    txt = _sr.summarize(
+        obj,
+        alpha=args.alpha,
+        emp_alpha=args.emp_alpha,
+        markdown=args.markdown,
+        metrics_csv=args.metrics_csv,
+    )
     print(txt)
 
 
 # ---------------------------- tree-sweep-summary ---------------------------
+
 
 def _resolve_col(df: pd.DataFrame, candidates: Iterable[str]) -> str | None:
     for col in candidates:
@@ -242,6 +257,7 @@ def cmd_tree_sweep_summary(args: argparse.Namespace) -> None:
 
 # ------------------------------- prep-tree -------------------------------
 
+
 def _read_species_list(path: Path) -> list[str]:
     lines = path.read_text(encoding="utf-8").splitlines()
     out = []
@@ -291,7 +307,9 @@ def _load_mapping(
             continue
         key = src.casefold() if casefold else src
         if key in mapping and mapping[key] != dst:
-            raise SystemExit(f"{path}: conflicting mapping for '{src}' -> '{mapping[key]}' vs '{dst}'")
+            raise SystemExit(
+                f"{path}: conflicting mapping for '{src}' -> '{mapping[key]}' vs '{dst}'"
+            )
         mapping[key] = dst
     return mapping, (left, right)
 
@@ -311,15 +329,37 @@ def _load_genus_map(
     )
 
 
-def _infer_genus(name: str, genus_map: dict[str, str] | None, seps: list[str], casefold: bool) -> str:
+def _apply_name_map(
+    name: str, mapping: dict[str, str] | None, *, casefold: bool
+) -> str:
+    if not mapping:
+        return name
     key = name.casefold() if casefold else name
-    if genus_map and key in genus_map:
-        return genus_map[key]
+    return mapping.get(key, name)
+
+
+def _infer_genus(
+    name: str, genus_map: dict[str, str] | None, seps: list[str], casefold: bool
+) -> str:
+    mapped = _apply_name_map(name, genus_map, casefold=casefold)
+    if mapped != name:
+        return mapped
     for sep in seps:
         if sep and sep in name:
             return name.split(sep)[0]
     parts = name.split()
     return parts[0] if parts else ""
+
+
+def _tree_leaf_labels(tree) -> list[str]:
+    return [
+        leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None
+    ]
+
+
+def _ensure_unique_tree_labels(labels: list[str], message: str) -> None:
+    if len(labels) != len(set(labels)):
+        raise SystemExit(message)
 
 
 def cmd_prep_tree(args: argparse.Namespace) -> None:
@@ -340,13 +380,10 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
             right_candidates=("canonical", "to", "new", "target", "output"),
         )
 
-    def _apply_alias(name: str) -> str:
-        if not alias_map:
-            return name
-        key = name.casefold() if args.alias_casefold else name
-        return alias_map.get(key, name)
-
-    species_canonical = [_apply_alias(s) for s in species_input]
+    species_canonical = [
+        _apply_name_map(s, alias_map, casefold=args.alias_casefold)
+        for s in species_input
+    ]
     seen = set()
     dupes: list[str] = []
     for s in species_canonical:
@@ -356,25 +393,31 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
         else:
             seen.add(s)
     if dupes:
-        raise SystemExit(f"Species list contains duplicates after aliasing: {sorted(dupes)[:5]}")
+        raise SystemExit(
+            f"Species list contains duplicates after aliasing: {sorted(dupes)[:5]}"
+        )
 
-    tree = dendropy.Tree.get(path=str(args.tree), schema="newick", preserve_underscores=True)
+    tree = dendropy.Tree.get(
+        path=str(args.tree), schema="newick", preserve_underscores=True
+    )
     tree_tip_original: dict[str, str] = {}
     for leaf in tree.leaf_node_iter():
         if leaf.taxon is not None and leaf.taxon.label is not None:
             orig = str(leaf.taxon.label)
         else:
             orig = str(getattr(leaf, "label", "") or "")
-        canon = _apply_alias(orig)
+        canon = _apply_name_map(orig, alias_map, casefold=args.alias_casefold)
         if leaf.taxon is not None:
             leaf.taxon.label = canon
         else:
             leaf.label = canon
         tree_tip_original[canon] = orig
 
-    tree_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
-    if len(tree_labels) != len(set(tree_labels)):
-        raise SystemExit("Tree tips contain duplicates after aliasing; fix alias map or tree labels.")
+    tree_labels = _tree_leaf_labels(tree)
+    _ensure_unique_tree_labels(
+        tree_labels,
+        "Tree tips contain duplicates after aliasing; fix alias map or tree labels.",
+    )
 
     target_set = set(species_canonical)
     tree_labels_before = set(tree_labels)
@@ -392,7 +435,7 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
             tree.prune_taxa(to_prune)
 
     # Recompute labels after pruning
-    tree_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+    tree_labels = _tree_leaf_labels(tree)
     tree_label_set = set(tree_labels)
 
     genus_map: dict[str, str] = {}
@@ -452,7 +495,7 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
             grafted[sp] = donor.taxon.label if donor.taxon else ""
 
     # Final labels
-    final_labels = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+    final_labels = _tree_leaf_labels(tree)
     final_set = set(final_labels)
 
     if args.require_complete:
@@ -465,10 +508,16 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
     else:
         species_out = [s for s in species_canonical if s in final_set]
 
-    Path(args.out_species_list).write_text("\n".join(species_out) + "\n", encoding="utf-8")
+    Path(args.out_species_list).write_text(
+        "\n".join(species_out) + "\n", encoding="utf-8"
+    )
     tree.write(path=str(args.out_tree), schema="newick", suppress_rooting=True)
 
-    report_path = Path(args.report) if args.report else Path(args.out_tree).with_suffix(".report.csv")
+    report_path = (
+        Path(args.report)
+        if args.report
+        else Path(args.out_tree).with_suffix(".report.csv")
+    )
     rows: list[dict] = []
     for orig, canon in zip(species_input, species_canonical):
         genus = _infer_genus(canon, genus_map, genus_seps, args.genus_casefold)
@@ -479,7 +528,11 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
             action = "matched"
             donor = ""
         else:
-            action = "dropped_no_genus_match" if canon in dropped else "dropped_graft_disabled"
+            action = (
+                "dropped_no_genus_match"
+                if canon in dropped
+                else "dropped_graft_disabled"
+            )
             donor = ""
         rows.append(
             {
@@ -520,7 +573,9 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
                 "n_species_output": len(species_out),
                 "n_pruned": len(pruned_labels),
                 "n_grafted": len(grafted),
-                "n_dropped": len([r for r in rows if r.get("action", "").startswith("dropped")]),
+                "n_dropped": len(
+                    [r for r in rows if r.get("action", "").startswith("dropped")]
+                ),
             },
         }
         report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -533,6 +588,7 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
 
 
 # ---------------------------- tree-batch-rename ----------------------------
+
 
 def _iter_tree_paths(tree_glob: str | None, tree_list: str | None) -> list[Path]:
     import glob
@@ -569,21 +625,23 @@ def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
 
     rows: list[dict] = []
     for tree_path in _iter_tree_paths(args.tree_glob, args.tree_list):
-        tree = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
-        labels_before = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+        tree = dendropy.Tree.get(
+            path=str(tree_path), schema="newick", preserve_underscores=True
+        )
+        labels_before = _tree_leaf_labels(tree)
         renamed = 0
         for leaf in tree.leaf_node_iter():
             if leaf.taxon is None or leaf.taxon.label is None:
                 continue
             orig = str(leaf.taxon.label)
-            key = orig.casefold() if args.alias_casefold else orig
-            new = alias_map.get(key, orig)
+            new = _apply_name_map(orig, alias_map, casefold=args.alias_casefold)
             if new != orig:
                 renamed += 1
                 leaf.taxon.label = new
-        labels_after = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
-        if len(labels_after) != len(set(labels_after)):
-            raise SystemExit(f"{tree_path}: duplicate tip labels after renaming")
+        labels_after = _tree_leaf_labels(tree)
+        _ensure_unique_tree_labels(
+            labels_after, f"{tree_path}: duplicate tip labels after renaming"
+        )
 
         pruned = 0
         if keep_set is not None:
@@ -596,7 +654,7 @@ def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
             pruned = len(to_prune)
             if to_prune:
                 tree.prune_taxa(to_prune)
-        labels_final = [leaf.taxon.label for leaf in tree.leaf_node_iter() if leaf.taxon is not None]
+        labels_final = _tree_leaf_labels(tree)
 
         suffix = args.suffix or ""
         out_name = tree_path.stem + suffix + tree_path.suffix
@@ -626,6 +684,7 @@ def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
 
 # ----------------------------- tree-sweep-run -----------------------------
 
+
 def _iter_tree_inputs(args: argparse.Namespace) -> list[tuple[str, str]]:
     trees = []
     if args.tree_list:
@@ -641,7 +700,9 @@ def _iter_tree_inputs(args: argparse.Namespace) -> list[tuple[str, str]]:
     return list(zip(trees, labels))
 
 
-def _create_relatedness_matrix(tree_path: str, output_matrix: str, output_species: str) -> None:
+def _create_relatedness_matrix(
+    tree_path: str, output_matrix: str, output_species: str
+) -> None:
     try:
         from create_phylo_relatedness_matrix import create_relatedness_matrix
     except Exception as exc:
@@ -662,14 +723,18 @@ def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
 
     repo_root = Path(__file__).resolve().parents[1]
     prep_mod = _load_module("prepare_data", repo_root / "scripts" / "prepare_data.py")
-    ridge_mod = _load_module("run_ridge_solver", repo_root / "scripts" / "run_ridge_solver.py")
+    ridge_mod = _load_module(
+        "run_ridge_solver", repo_root / "scripts" / "run_ridge_solver.py"
+    )
     calibrate_mod = _load_module("calibrate", repo_root / "scripts" / "calibrate.py")
 
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     if args.run_calibrate and args.out_format == "parquet":
-        raise SystemExit("Calibration requires CSV output; use --out-format csv or both.")
+        raise SystemExit(
+            "Calibration requires CSV output; use --out-format csv or both."
+        )
 
     for tree_path, label in _iter_tree_inputs(args):
         run_dir = out_root / label
@@ -738,19 +803,10 @@ def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
 
 # ------------------------ trait-evolution-diagnostics -----------------------
 
-def cmd_trait_evolution(args: argparse.Namespace) -> None:
-    import shutil
-    import subprocess
 
-    rscript = args.rscript or shutil.which("Rscript")
-    if not rscript:
-        raise SystemExit("Rscript not found in PATH; install R or pass --rscript.")
-
-    repo_root = Path(__file__).resolve().parents[1]
-    script_path = repo_root / "scripts" / "trait_evolution_diagnostics.R"
-    if not script_path.exists():
-        raise SystemExit(f"Missing script: {script_path}")
-
+def _trait_evolution_command(
+    args: argparse.Namespace, *, rscript: str, script_path: Path
+) -> list[str]:
     cmd = [
         rscript,
         str(script_path),
@@ -767,19 +823,43 @@ def cmd_trait_evolution(args: argparse.Namespace) -> None:
     ]
     if args.out_json:
         cmd.extend(["--out-json", args.out_json])
+    return cmd
+
+
+def cmd_trait_evolution(args: argparse.Namespace) -> None:
+    import shutil
+    import subprocess
+
+    rscript = args.rscript or shutil.which("Rscript")
+    if not rscript:
+        raise SystemExit("Rscript not found in PATH; install R or pass --rscript.")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = repo_root / "scripts" / "trait_evolution_diagnostics.R"
+    if not script_path.exists():
+        raise SystemExit(f"Missing script: {script_path}")
+
+    cmd = _trait_evolution_command(args, rscript=rscript, script_path=script_path)
     subprocess.run(cmd, check=True)
 
 
 # --------------------------- residualize-trait ------------------------------
+
 
 def _log10_safe(arr: np.ndarray) -> np.ndarray:
     arr = np.asarray(arr, dtype=float)
     return np.log10(arr)
 
 
-def cmd_residualize_trait(args: argparse.Namespace) -> None:
-    df = pd.read_csv(args.input_csv)
-    cols = [args.trait_column] + list(args.covariate_columns)
+def _prepare_residualization_inputs(
+    df: pd.DataFrame,
+    *,
+    trait_column: str,
+    covariate_columns: list[str],
+    log10_trait: bool,
+    log10_covariates: bool,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    cols = [trait_column] + list(covariate_columns)
     missing_cols = [c for c in cols if c not in df.columns]
     if missing_cols:
         raise SystemExit(f"Missing columns: {missing_cols}")
@@ -791,19 +871,23 @@ def cmd_residualize_trait(args: argparse.Namespace) -> None:
     if sub.empty:
         raise SystemExit("No rows left after dropping missing values.")
 
-    y = sub[args.trait_column].to_numpy(dtype=float)
-    X = sub[list(args.covariate_columns)].to_numpy(dtype=float)
+    y = sub[trait_column].to_numpy(dtype=float)
+    X = sub[list(covariate_columns)].to_numpy(dtype=float)
 
-    if args.log10_trait:
+    if log10_trait:
         if np.any(y <= 0):
             raise SystemExit("Trait has non-positive values; cannot log10.")
         y = _log10_safe(y)
-    if args.log10_covariates:
+    if log10_covariates:
         if np.any(X <= 0):
             raise SystemExit("Covariates have non-positive values; cannot log10.")
         X = _log10_safe(X)
+    return sub, y, X
 
-    method = args.method
+
+def _residualize_vectors(y: np.ndarray, X: np.ndarray, method: str) -> np.ndarray:
+    y = np.asarray(y, dtype=float)
+    X = np.asarray(X, dtype=float)
     if method == "sma":
         if X.shape[1] != 1:
             raise SystemExit("SMA requires exactly one covariate.")
@@ -822,8 +906,19 @@ def cmd_residualize_trait(args: argparse.Namespace) -> None:
         X_design = np.column_stack([np.ones(len(y)), X])
         coef, *_ = np.linalg.lstsq(X_design, y, rcond=None)
         y_hat = X_design @ coef
+    return y - y_hat
 
-    resid = y - y_hat
+
+def cmd_residualize_trait(args: argparse.Namespace) -> None:
+    df = pd.read_csv(args.input_csv)
+    sub, y, X = _prepare_residualization_inputs(
+        df,
+        trait_column=args.trait_column,
+        covariate_columns=list(args.covariate_columns),
+        log10_trait=args.log10_trait,
+        log10_covariates=args.log10_covariates,
+    )
+    resid = _residualize_vectors(y, X, args.method)
     out_col = args.out_column or f"{args.trait_column}_resid"
     df[out_col] = np.nan
     df.loc[sub.index, out_col] = resid
@@ -831,10 +926,10 @@ def cmd_residualize_trait(args: argparse.Namespace) -> None:
     print(f"Wrote residualized trait to {args.out_csv} (column: {out_col})")
 
 
-def cmd_node_scan(args: argparse.Namespace) -> None:
-    from orthoglmm.node_scan import NodeScanConfig, run_node_scan, run_node_scan_apply_shards, run_node_scan_fit_shard
+def _node_scan_config_from_args(args: argparse.Namespace):
+    from orthoglmm.node_scan import NodeScanConfig
 
-    config = NodeScanConfig(
+    return NodeScanConfig(
         min_clade_size=args.min_clade_size,
         min_out_size=args.min_out_size,
         min_total_positives=args.min_total_positives,
@@ -858,18 +953,40 @@ def cmd_node_scan(args: argparse.Namespace) -> None:
         stepwise_alpha=args.stepwise_alpha,
         max_origins=args.max_origins,
     )
+
+
+def _validate_node_scan_args(args: argparse.Namespace) -> None:
     if args.node_null_task == "apply":
         if not args.observed_summary or not args.node_null_input:
-            raise SystemExit("--node-null-task apply requires --observed-summary and at least one --node-null-input")
-        outputs = run_node_scan_apply_shards(
+            raise SystemExit(
+                "--node-null-task apply requires --observed-summary and at least one --node-null-input"
+            )
+        return
+    if (
+        not args.prep_npz
+        or not args.species_tree
+        or not (args.gene_tree_glob or args.gene_tree_list)
+    ):
+        raise SystemExit(
+            f"--node-null-task {args.node_null_task} requires --prep-npz, --species-tree, and a gene-tree input"
+        )
+
+
+def _run_node_scan_for_task(args: argparse.Namespace, config) -> dict:
+    from orthoglmm.node_scan import (
+        run_node_scan,
+        run_node_scan_apply_shards,
+        run_node_scan_fit_shard,
+    )
+
+    if args.node_null_task == "apply":
+        return run_node_scan_apply_shards(
             observed_summary=args.observed_summary,
             node_null_inputs=args.node_null_input,
             out_prefix=args.out_prefix,
         )
-    elif args.node_null_task == "fit":
-        if not args.prep_npz or not args.species_tree or not (args.gene_tree_glob or args.gene_tree_list):
-            raise SystemExit("--node-null-task fit requires --prep-npz, --species-tree, and a gene-tree input")
-        outputs = run_node_scan_fit_shard(
+    if args.node_null_task == "fit":
+        return run_node_scan_fit_shard(
             prep_npz=args.prep_npz,
             species_tree=args.species_tree,
             out_prefix=args.out_prefix,
@@ -881,53 +998,63 @@ def cmd_node_scan(args: argparse.Namespace) -> None:
             shard_index=args.node_null_shard_index,
             n_shards=args.node_null_n_shards,
         )
-    else:
-        if not args.prep_npz or not args.species_tree or not (args.gene_tree_glob or args.gene_tree_list):
-            raise SystemExit("--node-null-task full requires --prep-npz, --species-tree, and a gene-tree input")
-        outputs = run_node_scan(
-            prep_npz=args.prep_npz,
-            species_tree=args.species_tree,
-            out_prefix=args.out_prefix,
-            gene_tree_glob=args.gene_tree_glob,
-            gene_tree_list=args.gene_tree_list,
-            config=config,
-            workers=args.workers,
-            worker_threads=args.worker_threads,
-        )
+    return run_node_scan(
+        prep_npz=args.prep_npz,
+        species_tree=args.species_tree,
+        out_prefix=args.out_prefix,
+        gene_tree_glob=args.gene_tree_glob,
+        gene_tree_list=args.gene_tree_list,
+        config=config,
+        workers=args.workers,
+        worker_threads=args.worker_threads,
+    )
+
+
+def cmd_node_scan(args: argparse.Namespace) -> None:
+    config = _node_scan_config_from_args(args)
+    _validate_node_scan_args(args)
+    outputs = _run_node_scan_for_task(args, config)
     for label, path in outputs.items():
         print(f"Wrote {label}: {path}")
+
+
+_SEQUENCE_TRIAGE_ARG_NAMES = (
+    "prep_npz",
+    "out_csv",
+    "gene_tree_glob",
+    "gene_tree_list",
+    "species_tree",
+    "orthogroup_sequences_dir",
+    "targets_csv",
+    "stem_clades_csv",
+    "count_matrix",
+    "count_matrix_sep",
+    "min_prevalence",
+    "length_sd_frac",
+    "rer_epsilon",
+    "relaxed_max_copy",
+    "relaxed_max_multicopy_species",
+    "relaxed_max_multicopy_fraction",
+    "disable_count_copy_prefilter",
+    "stem_min_clade_size",
+    "stem_min_out_size",
+    "stem_min_positive_count",
+    "stem_min_positive_fraction",
+    "stem_null_perms",
+    "stem_seed",
+    "prime_fdr_alpha",
+    "weak_fdr_alpha",
+)
+
+
+def _sequence_triage_kwargs(args: argparse.Namespace) -> dict[str, object]:
+    return {name: getattr(args, name) for name in _SEQUENCE_TRIAGE_ARG_NAMES}
 
 
 def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
     from orthoglmm.sequence_triage import run_sequence_triage
 
-    out = run_sequence_triage(
-        prep_npz=args.prep_npz,
-        out_csv=args.out_csv,
-        gene_tree_glob=args.gene_tree_glob,
-        gene_tree_list=args.gene_tree_list,
-        species_tree=args.species_tree,
-        orthogroup_sequences_dir=args.orthogroup_sequences_dir,
-        targets_csv=args.targets_csv,
-        stem_clades_csv=args.stem_clades_csv,
-        count_matrix=args.count_matrix,
-        count_matrix_sep=args.count_matrix_sep,
-        min_prevalence=args.min_prevalence,
-        length_sd_frac=args.length_sd_frac,
-        rer_epsilon=args.rer_epsilon,
-        relaxed_max_copy=args.relaxed_max_copy,
-        relaxed_max_multicopy_species=args.relaxed_max_multicopy_species,
-        relaxed_max_multicopy_fraction=args.relaxed_max_multicopy_fraction,
-        disable_count_copy_prefilter=args.disable_count_copy_prefilter,
-        stem_min_clade_size=args.stem_min_clade_size,
-        stem_min_out_size=args.stem_min_out_size,
-        stem_min_positive_count=args.stem_min_positive_count,
-        stem_min_positive_fraction=args.stem_min_positive_fraction,
-        stem_null_perms=args.stem_null_perms,
-        stem_seed=args.stem_seed,
-        prime_fdr_alpha=args.prime_fdr_alpha,
-        weak_fdr_alpha=args.weak_fdr_alpha,
-    )
+    out = run_sequence_triage(**_sequence_triage_kwargs(args))
     for label, path in out.items():
         print(f"Wrote sequence triage {label} to {path}")
 
@@ -936,14 +1063,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="orthoglmm.tools: consolidated utilities")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_eval = sub.add_parser("evaluate-null", help="Evaluate uniformity of null-suite p-values")
+    p_eval = sub.add_parser(
+        "evaluate-null", help="Evaluate uniformity of null-suite p-values"
+    )
     p_eval.add_argument("--summary", type=Path, required=True)
-    p_eval.add_argument("--columns", nargs="*", default=["presence_empirical", "copynumber_empirical"]) 
+    p_eval.add_argument(
+        "--columns", nargs="*", default=["presence_empirical", "copynumber_empirical"]
+    )
     p_eval.add_argument("--bins", type=int, default=10)
     p_eval.add_argument("--alpha", type=float, default=0.05)
     p_eval.set_defaults(func=cmd_evaluate_null)
 
-    p_cal = sub.add_parser("build-calibrator", help="Build isotonic z_beta->p calibrator from null JSONs")
+    p_cal = sub.add_parser(
+        "build-calibrator", help="Build isotonic z_beta->p calibrator from null JSONs"
+    )
     p_cal.add_argument("--null-dir", type=Path, required=True)
     p_cal.add_argument("--out", type=Path, required=True)
     p_cal.set_defaults(func=cmd_build_calibrator)
@@ -957,13 +1090,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.set_defaults(func=cmd_summarize_og)
 
     # Node calibrator from pooled node_canary_null
-    p_node = sub.add_parser("build-node-calibrator", help="Build isotonic z_beta->p calibrator for node tests from pooled node_canary_null")
-    p_node.add_argument("--json-glob", type=str, required=True, help="Glob of JSON result files containing node_canary_null")
+    p_node = sub.add_parser(
+        "build-node-calibrator",
+        help="Build isotonic z_beta->p calibrator for node tests from pooled node_canary_null",
+    )
+    p_node.add_argument(
+        "--json-glob",
+        type=str,
+        required=True,
+        help="Glob of JSON result files containing node_canary_null",
+    )
     p_node.add_argument("--out", type=Path, required=True)
+
     def _cmd(args: argparse.Namespace) -> None:
         from orthoglmm.nulls import isotonic_decreasing_fit
 
         import glob, json
+
         zs: List[float] = []
         for path in glob.glob(args.json_glob):
             try:
@@ -987,65 +1130,197 @@ def build_parser() -> argparse.ArgumentParser:
             "stat": "z_beta",
             "tail": "upper",
             "source": args.json_glob,
-            "created": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+            "created": __import__("datetime")
+            .datetime.now()
+            .isoformat(timespec="seconds"),
             "node": {"z": list(map(float, zb)), "p": list(map(float, pb))},
             "n_points": int(zs.size),
         }
         Path(args.out).write_text(json.dumps(out, indent=2))
-        print(f"Wrote node calibrator to {args.out} (n={zs.size}, steps={len(out['node']['z'])})")
+        print(
+            f"Wrote node calibrator to {args.out} (n={zs.size}, steps={len(out['node']['z'])})"
+        )
+
     p_node.set_defaults(func=_cmd)
 
-    p_sweep = sub.add_parser("tree-sweep-summary", help="Summarize concordance across multiple tree/covariance runs")
-    p_sweep.add_argument("--stats", nargs="+", required=True, help="Stats CSVs from different trees/covariances")
-    p_sweep.add_argument("--labels", nargs="*", default=None, help="Optional labels matching --stats")
+    p_sweep = sub.add_parser(
+        "tree-sweep-summary",
+        help="Summarize concordance across multiple tree/covariance runs",
+    )
+    p_sweep.add_argument(
+        "--stats",
+        nargs="+",
+        required=True,
+        help="Stats CSVs from different trees/covariances",
+    )
+    p_sweep.add_argument(
+        "--labels", nargs="*", default=None, help="Optional labels matching --stats"
+    )
     p_sweep.add_argument("--id-col", default="orthogroup_id")
-    p_sweep.add_argument("--test-col", default=None, help="Override test column (default: auto-detect test_mode/test)")
-    p_sweep.add_argument("--test", default=None, help="Filter to a specific test name (e.g., presence, copynumber)")
-    p_sweep.add_argument("--z-col", default=None, help="Override z column (default: auto-detect z_beta/z_score/z)")
+    p_sweep.add_argument(
+        "--test-col",
+        default=None,
+        help="Override test column (default: auto-detect test_mode/test)",
+    )
+    p_sweep.add_argument(
+        "--test",
+        default=None,
+        help="Filter to a specific test name (e.g., presence, copynumber)",
+    )
+    p_sweep.add_argument(
+        "--z-col",
+        default=None,
+        help="Override z column (default: auto-detect z_beta/z_score/z)",
+    )
     p_sweep.add_argument("--top-k", type=int, default=1000)
     p_sweep.add_argument("--out", default=None)
     p_sweep.set_defaults(func=cmd_tree_sweep_summary)
 
-    p_prep = sub.add_parser("prep-tree", help="Alias, prune, and graft a species tree to match a species list")
-    p_prep.add_argument("--species-list", required=True, help="Path to species list (one per line).")
+    p_prep = sub.add_parser(
+        "prep-tree",
+        help="Alias, prune, and graft a species tree to match a species list",
+    )
+    p_prep.add_argument(
+        "--species-list", required=True, help="Path to species list (one per line)."
+    )
     p_prep.add_argument("--tree", required=True, help="Path to species tree (Newick).")
-    p_prep.add_argument("--out-tree", required=True, help="Output path for pruned/grafted tree.")
-    p_prep.add_argument("--out-species-list", required=True, help="Output path for updated species list.")
-    p_prep.add_argument("--alias-map", default=None, help="CSV/TSV mapping file for alias -> canonical names.")
-    p_prep.add_argument("--alias-cols", default=None, help="Mapping columns as 'alias,canonical'.")
-    p_prep.add_argument("--alias-casefold", action="store_true", help="Case-fold alias keys when matching.")
-    p_prep.add_argument("--genus-map", default=None, help="Optional CSV/TSV mapping file for species -> genus.")
-    p_prep.add_argument("--genus-cols", default=None, help="Genus map columns as 'species,genus'.")
-    p_prep.add_argument("--genus-casefold", action="store_true", help="Case-fold genus map keys when matching.")
-    p_prep.add_argument("--genus-sep", default="_", help="Comma-separated genus separators (default: '_').")
-    p_prep.add_argument("--prune-extras", action=argparse.BooleanOptionalAction, default=True, help="Prune tree tips not in species list.")
-    p_prep.add_argument("--graft-missing", action=argparse.BooleanOptionalAction, default=True, help="Graft missing species by genus match.")
-    p_prep.add_argument("--graft-branch-length", type=float, default=None, help="Branch length for grafted tips (default: donor length or 1.0).")
-    p_prep.add_argument("--donor-policy", choices=["first", "cycle"], default="cycle", help="Donor selection policy within genus.")
-    p_prep.add_argument("--species-order", choices=["input", "tree"], default="input", help="Order of output species list.")
-    p_prep.add_argument("--report", default=None, help="Optional report path (.csv or .json).")
-    p_prep.add_argument("--require-complete", action="store_true", help="Fail if any species remain missing after grafting.")
+    p_prep.add_argument(
+        "--out-tree", required=True, help="Output path for pruned/grafted tree."
+    )
+    p_prep.add_argument(
+        "--out-species-list",
+        required=True,
+        help="Output path for updated species list.",
+    )
+    p_prep.add_argument(
+        "--alias-map",
+        default=None,
+        help="CSV/TSV mapping file for alias -> canonical names.",
+    )
+    p_prep.add_argument(
+        "--alias-cols", default=None, help="Mapping columns as 'alias,canonical'."
+    )
+    p_prep.add_argument(
+        "--alias-casefold",
+        action="store_true",
+        help="Case-fold alias keys when matching.",
+    )
+    p_prep.add_argument(
+        "--genus-map",
+        default=None,
+        help="Optional CSV/TSV mapping file for species -> genus.",
+    )
+    p_prep.add_argument(
+        "--genus-cols", default=None, help="Genus map columns as 'species,genus'."
+    )
+    p_prep.add_argument(
+        "--genus-casefold",
+        action="store_true",
+        help="Case-fold genus map keys when matching.",
+    )
+    p_prep.add_argument(
+        "--genus-sep",
+        default="_",
+        help="Comma-separated genus separators (default: '_').",
+    )
+    p_prep.add_argument(
+        "--prune-extras",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prune tree tips not in species list.",
+    )
+    p_prep.add_argument(
+        "--graft-missing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Graft missing species by genus match.",
+    )
+    p_prep.add_argument(
+        "--graft-branch-length",
+        type=float,
+        default=None,
+        help="Branch length for grafted tips (default: donor length or 1.0).",
+    )
+    p_prep.add_argument(
+        "--donor-policy",
+        choices=["first", "cycle"],
+        default="cycle",
+        help="Donor selection policy within genus.",
+    )
+    p_prep.add_argument(
+        "--species-order",
+        choices=["input", "tree"],
+        default="input",
+        help="Order of output species list.",
+    )
+    p_prep.add_argument(
+        "--report", default=None, help="Optional report path (.csv or .json)."
+    )
+    p_prep.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Fail if any species remain missing after grafting.",
+    )
     p_prep.set_defaults(func=cmd_prep_tree)
 
-    p_batch = sub.add_parser("tree-batch-rename", help="Rename/prune tips across many trees using a mapping table")
-    p_batch.add_argument("--tree-glob", default=None, help="Glob of tree paths to process.")
-    p_batch.add_argument("--tree-list", default=None, help="Text file with tree paths (one per line).")
-    p_batch.add_argument("--alias-map", required=True, help="CSV/TSV mapping file for alias -> canonical names.")
-    p_batch.add_argument("--alias-cols", default=None, help="Mapping columns as 'alias,canonical'.")
-    p_batch.add_argument("--alias-casefold", action="store_true", help="Case-fold alias keys when matching.")
-    p_batch.add_argument("--species-list", default=None, help="Optional species list to prune tips.")
-    p_batch.add_argument("--out-dir", required=True, help="Output directory for renamed trees.")
-    p_batch.add_argument("--suffix", default="_renamed", help="Suffix to append before extension.")
-    p_batch.add_argument("--overwrite", action="store_true", help="Overwrite existing outputs.")
+    p_batch = sub.add_parser(
+        "tree-batch-rename",
+        help="Rename/prune tips across many trees using a mapping table",
+    )
+    p_batch.add_argument(
+        "--tree-glob", default=None, help="Glob of tree paths to process."
+    )
+    p_batch.add_argument(
+        "--tree-list", default=None, help="Text file with tree paths (one per line)."
+    )
+    p_batch.add_argument(
+        "--alias-map",
+        required=True,
+        help="CSV/TSV mapping file for alias -> canonical names.",
+    )
+    p_batch.add_argument(
+        "--alias-cols", default=None, help="Mapping columns as 'alias,canonical'."
+    )
+    p_batch.add_argument(
+        "--alias-casefold",
+        action="store_true",
+        help="Case-fold alias keys when matching.",
+    )
+    p_batch.add_argument(
+        "--species-list", default=None, help="Optional species list to prune tips."
+    )
+    p_batch.add_argument(
+        "--out-dir", required=True, help="Output directory for renamed trees."
+    )
+    p_batch.add_argument(
+        "--suffix", default="_renamed", help="Suffix to append before extension."
+    )
+    p_batch.add_argument(
+        "--overwrite", action="store_true", help="Overwrite existing outputs."
+    )
     p_batch.add_argument("--report", default=None, help="Optional CSV report path.")
     p_batch.set_defaults(func=cmd_tree_batch_rename)
 
-    p_sweep_run = sub.add_parser("tree-sweep-run", help="Run deterministic sweeps across multiple species trees")
-    p_sweep_run.add_argument("--trees", nargs="*", default=None, help="List of species trees (Newick).")
-    p_sweep_run.add_argument("--tree-list", default=None, help="Text file of tree paths (one per line).")
-    p_sweep_run.add_argument("--labels", nargs="*", default=None, help="Optional labels matching trees.")
-    p_sweep_run.add_argument("--out-dir", default="tree_sweep", help="Output directory root.")
-    p_sweep_run.add_argument("--overwrite", action="store_true", help="Allow reusing existing per-tree directories.")
+    p_sweep_run = sub.add_parser(
+        "tree-sweep-run", help="Run deterministic sweeps across multiple species trees"
+    )
+    p_sweep_run.add_argument(
+        "--trees", nargs="*", default=None, help="List of species trees (Newick)."
+    )
+    p_sweep_run.add_argument(
+        "--tree-list", default=None, help="Text file of tree paths (one per line)."
+    )
+    p_sweep_run.add_argument(
+        "--labels", nargs="*", default=None, help="Optional labels matching trees."
+    )
+    p_sweep_run.add_argument(
+        "--out-dir", default="tree_sweep", help="Output directory root."
+    )
+    p_sweep_run.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow reusing existing per-tree directories.",
+    )
 
     p_sweep_run.add_argument("--phenotype-file", required=True)
     p_sweep_run.add_argument("--phenotype-column", required=True)
@@ -1057,29 +1332,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep_run.add_argument("--pc-k", type=int, default=5)
 
     group = p_sweep_run.add_mutually_exclusive_group(required=True)
-    group.add_argument("--gene-tree-glob", default=None, help="Glob for *_tree.txt files.")
-    group.add_argument("--gene-tree-list", default=None, help="Text file with one gene tree path per line.")
-    group.add_argument("--count-matrix", default=None, help="Gene-by-species count matrix.")
+    group.add_argument(
+        "--gene-tree-glob", default=None, help="Glob for *_tree.txt files."
+    )
+    group.add_argument(
+        "--gene-tree-list",
+        default=None,
+        help="Text file with one gene tree path per line.",
+    )
+    group.add_argument(
+        "--count-matrix", default=None, help="Gene-by-species count matrix."
+    )
     p_sweep_run.add_argument("--count-matrix-sep", default=None)
     p_sweep_run.add_argument("--ridge-lambda", type=float, default=0.05)
     p_sweep_run.add_argument("--rho-blend", type=float, default=0.9)
     p_sweep_run.add_argument("--neff-threshold", type=float, default=15.0)
     p_sweep_run.add_argument("--pad-length", type=int, default=None)
-    p_sweep_run.add_argument("--out-format", choices=["csv", "parquet", "both"], default="csv")
+    p_sweep_run.add_argument(
+        "--out-format", choices=["csv", "parquet", "both"], default="csv"
+    )
 
-    p_sweep_run.add_argument("--run-calibrate", action=argparse.BooleanOptionalAction, default=True)
+    p_sweep_run.add_argument(
+        "--run-calibrate", action=argparse.BooleanOptionalAction, default=True
+    )
     p_sweep_run.add_argument("--n-null", type=int, default=200000)
     p_sweep_run.add_argument("--top-n", type=int, default=2000)
     p_sweep_run.add_argument("--null-batch-size", type=int, default=10000)
     p_sweep_run.add_argument("--skip-null-parquet", action="store_true")
-    p_sweep_run.add_argument("--null-mode", choices=["pagel", "iid", "clade", "mix"], default="pagel")
+    p_sweep_run.add_argument(
+        "--null-mode", choices=["pagel", "iid", "clade", "mix"], default="pagel"
+    )
     p_sweep_run.add_argument("--null-mix", default=None)
     p_sweep_run.add_argument("--clade-blocks", type=int, default=16)
     p_sweep_run.add_argument("--clade-noise", type=float, default=0.1)
     p_sweep_run.add_argument("--seed", type=int, default=0)
     p_sweep_run.set_defaults(func=cmd_tree_sweep_run)
 
-    p_trait = sub.add_parser("trait-evolution", help="Fit continuous-trait evolution models via R (geiger/phytools).")
+    p_trait = sub.add_parser(
+        "trait-evolution",
+        help="Fit continuous-trait evolution models via R (geiger/phytools).",
+    )
     p_trait.add_argument("--tree", required=True)
     p_trait.add_argument("--phenotype-csv", required=True)
     p_trait.add_argument("--species-column", default="Species")
@@ -1089,7 +1381,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_trait.add_argument("--rscript", default=None)
     p_trait.set_defaults(func=cmd_trait_evolution)
 
-    p_resid = sub.add_parser("residualize-trait", help="Residualize a trait against covariates (OLS or SMA).")
+    p_resid = sub.add_parser(
+        "residualize-trait", help="Residualize a trait against covariates (OLS or SMA)."
+    )
     p_resid.add_argument("--input-csv", required=True)
     p_resid.add_argument("--trait-column", required=True)
     p_resid.add_argument("--covariate-columns", nargs="+", required=True)
@@ -1100,7 +1394,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_resid.add_argument("--out-column", default=None)
     p_resid.set_defaults(func=cmd_residualize_trait)
 
-    p_nodescan = sub.add_parser("node-scan", help="Run deterministic max-stat internal-node scans.")
+    p_nodescan = sub.add_parser(
+        "node-scan", help="Run deterministic max-stat internal-node scans."
+    )
     p_nodescan.add_argument("--prep-npz", default=None)
     node_group = p_nodescan.add_mutually_exclusive_group(required=False)
     node_group.add_argument("--gene-tree-glob", default=None)
@@ -1111,13 +1407,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodescan.add_argument("--min-clade-size", type=int, default=3)
     p_nodescan.add_argument("--min-out-size", type=int, default=10)
     p_nodescan.add_argument("--min-total-positives", type=int, default=2)
-    p_nodescan.add_argument("--node-prefilter-topk", type=int, default=0, help="Keep only the top-K nodes by cheap raw phenotype split score before full fits; 0 disables.")
-    p_nodescan.add_argument("--node-prefilter-min-abs-score", type=float, default=0.0, help="Drop nodes below this cheap raw absolute split score before full fits.")
-    p_nodescan.add_argument("--node-screen-backend", choices=["jax-ridge", "none"], default="jax-ridge")
+    p_nodescan.add_argument(
+        "--node-prefilter-topk",
+        type=int,
+        default=0,
+        help="Keep only the top-K nodes by cheap raw phenotype split score before full fits; 0 disables.",
+    )
+    p_nodescan.add_argument(
+        "--node-prefilter-min-abs-score",
+        type=float,
+        default=0.0,
+        help="Drop nodes below this cheap raw absolute split score before full fits.",
+    )
+    p_nodescan.add_argument(
+        "--node-screen-backend", choices=["jax-ridge", "none"], default="jax-ridge"
+    )
     p_nodescan.add_argument("--node-screen-topk", type=int, default=64)
     p_nodescan.add_argument("--node-screen-ridge-lambda", type=float, default=1.0)
     p_nodescan.add_argument("--node-screen-irls-steps", type=int, default=8)
-    p_nodescan.add_argument("--node-screen-pad-nodes", type=int, default=0, help="Pad node-screen columns to this count; 0 uses next power of two.")
+    p_nodescan.add_argument(
+        "--node-screen-pad-nodes",
+        type=int,
+        default=0,
+        help="Pad node-screen columns to this count; 0 uses next power of two.",
+    )
     p_nodescan.add_argument("--node-prune-similarity", type=float, default=0.95)
     p_nodescan.add_argument("--clade-blocks", type=int, default=16)
     p_nodescan.add_argument("--ridge-lambda", type=float, default=0.05)
@@ -1126,42 +1439,111 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodescan.add_argument("--rho-blend", type=float, default=0.0)
     p_nodescan.add_argument("--pad-length", type=int, default=None)
     p_nodescan.add_argument("--seed", type=int, default=0)
-    p_nodescan.add_argument("--run-stepwise", action=argparse.BooleanOptionalAction, default=True)
+    p_nodescan.add_argument(
+        "--run-stepwise", action=argparse.BooleanOptionalAction, default=True
+    )
     p_nodescan.add_argument("--stepwise-alpha", type=float, default=0.05)
     p_nodescan.add_argument("--max-origins", type=int, default=3)
-    p_nodescan.add_argument("--workers", type=int, default=1, help="Parallel worker processes across orthogroups.")
-    p_nodescan.add_argument("--worker-threads", type=int, default=1, help="CPU/JAX thread budget per node-scan worker process.")
-    p_nodescan.add_argument("--node-null-task", choices=["full", "fit", "apply"], default="full")
+    p_nodescan.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Parallel worker processes across orthogroups.",
+    )
+    p_nodescan.add_argument(
+        "--worker-threads",
+        type=int,
+        default=1,
+        help="CPU/JAX thread budget per node-scan worker process.",
+    )
+    p_nodescan.add_argument(
+        "--node-null-task", choices=["full", "fit", "apply"], default="full"
+    )
     p_nodescan.add_argument("--node-null-shard-index", type=int, default=0)
     p_nodescan.add_argument("--node-null-n-shards", type=int, default=1)
-    p_nodescan.add_argument("--observed-summary", default=None, help="Observed summary CSV for --node-null-task apply.")
-    p_nodescan.add_argument("--node-null-input", action="append", default=None, help="Null shard CSV/glob for --node-null-task apply; may be repeated.")
+    p_nodescan.add_argument(
+        "--observed-summary",
+        default=None,
+        help="Observed summary CSV for --node-null-task apply.",
+    )
+    p_nodescan.add_argument(
+        "--node-null-input",
+        action="append",
+        default=None,
+        help="Null shard CSV/glob for --node-null-task apply; may be repeated.",
+    )
     p_nodescan.set_defaults(func=cmd_node_scan)
 
-    p_seq = sub.add_parser("flag-sequence-targets", help="Flag OGs for sequence-evolution follow-up.")
+    p_seq = sub.add_parser(
+        "flag-sequence-targets", help="Flag OGs for sequence-evolution follow-up."
+    )
     p_seq.add_argument("--prep-npz", required=True)
     seq_group = p_seq.add_mutually_exclusive_group(required=True)
     seq_group.add_argument("--gene-tree-glob", default=None)
     seq_group.add_argument("--gene-tree-list", default=None)
-    p_seq.add_argument("--species-tree", required=True, help="Species tree Newick used to normalize terminal gene-tree branch lengths.")
-    p_seq.add_argument("--orthogroup-sequences-dir", required=True, help="Directory of OrthoFinder-style per-OG protein FASTA files.")
+    p_seq.add_argument(
+        "--species-tree",
+        required=True,
+        help="Species tree Newick used to normalize terminal gene-tree branch lengths.",
+    )
+    p_seq.add_argument(
+        "--orthogroup-sequences-dir",
+        required=True,
+        help="Directory of OrthoFinder-style per-OG protein FASTA files.",
+    )
     p_seq.add_argument("--out-csv", required=True)
-    p_seq.add_argument("--targets-csv", default=None, help="Optional curated sequence-follow-up target CSV sorted by best sequence-signal FDR.")
-    p_seq.add_argument("--stem-clades-csv", default=None, help="Optional per-clade stem RER diagnostic CSV.")
-    p_seq.add_argument("--count-matrix", default=None, help="Optional raw count matrix for secondary constant-copy metadata.")
+    p_seq.add_argument(
+        "--targets-csv",
+        default=None,
+        help="Optional curated sequence-follow-up target CSV sorted by best sequence-signal FDR.",
+    )
+    p_seq.add_argument(
+        "--stem-clades-csv",
+        default=None,
+        help="Optional per-clade stem RER diagnostic CSV.",
+    )
+    p_seq.add_argument(
+        "--count-matrix",
+        default=None,
+        help="Optional raw count matrix for secondary constant-copy metadata.",
+    )
     p_seq.add_argument("--count-matrix-sep", default=None)
     p_seq.add_argument("--min-prevalence", type=float, default=0.80)
     p_seq.add_argument("--length-sd-frac", type=float, default=0.15)
     p_seq.add_argument("--rer-epsilon", type=float, default=1e-6)
-    p_seq.add_argument("--relaxed-max-copy", type=int, default=1, help="Allow near-single-copy OGs with at most this many collapsed genes per species; 1 is strict.")
-    p_seq.add_argument("--relaxed-max-multicopy-species", type=int, default=0, help="Maximum number of species allowed to exceed one collapsed gene.")
-    p_seq.add_argument("--relaxed-max-multicopy-fraction", type=float, default=0.0, help="Alternative fraction-based allowance for species exceeding one collapsed gene.")
-    p_seq.add_argument("--disable-count-copy-prefilter", action="store_true", help="Do not reject by raw count matrix copy number before parsing trees; useful when raw counts include isoforms/transcripts.")
+    p_seq.add_argument(
+        "--relaxed-max-copy",
+        type=int,
+        default=1,
+        help="Allow near-single-copy OGs with at most this many collapsed genes per species; 1 is strict.",
+    )
+    p_seq.add_argument(
+        "--relaxed-max-multicopy-species",
+        type=int,
+        default=0,
+        help="Maximum number of species allowed to exceed one collapsed gene.",
+    )
+    p_seq.add_argument(
+        "--relaxed-max-multicopy-fraction",
+        type=float,
+        default=0.0,
+        help="Alternative fraction-based allowance for species exceeding one collapsed gene.",
+    )
+    p_seq.add_argument(
+        "--disable-count-copy-prefilter",
+        action="store_true",
+        help="Do not reject by raw count matrix copy number before parsing trees; useful when raw counts include isoforms/transcripts.",
+    )
     p_seq.add_argument("--stem-min-clade-size", type=int, default=2)
     p_seq.add_argument("--stem-min-out-size", type=int, default=10)
     p_seq.add_argument("--stem-min-positive-count", type=int, default=2)
     p_seq.add_argument("--stem-min-positive-fraction", type=float, default=0.80)
-    p_seq.add_argument("--stem-null-perms", type=int, default=0, help="Optional unrestricted label-shuffle permutations for stem RER max-statistic p-values.")
+    p_seq.add_argument(
+        "--stem-null-perms",
+        type=int,
+        default=0,
+        help="Optional unrestricted label-shuffle permutations for stem RER max-statistic p-values.",
+    )
     p_seq.add_argument("--stem-seed", type=int, default=0)
     p_seq.add_argument("--prime-fdr-alpha", type=float, default=0.05)
     p_seq.add_argument("--weak-fdr-alpha", type=float, default=0.10)

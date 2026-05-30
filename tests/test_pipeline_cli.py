@@ -25,7 +25,10 @@ def test_pipeline_module_cli_reports_retirement(tmp_path: Path):
     )
 
     assert proc.returncode != 0
-    assert "legacy Bayesian/SVI orthoglmm.pipeline workflow has been retired" in proc.stderr
+    assert (
+        "legacy Bayesian/SVI orthoglmm.pipeline workflow has been retired"
+        in proc.stderr
+    )
     assert "scripts/prepare_data.py" in proc.stderr
 
 
@@ -37,3 +40,21 @@ def test_pipeline_run_pipeline_reports_retirement():
 def test_pipeline_build_parser_reports_retirement():
     with pytest.raises(RuntimeError, match="retired"):
         pipeline.build_parser()
+
+
+def test_pipeline_main_reports_retirement_directly():
+    with pytest.raises(SystemExit) as exc:
+        pipeline.main(["--anything"])
+
+    assert "legacy Bayesian/SVI orthoglmm.pipeline workflow has been retired" in str(
+        exc.value
+    )
+
+
+def test_pipeline_retirement_message_and_reexports_are_available():
+    message = pipeline.retirement_message()
+
+    assert "scripts/prepare_data.py" in message
+    assert pipeline.matrix_to_predictors is not None
+    assert pipeline.generate_predictors_from_tree is not None
+    assert pipeline.load_data is not None

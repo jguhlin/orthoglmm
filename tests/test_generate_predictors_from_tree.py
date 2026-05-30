@@ -2,7 +2,14 @@ import dendropy
 import jax.numpy as jnp
 import numpy as np
 
-from orthoglmm.predictors import generate_predictors_from_tree
+from orthoglmm import predictors
+from orthoglmm.predictors import (
+    generate_predictors_from_tree,
+    normalize_species_name,
+    predictors_from_species_counts,
+    reconciliation_events_to_predictors,
+    species_counts_from_tree,
+)
 
 
 def _make_tree(newick: str) -> dendropy.Tree:
@@ -70,3 +77,39 @@ def test_generate_predictors_multiple_copies_accumulate_counts():
     expected = np.array([3, 1, 0], dtype=int)
     np.testing.assert_array_equal(np.asarray(x_copynumber), expected)
     np.testing.assert_array_equal(np.asarray(x_presence), (expected > 0).astype(int))
+
+
+def test_predictor_helper_normalization_counts_and_reconciliation(monkeypatch):
+    assert normalize_species_name(" A_a|gene_g1.t1 ") == "A_a"
+    assert normalize_species_name("B_b_extra|gene") == "B_b"
+    assert normalize_species_name("C_c_g12.t2") == "C_c"
+    assert normalize_species_name("single") == "single"
+    assert normalize_species_name("") == ""
+
+    tree = _make_tree("(A_a|g1:1,A_a_g2.t1:1,B_b:1);")
+    counts = species_counts_from_tree(tree)
+    assert counts["A_a"] == 2
+    assert counts["B_b"] == 1
+
+    presence, copynumber = predictors_from_species_counts(counts, ["A_a", "B_b", "C_c"])
+    np.testing.assert_array_equal(np.asarray(presence), [1, 1, 0])
+    np.testing.assert_array_equal(np.asarray(copynumber), [2, 1, 0])
+
+    events = {
+        "A_a": {"duplications": 2, "losses": 1},
+        "B_b": {"duplications": 0},
+    }
+    dup, loss = reconciliation_events_to_predictors(events, ["A_a", "B_b", "C_c"])
+    np.testing.assert_array_equal(np.asarray(dup), [2, 0, 0])
+    np.testing.assert_array_equal(np.asarray(loss), [1, 0, 0])
+
+    monkeypatch.setattr(
+        predictors,
+        "reconcile_and_count_events",
+        lambda species_tree, gene_tree, quiet: events,
+    )
+    dup, loss = predictors.generate_reconciliation_predictors(
+        "species.nwk", "gene.nwk", ["A_a", "C_c"]
+    )
+    np.testing.assert_array_equal(np.asarray(dup), [2, 0])
+    np.testing.assert_array_equal(np.asarray(loss), [1, 0])

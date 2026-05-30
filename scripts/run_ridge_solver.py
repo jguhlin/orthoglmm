@@ -17,6 +17,7 @@ import time
 
 import numpy as np
 import dendropy
+import pandas as pd
 
 from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
 from orthoglmm.predictors import generate_predictors_from_tree
@@ -28,7 +29,70 @@ def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
     """Decide whether to switch to PC covariates based on effective sample size."""
 
     pcs = prep.get("pc_covariates", None)
-    return bool(pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < neff_threshold)
+    return bool(
+        pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < neff_threshold
+    )
+
+
+def load_prep_bundle(prep_npz_path: str | Path) -> dict:
+    """Load and normalize a prepare_data NPZ bundle for solver use."""
+
+    prep_npz = np.load(prep_npz_path, allow_pickle=True)
+    prep = {k: prep_npz[k] for k in prep_npz.files}
+    prep["species_list"] = prep["species_list"].tolist()
+    prep["covariates"] = prep.get("covariates", None)
+    if prep["covariates"] is not None and prep["covariates"].size == 0:
+        prep["covariates"] = None
+    prep["busco"] = prep.get("busco", None)
+    if prep["busco"] is not None and prep["busco"].size == 0:
+        prep["busco"] = None
+    prep["pc_covariates"] = prep.get("pc_covariates", None)
+    if prep["pc_covariates"] is not None and prep["pc_covariates"].size == 0:
+        prep["pc_covariates"] = None
+    n_eff_val = prep.get("n_eff", np.nan)
+    if isinstance(n_eff_val, np.ndarray):
+        if n_eff_val.ndim == 0:
+            prep["n_eff"] = float(n_eff_val.item())
+        else:
+            prep["n_eff"] = float(n_eff_val[0]) if len(n_eff_val) > 0 else np.nan
+    else:
+        prep["n_eff"] = float(n_eff_val) if not np.isnan(n_eff_val) else np.nan
+    return prep
+
+
+def validate_prep_bundle(prep: dict) -> None:
+    """Validate species, phenotype, and covariance alignment."""
+
+    n_species = len(prep["species_list"])
+    phy = prep.get("phylo_cov")
+    pheno = prep.get("phenotype")
+    if phy is None or pheno is None:
+        raise ValueError(
+            "prep_npz is missing required keys 'phylo_cov' or 'phenotype'."
+        )
+    if phy.shape[0] != n_species or phy.shape[1] != n_species:
+        raise ValueError(
+            f"Mismatch between phylo_cov shape {phy.shape} and species_list length {n_species}."
+        )
+    if len(pheno) != n_species:
+        raise ValueError(
+            f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
+        )
+
+
+def write_checkpoint(rows: list[dict], checkpoint_path: Path) -> None:
+    """Atomically write checkpoint rows to avoid readers seeing partial files."""
+
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = checkpoint_path.with_name(
+        f".{checkpoint_path.name}.tmp-{threading.get_ident()}"
+    )
+    try:
+        pd.DataFrame(rows).to_csv(tmp_path, index=False)
+        tmp_path.replace(checkpoint_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
 
 def _solve_for_predictors(
@@ -58,7 +122,9 @@ def _solve_for_predictors(
         extra_covariates=extra_covs,
     )
 
-    pad_target = pad_length if pad_length and pad_length > 0 else int(len(prep["phenotype"]))
+    pad_target = (
+        pad_length if pad_length and pad_length > 0 else int(len(prep["phenotype"]))
+    )
     weights_used = None if use_pc else prep.get("bridge_weights")
 
     def _solve_response(y_vec, family):
@@ -75,17 +141,21 @@ def _solve_for_predictors(
             pad_to_n=pad_target,
         )
 
-        res_uw = res_w if use_pc else solve_glmm_robust(
-            x_pheno,
-            np.asarray(y_vec, float),
-            prep["phylo_cov"],
-            covariates=covs,
-            weights=None,
-            family=family,
-            ridge_lambda=ridge_lambda,
-            neff_threshold=neff_threshold,
-            rho_blend=rho,
-            pad_to_n=pad_target,
+        res_uw = (
+            res_w
+            if use_pc
+            else solve_glmm_robust(
+                x_pheno,
+                np.asarray(y_vec, float),
+                prep["phylo_cov"],
+                covariates=covs,
+                weights=None,
+                family=family,
+                ridge_lambda=ridge_lambda,
+                neff_threshold=neff_threshold,
+                rho_blend=rho,
+                pad_to_n=pad_target,
+            )
         )
         return res_w, res_uw
 
@@ -100,7 +170,9 @@ def _solve_for_predictors(
                 "orthogroup_id": orthogroup_id,
                 "test_mode": test_mode,
                 "predictor_source": predictor_source,
-                "solver_model": ("pc_ridge" if use_pc else res_w.get("method", "weighted_ridge")),
+                "solver_model": (
+                    "pc_ridge" if use_pc else res_w.get("method", "weighted_ridge")
+                ),
                 "beta": res_w.get("beta"),
                 "se": res_w.get("se_beta"),
                 "z_score": res_w.get("z_beta"),
@@ -120,7 +192,14 @@ def _solve_for_predictors(
     return rows
 
 
-def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold: float, rho: float, pad_length: int | None):
+def run_on_tree(
+    tree_path: Path,
+    prep: dict,
+    ridge_lambda: float,
+    neff_threshold: float,
+    rho: float,
+    pad_length: int | None,
+):
     # Suppress taxon parsing to handle duplicate labels (alternative isoforms)
     t = dendropy.Tree.get(
         path=str(tree_path),
@@ -128,7 +207,7 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
         preserve_underscores=True,
         suppress_internal_node_taxa=True,
         suppress_leaf_node_taxa=True,
-        rooting="force-rooted"
+        rooting="force-rooted",
     )
     species_list = list(prep["species_list"])
     predictors = generate_predictors_from_tree(t, species_list)
@@ -148,6 +227,7 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
         # Skip orthogroups with only one class (all 0 or all 1 in phenotype)
         if "only one class" in str(e):
             import sys
+
             print(f"Skipping {tree_path.name}: {e}", file=sys.stderr)
             return []  # Return empty list - this orthogroup will be skipped
         raise
@@ -155,41 +235,8 @@ def run_on_tree(tree_path: Path, prep: dict, ridge_lambda: float, neff_threshold
 
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    prep_npz = np.load(args.prep_npz, allow_pickle=True)
-    prep = {k: prep_npz[k] for k in prep_npz.files}
-    prep["species_list"] = prep["species_list"].tolist()
-    prep["covariates"] = prep.get("covariates", None)
-    if prep["covariates"] is not None and prep["covariates"].size == 0:
-        prep["covariates"] = None
-    prep["busco"] = prep.get("busco", None)
-    if prep["busco"] is not None and prep["busco"].size == 0:
-        prep["busco"] = None
-    prep["pc_covariates"] = prep.get("pc_covariates", None)
-    if prep["pc_covariates"] is not None and prep["pc_covariates"].size == 0:
-        prep["pc_covariates"] = None
-    n_eff_val = prep.get("n_eff", np.nan)
-    if isinstance(n_eff_val, np.ndarray):
-        if n_eff_val.ndim == 0:
-            prep["n_eff"] = float(n_eff_val.item())
-        else:
-            prep["n_eff"] = float(n_eff_val[0]) if len(n_eff_val) > 0 else np.nan
-    else:
-        prep["n_eff"] = float(n_eff_val) if not np.isnan(n_eff_val) else np.nan
-
-    # Basic alignment checks: phenotype, covariance, and species_list should agree.
-    n_species = len(prep["species_list"])
-    phy = prep.get("phylo_cov")
-    pheno = prep.get("phenotype")
-    if phy is None or pheno is None:
-        raise ValueError("prep_npz is missing required keys 'phylo_cov' or 'phenotype'.")
-    if phy.shape[0] != n_species or phy.shape[1] != n_species:
-        raise ValueError(
-            f"Mismatch between phylo_cov shape {phy.shape} and species_list length {n_species}."
-        )
-    if len(pheno) != n_species:
-        raise ValueError(
-            f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
-        )
+    prep = load_prep_bundle(args.prep_npz)
+    validate_prep_bundle(prep)
 
     # Auto-rho: find minimum rho that achieves target n_eff, then add safety margin
     rho = args.rho_blend
@@ -202,7 +249,9 @@ def main(args: argparse.Namespace) -> None:
     tree_paths: list[Path] = []
     n_families = 0
     if getattr(args, "count_matrix", None):
-        family_ids, counts = load_count_matrix(args.count_matrix, prep["species_list"], sep=args.count_matrix_sep)
+        family_ids, counts = load_count_matrix(
+            args.count_matrix, prep["species_list"], sep=args.count_matrix_sep
+        )
         n_families = len(family_ids)
         # Chunking for parallel SLURM array jobs
         if args.n_chunks > 1:
@@ -211,7 +260,10 @@ def main(args: argparse.Namespace) -> None:
             end = min(start + chunk_size, n_families)
             family_ids = family_ids[start:end]
             counts = counts[start:end]
-            print(f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: OGs {start}–{end-1} ({len(family_ids)} total)", flush=False)
+            print(
+                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: OGs {start}–{end-1} ({len(family_ids)} total)",
+                flush=False,
+            )
         # Background printer: all progress I/O goes through a queue so WekaFS stalls
         # never block the solver loop. The daemon thread may lag or block on I/O;
         # the main thread is unaffected.
@@ -231,12 +283,15 @@ def main(args: argparse.Namespace) -> None:
         _log_thread.start()
 
         _t_loop_start = time.time()
-        _ckpt_path = _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
+        _ckpt_path = (
+            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
+        )
         _ckpt_written = 0
         # Resume from checkpoint: load previously-completed OG rows and skip them.
         _done_ogs: set[str] = set()
         if args.resume and _ckpt_path is not None:
             import pandas as _pd
+
             _resume_path = _find_resume_checkpoint(args, _ckpt_path)
             if _resume_path is not None:
                 _resume_df = _pd.read_csv(_resume_path)
@@ -246,7 +301,9 @@ def main(args: argparse.Namespace) -> None:
                 all_rows.extend(_resume_df.to_dict("records"))
                 _done_ogs = set(_resume_df["orthogroup_id"].astype(str).unique())
                 _ckpt_written = len(all_rows)
-                print(f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_resume_path}")
+                print(
+                    f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_resume_path}"
+                )
         for _og_i, (fam_id, row) in enumerate(zip(family_ids, counts)):
             if fam_id in _done_ogs:
                 continue
@@ -267,16 +324,21 @@ def main(args: argparse.Namespace) -> None:
             _elapsed = time.time() - _t_og
             _total = time.time() - _t_loop_start
             try:
-                _log_q.put_nowait(f"[solver] OG {_og_i+1}/{n_families} {fam_id}: {_elapsed:.2f}s (total {_total:.1f}s)")
+                _log_q.put_nowait(
+                    f"[solver] OG {_og_i+1}/{n_families} {fam_id}: {_elapsed:.2f}s (total {_total:.1f}s)"
+                )
             except queue.Full:
                 pass
-            if _ckpt_path is not None and len(all_rows) - _ckpt_written >= args.checkpoint_every:
-                import pandas as _pd
-                _ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-                _pd.DataFrame(all_rows).to_csv(_ckpt_path, index=False)
+            if (
+                _ckpt_path is not None
+                and len(all_rows) - _ckpt_written >= args.checkpoint_every
+            ):
+                write_checkpoint(all_rows, _ckpt_path)
                 _ckpt_written = len(all_rows)
                 try:
-                    _log_q.put_nowait(f"[solver] checkpoint -> {_ckpt_path} ({_ckpt_written} rows)")
+                    _log_q.put_nowait(
+                        f"[solver] checkpoint -> {_ckpt_path} ({_ckpt_written} rows)"
+                    )
                 except queue.Full:
                     pass
 
@@ -290,15 +352,23 @@ def main(args: argparse.Namespace) -> None:
         else:
             tree_paths = sorted([Path(p) for p in glob.glob(args.gene_tree_glob)])
         if not tree_paths:
-            raise ValueError("No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs.")
+            raise ValueError(
+                "No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs."
+            )
         for p in tree_paths:
             all_rows.extend(
-                run_on_tree(p, prep, args.ridge_lambda, args.neff_threshold, rho, args.pad_length)
+                run_on_tree(
+                    p,
+                    prep,
+                    args.ridge_lambda,
+                    args.neff_threshold,
+                    rho,
+                    args.pad_length,
+                )
             )
 
     out_csv = Path(args.out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-    import pandas as pd
 
     df = pd.DataFrame(all_rows)
     fmt = args.out_format
@@ -307,7 +377,9 @@ def main(args: argparse.Namespace) -> None:
         df.to_csv(out_csv, index=False)
         written.append(str(out_csv))
     if fmt in ("parquet", "both"):
-        pq_path = out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
+        pq_path = (
+            out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
+        )
         df.to_parquet(pq_path, index=False)
         written.append(str(pq_path))
     meta = {
@@ -368,36 +440,85 @@ def _find_resume_checkpoint(args: argparse.Namespace, preferred: Path) -> Path |
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Run ridge solver across gene trees or count matrices")
+    p = argparse.ArgumentParser(
+        description="Run ridge solver across gene trees or count matrices"
+    )
     p.add_argument("--prep-npz", required=True)
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--gene-tree-glob", help="Glob for *_tree.txt files")
-    group.add_argument("--gene-tree-list", help="Text file listing gene tree paths (one per line)")
-    group.add_argument("--count-matrix", help="Tabular gene-family-by-species counts (first column IDs, others species)")
-    p.add_argument("--count-matrix-sep", default=None, help="Field separator for --count-matrix (default: auto-detect)")
+    group.add_argument(
+        "--gene-tree-list", help="Text file listing gene tree paths (one per line)"
+    )
+    group.add_argument(
+        "--count-matrix",
+        help="Tabular gene-family-by-species counts (first column IDs, others species)",
+    )
+    p.add_argument(
+        "--count-matrix-sep",
+        default=None,
+        help="Field separator for --count-matrix (default: auto-detect)",
+    )
     p.add_argument("--ridge-lambda", type=float, default=0.25)
     p.add_argument("--neff-threshold", type=float, default=15.0)
     p.add_argument("--rho-blend", type=float, default=0.0)
-    p.add_argument("--auto-rho", action="store_true",
-                   help="Auto-tune rho_blend to the minimum value achieving target n_eff (ignores --rho-blend)")
-    p.add_argument("--pad-length", type=int, default=0, help="Pad inputs to this many species for JAX compilation (0=auto)")
-    p.add_argument("--chunk-index", type=int, default=0, help="0-based chunk index for parallel array jobs (requires --n-chunks > 1)")
-    p.add_argument("--n-chunks", type=int, default=1, help="Total number of chunks; split count-matrix rows evenly across chunks")
-    p.add_argument("--checkpoint-every", type=int, default=500, help="Write a checkpoint CSV every N rows (0=disable); protects against job timeout")
-    p.add_argument("--checkpoint-path", default=None, help="Optional explicit checkpoint CSV path; default writes under ./checkpoints/")
-    p.add_argument("--resume", action="store_true", help="If a checkpoint CSV exists, skip OGs already in it and continue from there")
+    p.add_argument(
+        "--auto-rho",
+        action="store_true",
+        help="Auto-tune rho_blend to the minimum value achieving target n_eff (ignores --rho-blend)",
+    )
+    p.add_argument(
+        "--pad-length",
+        type=int,
+        default=0,
+        help="Pad inputs to this many species for JAX compilation (0=auto)",
+    )
+    p.add_argument(
+        "--chunk-index",
+        type=int,
+        default=0,
+        help="0-based chunk index for parallel array jobs (requires --n-chunks > 1)",
+    )
+    p.add_argument(
+        "--n-chunks",
+        type=int,
+        default=1,
+        help="Total number of chunks; split count-matrix rows evenly across chunks",
+    )
+    p.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=500,
+        help="Write a checkpoint CSV every N rows (0=disable); protects against job timeout",
+    )
+    p.add_argument(
+        "--checkpoint-path",
+        default=None,
+        help="Optional explicit checkpoint CSV path; default writes under ./checkpoints/",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="If a checkpoint CSV exists, skip OGs already in it and continue from there",
+    )
     p.add_argument("--out-csv", default="genome_wide_stats.csv")
-    p.add_argument("--out-format", choices=["csv", "parquet", "both"], default="csv", help="Choose CSV, Parquet, or both for the genome-wide stats output")
+    p.add_argument(
+        "--out-format",
+        choices=["csv", "parquet", "both"],
+        default="csv",
+        help="Choose CSV, Parquet, or both for the genome-wide stats output",
+    )
     p.add_argument("--out-meta", default="solver_meta.json")
     return p
 
 
 if __name__ == "__main__":
     import os, sys, io
+
     # Use line-buffered stdout: avoids blocking on WekaFS I/O stalls (flush=True blocks
     # indefinitely when the filesystem is unresponsive; buffered writes coalesce I/O).
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, line_buffering=True)
     import jax
+
     _jax_cache = os.path.expanduser("~/.jax_cache")
     os.makedirs(_jax_cache, exist_ok=True)
     jax.config.update("jax_compilation_cache_dir", _jax_cache)

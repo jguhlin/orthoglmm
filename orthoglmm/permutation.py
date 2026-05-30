@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import List, Sequence
 
-import numpy as np
-import jax.numpy as jnp
 import dendropy
+import jax.numpy as jnp
+import numpy as np
 
 
 def _normalize_species_label(label: str) -> str:
@@ -39,6 +38,49 @@ def _count_leaves(node) -> int:
     return cnt
 
 
+def _child_nodes(node) -> list:
+    return [child for child in node.child_node_iter()]
+
+
+def _split_largest_block(blocks: list) -> bool:
+    candidates = [(i, _count_leaves(block)) for i, block in enumerate(blocks)]
+    candidates.sort(key=lambda item: item[1], reverse=True)
+    for idx, n_leaves in candidates:
+        children = _child_nodes(blocks[idx])
+        if len(children) >= 2 and n_leaves >= 2:
+            node = blocks.pop(idx)
+            blocks.extend(_child_nodes(node))
+            return True
+    return False
+
+
+def _tree_blocks_to_species_indices(
+    blocks: Sequence, species_list: Sequence[str]
+) -> list[list[int]]:
+    name_to_idx = {species: i for i, species in enumerate(species_list)}
+    blocks_idx: list[list[int]] = []
+    for block in blocks:
+        idxs: list[int] = []
+        for leaf in block.leaf_iter():
+            name = _normalize_species_label(_leaf_label(leaf))
+            if name in name_to_idx:
+                idxs.append(int(name_to_idx[name]))
+        idxs = sorted(set(idxs))
+        if idxs:
+            blocks_idx.append(idxs)
+    return blocks_idx
+
+
+def _append_uncovered_singletons(
+    blocks_idx: list[list[int]], n_species: int
+) -> list[list[int]]:
+    covered = set(idx for block in blocks_idx for idx in block)
+    for idx in range(n_species):
+        if idx not in covered:
+            blocks_idx.append([idx])
+    return blocks_idx
+
+
 def derive_clade_blocks(
     species_tree_file: str,
     species_list: Sequence[str],
@@ -54,71 +96,43 @@ def derive_clade_blocks(
     if target_blocks <= 1:
         return [list(range(len(species_list)))]
 
-    tree = dendropy.Tree.get(path=species_tree_file, schema="newick", preserve_underscores=True)
+    tree = dendropy.Tree.get(
+        path=species_tree_file, schema="newick", preserve_underscores=True
+    )
     # Ensure bipartitions are computed for consistent child relationships
     tree.encode_bipartitions()
 
-    # Start with the root node as a single block
     blocks = [tree.seed_node]
-
-    def _children(n):
-        return [c for c in n.child_node_iter()]
-
-    # Split until we reach the desired number of blocks or cannot split further
     while len(blocks) < target_blocks:
-        # Pick the largest block that can be split (has >= 2 children and >=2 leaves)
-        candidates = [(i, _count_leaves(b)) for i, b in enumerate(blocks)]
-        # Sort by leaf count descending
-        candidates.sort(key=lambda t: t[1], reverse=True)
-        chosen_idx = None
-        for i, _nleaves in candidates:
-            kids = _children(blocks[i])
-            if len(kids) >= 2 and _count_leaves(blocks[i]) >= 2:
-                chosen_idx = i
-                break
-        if chosen_idx is None:
+        if not _split_largest_block(blocks):
             break
-        node = blocks.pop(chosen_idx)
-        kids = _children(node)
-        # Replace with its immediate children as new blocks
-        blocks.extend(kids)
         if len(blocks) >= target_blocks:
             break
 
-    # Map each block to indices in species_list
-    name_to_idx = {s: i for i, s in enumerate(species_list)}
-    blocks_idx: List[List[int]] = []
-    for b in blocks:
-        idxs: List[int] = []
-        for leaf in b.leaf_iter():
-            nm = _normalize_species_label(_leaf_label(leaf))
-            if nm in name_to_idx:
-                idxs.append(int(name_to_idx[nm]))
-        # De-duplicate and sort for stable behavior
-        idxs = sorted(set(idxs))
-        if idxs:
-            blocks_idx.append(idxs)
-
-    # Ensure coverage: any species not included (e.g., missing from tree labels)
-    # will be added as singleton blocks to preserve indices.
-    covered = set(j for blk in blocks_idx for j in blk)
-    for j in range(len(species_list)):
-        if j not in covered:
-            blocks_idx.append([j])
-
-    return blocks_idx
+    blocks_idx = _tree_blocks_to_species_indices(blocks, species_list)
+    return _append_uncovered_singletons(blocks_idx, len(species_list))
 
 
-def permute_within_blocks(y: np.ndarray | jnp.ndarray, blocks: Sequence[Sequence[int]], rng: np.random.Generator) -> np.ndarray:
+def _permute_block_in_place(
+    y: np.ndarray, block: Sequence[int], rng: np.random.Generator
+) -> None:
+    if len(block) <= 1:
+        return
+    idx = np.array(block, dtype=int)
+    perm = rng.permutation(len(idx))
+    y[idx] = y[idx[perm]]
+
+
+def permute_within_blocks(
+    y: np.ndarray | jnp.ndarray,
+    blocks: Sequence[Sequence[int]],
+    rng: np.random.Generator,
+) -> np.ndarray:
     """Return a copy of y with values permuted independently within each block.
 
     Works for 1-D arrays; returns a NumPy array to avoid JAX device copies in callers.
     """
     y_np = np.asarray(y).copy()
     for blk in blocks:
-        if len(blk) <= 1:
-            continue
-        idx = np.array(blk, dtype=int)
-        perm = rng.permutation(len(idx))
-        y_np[idx] = y_np[idx[perm]]
+        _permute_block_in_place(y_np, blk, rng)
     return y_np

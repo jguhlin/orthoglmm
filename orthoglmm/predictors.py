@@ -25,50 +25,29 @@ def _iter_leaves_under(node):
             yield from _iter_leaves_under(child)
 
 
-def get_species_for_node(node):
-    """Return normalized species names for leaves under a DendroPy node."""
+def normalize_species_name(leaf_name: str) -> str:
+    """Normalize common OrthoFinder/gene-tree leaf labels to species names."""
 
-    if not node:
-        return []
-
-    def clean_leaf_name(leaf_name):
-        name_part = leaf_name.split("|")[0]
-        name_parts = name_part.split("_")
-        if len(name_parts) >= 2:
-            return f"{name_parts[0]}_{name_parts[1]}"
-        return name_part
-
-    return [clean_leaf_name(_leaf_label(leaf)) for leaf in _iter_leaves_under(node)]
+    base = str(leaf_name).strip()
+    if "|" in base:
+        base = base.split("|")[0].strip()
+        parts = [p for p in base.split("_") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}_{parts[1]}"
+        return base
+    return re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
 
 
-def generate_predictors_from_tree(gene_tree, species_list):
-    """Generate presence/absence and copy-number vectors from a gene tree."""
+def species_counts_from_tree(gene_tree) -> Counter:
+    """Count normalized species labels across all leaves in a gene tree."""
 
-    def _normalize_species_name(leaf_name: str) -> str:
-        base = leaf_name.strip()
-        if "|" in base:
-            base = base.split("|")[0].strip()
-            parts = [p for p in base.split("_") if p]
-            if len(parts) >= 2:
-                return f"{parts[0]}_{parts[1]}"
-            return base
-        return re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
+    return Counter(
+        normalize_species_name(_leaf_label(leaf)) for leaf in gene_tree.leaf_node_iter()
+    )
 
-    species_in_tree = []
-    n_mapped = 0
-    for leaf in gene_tree.leaf_node_iter():
-        norm = _normalize_species_name(_leaf_label(leaf))
-        species_in_tree.append(norm)
-        if norm in species_list:
-            n_mapped += 1
 
-    species_counts = Counter(species_in_tree)
-    if species_in_tree and n_mapped == 0:
-        warnings.warn(
-            "Gene tree leaves did not match any entries in species_list after normalization; "
-            "check naming conventions for gene tree tips and species_list.",
-            UserWarning,
-        )
+def predictors_from_species_counts(species_counts: Counter, species_list: list[str]):
+    """Build presence/copy-number predictors from normalized species counts."""
 
     x_presence = jnp.array(
         [1 if sp in species_counts else 0 for sp in species_list], dtype=jnp.int32
@@ -79,12 +58,36 @@ def generate_predictors_from_tree(gene_tree, species_list):
     return x_presence, x_copynumber
 
 
-def generate_reconciliation_predictors(species_tree_file, gene_tree_file, species_list):
-    """Generate duplication and loss count vectors from reconciliation."""
+def get_species_for_node(node):
+    """Return normalized species names for leaves under a DendroPy node."""
 
-    events = reconcile_and_count_events(species_tree_file, gene_tree_file, quiet=True)
-    if not events:
-        return None, None
+    if not node:
+        return []
+    return [
+        normalize_species_name(_leaf_label(leaf)) for leaf in _iter_leaves_under(node)
+    ]
+
+
+def generate_predictors_from_tree(gene_tree, species_list):
+    """Generate presence/absence and copy-number vectors from a gene tree."""
+
+    species_counts = species_counts_from_tree(gene_tree)
+    species_in_tree = list(species_counts.elements())
+    n_mapped = sum(count for sp, count in species_counts.items() if sp in species_list)
+    species_counts = Counter(species_in_tree)
+    if species_in_tree and n_mapped == 0:
+        warnings.warn(
+            "Gene tree leaves did not match any entries in species_list after normalization; "
+            "check naming conventions for gene tree tips and species_list.",
+            UserWarning,
+        )
+
+    return predictors_from_species_counts(species_counts, species_list)
+
+
+def reconciliation_events_to_predictors(events: dict, species_list: list[str]):
+    """Convert reconciliation event dicts to duplication/loss vectors."""
+
     x_duplications = jnp.array(
         [events.get(sp, {}).get("duplications", 0) for sp in species_list],
         dtype=jnp.int32,
@@ -93,3 +96,12 @@ def generate_reconciliation_predictors(species_tree_file, gene_tree_file, specie
         [events.get(sp, {}).get("losses", 0) for sp in species_list], dtype=jnp.int32
     )
     return x_duplications, x_losses
+
+
+def generate_reconciliation_predictors(species_tree_file, gene_tree_file, species_list):
+    """Generate duplication and loss count vectors from reconciliation."""
+
+    events = reconcile_and_count_events(species_tree_file, gene_tree_file, quiet=True)
+    if not events:
+        return None, None
+    return reconciliation_events_to_predictors(events, species_list)

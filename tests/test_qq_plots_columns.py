@@ -1,5 +1,7 @@
 import pandas as pd
 import numpy as np
+import json
+import pytest
 
 from orthoglmm import qq_plots as qp
 
@@ -55,3 +57,101 @@ def test_lambda90_uses_90th_percentile_not_top_decile_median():
 
     assert value is not None
     np.testing.assert_allclose(value, expected, rtol=0, atol=1e-12)
+
+
+def test_summary_test_mapping_accepts_legacy_and_solver_columns():
+    test_col, mapping = qp._summary_test_mapping(
+        pd.DataFrame({"test": ["gene_presence_enrichment"]})
+    )
+    assert test_col == "test"
+    assert mapping["gene_presence_enrichment"] == "presence"
+
+    test_col, mapping = qp._summary_test_mapping(
+        pd.DataFrame({"test_mode": ["copy_number"]})
+    )
+    assert test_col == "test_mode"
+    assert mapping["copy_number"] == "copynumber"
+
+    with pytest.raises(KeyError, match="test_mode"):
+        qp._summary_test_mapping(pd.DataFrame({"p": [0.1]}))
+
+
+def test_node_and_null_suite_branches_write_expected_outputs(tmp_path):
+    summary = tmp_path / "summary.csv"
+    pd.DataFrame(
+        {
+            "test": ["gene_presence_enrichment", "gene_copynumber_enrichment"],
+            "bayes_p": [0.2, 0.3],
+            "p_empirical": [0.25, 0.35],
+            "p_calibrated_iso": [0.22, 0.32],
+        }
+    ).to_csv(summary, index=False)
+    nodes = tmp_path / "nodes.csv"
+    pd.DataFrame(
+        {
+            "clade_bayes_p": [0.1, np.nan],
+            "clade_p_empirical": [0.2, 0.4],
+            "clade_p_calibrated_iso": [0.15, 0.45],
+        }
+    ).to_csv(nodes, index=False)
+    null_dir = tmp_path / "nulls"
+    null_dir.mkdir()
+    (null_dir / "NULL_good.json").write_text(
+        json.dumps({"gene_presence_enrichment": {"stat_z_beta": "2.0"}})
+    )
+    (null_dir / "NULL_bad.json").write_text("{not json")
+    (null_dir / "NULL_non_numeric.json").write_text(
+        json.dumps({"gene_presence_enrichment": {"stat_z_beta": "not-a-number"}})
+    )
+    calibrator = tmp_path / "calibrator.json"
+    calibrator.write_text(json.dumps({"presence": {"z": [0.0, 1.0], "p": [0.8, 0.2]}}))
+
+    out = tmp_path / "qq"
+    qp.main(
+        [
+            "--summary_csv",
+            str(summary),
+            "--nodes_csv",
+            str(nodes),
+            "--null-dir",
+            str(null_dir),
+            "--null-calibrator",
+            str(calibrator),
+            "--outdir",
+            str(out),
+        ]
+    )
+
+    expected = {
+        "qq_presence_bayes.png",
+        "qq_presence_emp.png",
+        "qq_presence_iso.png",
+        "qq_copynumber_bayes.png",
+        "qq_copynumber_emp.png",
+        "qq_copynumber_iso.png",
+        "qq_nodes_bayes.png",
+        "qq_nodes_emp.png",
+        "qq_nodes_iso.png",
+        "qq_null_presence_raw.png",
+        "qq_null_presence_iso.png",
+    }
+    assert expected.issubset({p.name for p in out.glob("qq_*.png")})
+
+
+def test_null_helpers_and_calibrator_warning_path(tmp_path):
+    null_dir = tmp_path / "nulls"
+    null_dir.mkdir()
+    (null_dir / "NULL_a.json").write_text(
+        json.dumps({"gene_presence_enrichment": {"stat_z_beta": 1.5}})
+    )
+    (null_dir / "NULL_b.json").write_text(
+        json.dumps({"gene_presence_enrichment": {"stat_z_beta": None}})
+    )
+    assert qp._load_null_z_scores(null_dir) == [1.5]
+    assert np.isnan(qp._eval_stepwise_iso(1.0, [], []))
+    assert qp._eval_stepwise_iso(2.0, [0.0, 1.5], [0.9, 0.1]) == 0.1
+
+    bad_calibrator = tmp_path / "bad_calibrator.json"
+    bad_calibrator.write_text("{not json")
+    with pytest.warns(RuntimeWarning, match="Could not generate calibrated null QQ"):
+        qp._plot_null_suite(str(null_dir), str(bad_calibrator), tmp_path / "out")

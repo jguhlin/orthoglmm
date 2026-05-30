@@ -10,7 +10,20 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Iterable
+
+
+DEFAULT_ENV_KEYS = (
+    "PYTHONPATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "SLURM_JOB_ID",
+    "SLURM_ARRAY_JOB_ID",
+    "SLURM_ARRAY_TASK_ID",
+    "SLURMD_NODENAME",
+    "HOSTNAME",
+)
 
 
 def sha256_file(path: str | Path) -> str | None:
@@ -25,8 +38,23 @@ def sha256_file(path: str | Path) -> str | None:
 
 
 def hash_jsonable(payload: object) -> str:
-    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    data = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def path_hashes(paths: Iterable[str | Path]) -> dict[str, str | None]:
+    return {str(Path(p)): sha256_file(p) for p in paths if p}
+
+
+def tracked_environment(
+    env: Mapping[str, str] | None = None,
+    *,
+    keys: Iterable[str] = DEFAULT_ENV_KEYS,
+) -> dict[str, str]:
+    source = os.environ if env is None else env
+    return {key: source[key] for key in keys if key in source}
 
 
 def _git(args: list[str], repo_root: Path) -> str | None:
@@ -46,7 +74,9 @@ def _git(args: list[str], repo_root: Path) -> str | None:
     return proc.stdout.strip()
 
 
-def git_state(repo_root: str | Path, *, diff_path: str | Path | None = None) -> dict[str, object]:
+def git_state(
+    repo_root: str | Path, *, diff_path: str | Path | None = None
+) -> dict[str, object]:
     root = Path(repo_root)
     status = _git(["status", "--short"], root)
     dirty = bool(status)
@@ -89,18 +119,6 @@ def build_provenance(
     extra: dict[str, object] | None = None,
     diff_path: str | Path | None = None,
 ) -> dict[str, object]:
-    input_paths = [str(Path(p)) for p in inputs if p]
-    output_paths = [str(Path(p)) for p in outputs if p]
-    env_keys = [
-        "PYTHONPATH",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "SLURM_JOB_ID",
-        "SLURM_ARRAY_JOB_ID",
-        "SLURM_ARRAY_TASK_ID",
-        "SLURMD_NODENAME",
-        "HOSTNAME",
-    ]
     return {
         "timestamp_unix": time.time(),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -117,10 +135,10 @@ def build_provenance(
             "jax": _version("jax"),
             "scipy": _version("scipy"),
         },
-        "environment": {k: os.environ.get(k) for k in env_keys if os.environ.get(k) is not None},
+        "environment": tracked_environment(),
         "git": git_state(repo_root, diff_path=diff_path),
-        "inputs": {p: sha256_file(p) for p in input_paths},
-        "outputs": {p: sha256_file(p) for p in output_paths},
+        "inputs": path_hashes(inputs),
+        "outputs": path_hashes(outputs),
         "extra": extra or {},
     }
 
@@ -145,5 +163,7 @@ def write_provenance(
         extra=extra,
         diff_path=diff_path,
     )
-    out.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    out.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
+    )
     return out

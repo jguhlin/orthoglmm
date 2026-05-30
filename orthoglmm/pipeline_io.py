@@ -9,12 +9,70 @@ import warnings
 import numpy as np
 import pandas as pd
 
+POSITIVE_PHENOTYPE_VALUES = {"yes", "eusocial", "1", "1.0", "true"}
+NEGATIVE_PHENOTYPE_VALUES = {"no", "solitary", "0", "0.0", "false"}
+MISSING_PHENOTYPE_VALUES = {"", "na", "nan", "none", "unknown"}
+
 
 def _ensure_finite(name, array):
     """Raise a ``ValueError`` if ``array`` contains NaN or infinite values."""
     arr = np.asarray(array)
     if not bool(np.isfinite(arr).all()):
         raise ValueError(f"{name} contains NaN or infinite values")
+
+
+def read_species_list(species_list_file: str) -> list[str]:
+    """Load species names while preserving singleton lists as one-element lists."""
+
+    values = np.loadtxt(species_list_file, dtype=str, comments=None)
+    return [str(x) for x in np.atleast_1d(values).tolist()]
+
+
+def phenotype_to_binary_or_nan(value):
+    """Map common binary phenotype labels to 0/1, otherwise NaN."""
+
+    val = str(value).strip().lower()
+    if val in POSITIVE_PHENOTYPE_VALUES:
+        return 1
+    if val in NEGATIVE_PHENOTYPE_VALUES:
+        return 0
+    if val in MISSING_PHENOTYPE_VALUES:
+        return np.nan
+    return np.nan
+
+
+def normalize_completeness_vector(values) -> np.ndarray:
+    """Normalize BUSCO/completeness values to the 0-1 range when given as percents."""
+
+    arr = np.asarray(values, dtype=float)
+    finite = np.isfinite(arr)
+    if finite.any() and np.nanmax(arr[finite]) > 1.5:
+        arr = arr / 100.0
+    return arr
+
+
+def standardize_optional_vector(values) -> tuple[np.ndarray | None, np.ndarray]:
+    """Clip and z-score a vector, returning finite rows to keep."""
+
+    arr = np.asarray(values, dtype=float)
+    finite_mask = np.isfinite(arr)
+    if not finite_mask.any():
+        return None, np.ones(arr.shape[0], dtype=bool)
+    arr = normalize_completeness_vector(arr)
+    arr = np.clip(arr, 0.0, 1.0)
+    mean = float(np.nanmean(arr[finite_mask]))
+    std = float(np.nanstd(arr[finite_mask]))
+    if std <= 1e-8:
+        std = 1.0
+    return (arr - mean) / std, finite_mask
+
+
+def align_numeric_column(
+    df: pd.DataFrame, species_list: list[str], column: str
+) -> np.ndarray:
+    """Return a numeric phenotype/covariate column aligned to species_list."""
+
+    return df.set_index("Species").reindex(species_list)[column].to_numpy(dtype=float)
 
 
 def load_busco_vector(
@@ -30,14 +88,16 @@ def load_busco_vector(
         return None
     df = pd.read_csv(busco_file, sep=None, engine="python")
     if species_col not in df.columns or value_col not in df.columns:
-        raise ValueError(f"BUSCO file missing required columns: {species_col}, {value_col}")
+        raise ValueError(
+            f"BUSCO file missing required columns: {species_col}, {value_col}"
+        )
     mapping = dict(zip(df[species_col].astype(str), df[value_col].astype(float)))
     values = []
     for sp in species_list:
         values.append(mapping.get(sp, np.nan))
     arr = np.array(values, dtype=float)
-    if normalize and np.nanmax(arr) > 1.5:  # likely percentages 0-100
-        arr = arr / 100.0
+    if normalize:
+        arr = normalize_completeness_vector(arr)
     return arr
 
 
@@ -54,13 +114,15 @@ def load_data(
 ):
     """Loads all the necessary data for the analysis."""
 
-    species_list = np.loadtxt(species_list_file, dtype=str, comments=None).tolist()
+    species_list = read_species_list(species_list_file)
     n_species = len(species_list)
     P_reg = np.array(np.loadtxt(cov_matrix_file), dtype=float)
     P_reg = 0.5 * (P_reg + P_reg.T)
     _ensure_finite("covariance matrix", P_reg)
     if P_reg.shape[0] != n_species:
-        raise ValueError("Mismatch between species list and covariance matrix dimensions.")
+        raise ValueError(
+            "Mismatch between species list and covariance matrix dimensions."
+        )
 
     try:
         eigvals = np.linalg.eigvalsh(P_reg)
@@ -78,23 +140,14 @@ def load_data(
     pheno_df = pd.read_csv(phenotype_file, sep=None, engine="python")
     pheno_df.columns = pheno_df.columns.str.strip()
 
-    def to_binary_or_nan(x):
-        val = str(x).strip().lower()
-        pos = {"yes", "eusocial", "1", "1.0", "true"}
-        neg = {"no", "solitary", "0", "0.0", "false"}
-        missing = {"", "na", "nan", "none", "unknown"}
-        if val in pos:
-            return 1
-        if val in neg:
-            return 0
-        if val in missing:
-            return np.nan
-        return np.nan
-
     if phenotype_column not in pheno_df.columns:
-        raise ValueError(f"Phenotype column '{phenotype_column}' not found in {phenotype_file}")
+        raise ValueError(
+            f"Phenotype column '{phenotype_column}' not found in {phenotype_file}"
+        )
 
-    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(to_binary_or_nan)
+    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(
+        phenotype_to_binary_or_nan
+    )
     pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
     mask = ~pheno_df_aligned["pheno_binary"].isna()
     if drop_missing_phenotypes:
@@ -114,8 +167,10 @@ def load_data(
         col_norm = {c.lower().strip(): c for c in pheno_df.columns}
         key = busco_column.lower().strip()
         if key not in col_norm:
-            raise ValueError(f"BUSCO column '{busco_column}' not found in phenotype file")
-        busco_vec = pheno_df.set_index("Species").reindex(species_list)[col_norm[key]].to_numpy(dtype=float)
+            raise ValueError(
+                f"BUSCO column '{busco_column}' not found in phenotype file"
+            )
+        busco_vec = align_numeric_column(pheno_df, species_list, col_norm[key])
     elif busco_file:
         busco_vec = load_busco_vector(busco_file, species_list)
         if drop_missing_phenotypes and busco_vec is not None:
@@ -123,21 +178,8 @@ def load_data(
 
     keep_mask = np.ones(len(species_list), dtype=bool)
     if busco_vec is not None:
-        busco_vec = np.asarray(busco_vec, dtype=float)
-        finite_mask = np.isfinite(busco_vec)
-        if not finite_mask.any():
-            busco_vec = None
-        else:
-            max_val = float(np.nanmax(busco_vec[finite_mask]))
-            if max_val > 1.5:
-                busco_vec = busco_vec / 100.0
-            busco_vec = np.clip(busco_vec, 0.0, 1.0)
-            mean = float(np.nanmean(busco_vec[finite_mask]))
-            std = float(np.nanstd(busco_vec[finite_mask]))
-            if std <= 1e-8:
-                std = 1.0
-            busco_vec = (busco_vec - mean) / std
-            keep_mask &= finite_mask
+        busco_vec, finite_mask = standardize_optional_vector(busco_vec)
+        keep_mask &= finite_mask
 
     cov_mat = None
     cov_names: list[str] = []
@@ -147,10 +189,12 @@ def load_data(
         mats = []
         for col in cov_cols_clean:
             if col.lower() not in pheno_lower:
-                raise ValueError(f"Covariate column '{col}' not found in phenotype file")
+                raise ValueError(
+                    f"Covariate column '{col}' not found in phenotype file"
+                )
             cname = pheno_lower[col.lower()]
             cov_names.append(cname)
-            mats.append(pheno_df.set_index("Species").reindex(species_list)[cname].to_numpy(dtype=float))
+            mats.append(align_numeric_column(pheno_df, species_list, cname))
         cov_mat = np.column_stack(mats) if mats else None
 
     if busco_vec is not None and not keep_mask.all():
@@ -174,12 +218,21 @@ def load_data(
     return species_list, P_reg, y_phenotype
 
 
-def compute_bridge_weights(y_trait, phylo_cov, scale: float = 5.0, r2_disable: float = 0.95):
+def compute_bridge_weights(
+    y_trait, phylo_cov, scale: float = 5.0, r2_disable: float = 0.95
+):
     """Light wrapper around solver.get_bridge_weights with safe fallback."""
     try:
         from orthoglmm.solver import get_bridge_weights as _gbw
 
-        return np.asarray(_gbw(np.asarray(y_trait, float), np.asarray(phylo_cov, float), scale=scale, r2_disable=r2_disable))
+        return np.asarray(
+            _gbw(
+                np.asarray(y_trait, float),
+                np.asarray(phylo_cov, float),
+                scale=scale,
+                r2_disable=r2_disable,
+            )
+        )
     except Exception:
         return np.ones_like(np.asarray(y_trait, float))
 
@@ -209,7 +262,12 @@ def prepare_trait_inputs(
         return_busco=True,
     )
 
-    bridge_weights = compute_bridge_weights(np.asarray(y_phenotype, float), np.asarray(P_reg, float), scale=bridge_scale, r2_disable=bridge_r2_disable)
+    bridge_weights = compute_bridge_weights(
+        np.asarray(y_phenotype, float),
+        np.asarray(P_reg, float),
+        scale=bridge_scale,
+        r2_disable=bridge_r2_disable,
+    )
 
     return {
         "species_list": species_list,
@@ -222,32 +280,44 @@ def prepare_trait_inputs(
     }
 
 
-def load_count_matrix(path: str, species_list: list[str], sep: str | None = None):
-    """Load a gene-family-by-species count table and align to species_list.
+def count_matrix_missing_species(
+    species_columns: list[str], species_list: list[str]
+) -> list[str]:
+    """Return species requested by species_list but absent from count-matrix columns."""
 
-    Assumptions:
-    - The first column contains family/orthogroup IDs.
-    - Remaining columns are species, named to match entries in species_list.
-    - Counts are non-negative and finite; missing species columns are filled with 0.
-    """
-    df = pd.read_csv(path, sep=sep, engine="python")
+    present = set(species_columns)
+    return [sp for sp in species_list if sp not in present]
+
+
+def warn_if_many_missing_species(missing_species: list[str], n_species: int) -> None:
+    """Warn when count-matrix alignment must fill a large fraction of species."""
+
+    if not missing_species:
+        return
+    frac_missing = len(missing_species) / max(int(n_species), 1)
+    msg = (
+        f"{len(missing_species)} / {n_species} species from species_list "
+        f"are missing in count matrix columns; filling their counts with 0."
+    )
+    if frac_missing > 0.3:
+        warnings.warn(msg, UserWarning)
+
+
+def align_count_matrix_dataframe(
+    df: pd.DataFrame, species_list: list[str]
+) -> tuple[list[str], np.ndarray]:
+    """Align count-matrix dataframe columns to species_list, filling absent species with 0."""
+
     if df.shape[1] < 2:
-        raise ValueError("Count matrix must have at least one ID column and one species column.")
+        raise ValueError(
+            "Count matrix must have at least one ID column and one species column."
+        )
 
     id_col = df.columns[0]
     family_ids = df[id_col].astype(str).tolist()
     species_cols = list(df.columns[1:])
-
-    present = set(species_cols)
-    missing_species = [sp for sp in species_list if sp not in present]
-    if missing_species:
-        frac_missing = len(missing_species) / max(len(species_list), 1)
-        msg = (
-            f"{len(missing_species)} / {len(species_list)} species from species_list "
-            f"are missing in count matrix columns; filling their counts with 0."
-        )
-        if frac_missing > 0.3:
-            warnings.warn(msg, UserWarning)
+    missing_species = count_matrix_missing_species(species_cols, species_list)
+    warn_if_many_missing_species(missing_species, len(species_list))
 
     counts_per_species = []
     for sp in species_list:
@@ -257,7 +327,24 @@ def load_count_matrix(path: str, species_list: list[str], sep: str | None = None
             col = np.zeros(len(df), dtype=float)
         counts_per_species.append(col)
 
-    counts = np.column_stack(counts_per_species) if counts_per_species else np.empty((len(df), 0))
+    counts = (
+        np.column_stack(counts_per_species)
+        if counts_per_species
+        else np.empty((len(df), 0))
+    )
+    return family_ids, counts
+
+
+def load_count_matrix(path: str, species_list: list[str], sep: str | None = None):
+    """Load a gene-family-by-species count table and align to species_list.
+
+    Assumptions:
+    - The first column contains family/orthogroup IDs.
+    - Remaining columns are species, named to match entries in species_list.
+    - Counts are non-negative and finite; missing species columns are filled with 0.
+    """
+    df = pd.read_csv(path, sep=sep, engine="python")
+    family_ids, counts = align_count_matrix_dataframe(df, species_list)
     _ensure_finite("count matrix", counts)
     if np.any(counts < 0):
         warnings.warn(

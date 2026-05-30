@@ -46,22 +46,32 @@ __all__ = [
 ]
 
 
+def retirement_message() -> str:
+    """Return the migration guidance for removed pipeline entry points."""
+
+    return _RETIREMENT_MESSAGE
+
+
+def _raise_retired_runtime() -> None:
+    raise RuntimeError(retirement_message())
+
+
 def build_parser():
     """Raise because the legacy command-line parser has been removed."""
 
-    raise RuntimeError(_RETIREMENT_MESSAGE)
+    _raise_retired_runtime()
 
 
 def run_pipeline(args):
     """Raise because the legacy candidate-level workflow has been removed."""
 
-    raise RuntimeError(_RETIREMENT_MESSAGE)
+    _raise_retired_runtime()
 
 
 def main(argv=None):
     """Entry point retained only to emit a clear migration message."""
 
-    raise SystemExit(_RETIREMENT_MESSAGE)
+    raise SystemExit(retirement_message())
 
 
 if __name__ == "__main__":

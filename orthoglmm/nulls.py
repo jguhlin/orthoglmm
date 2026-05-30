@@ -6,8 +6,9 @@ lambda-matched null simulation, and isotonic calibration helpers.
 
 from __future__ import annotations
 
-import math
 import json
+import math
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple, Iterable, List, Dict
@@ -27,7 +28,9 @@ from orthoglmm.statistics import mid_p_upper_array
 # ---------------------------------------------------------------------------
 
 
-def build_null_covariance(phylo_cov: np.ndarray, lambda_val: float, jitter: float = 1e-6) -> np.ndarray:
+def build_null_covariance(
+    phylo_cov: np.ndarray, lambda_val: float, jitter: float = 1e-6
+) -> np.ndarray:
     """Blend a phylogenetic covariance matrix with identity using Pagel's lambda."""
 
     lam = float(np.clip(lambda_val, 0.0, 1.0))
@@ -36,7 +39,9 @@ def build_null_covariance(phylo_cov: np.ndarray, lambda_val: float, jitter: floa
     return lam * P + (1.0 - lam) * eye + jitter * eye
 
 
-def lambda_loss(lambda_val: float, trait: np.ndarray, phylo_cov: np.ndarray, jitter: float = 1e-6) -> float:
+def lambda_loss(
+    lambda_val: float, trait: np.ndarray, phylo_cov: np.ndarray, jitter: float = 1e-6
+) -> float:
     """Negative log-likelihood of a trait under MVN(0, V_lambda).
 
     Used as the objective for ``estimate_pagels_lambda``.
@@ -51,11 +56,15 @@ def lambda_loss(lambda_val: float, trait: np.ndarray, phylo_cov: np.ndarray, jit
         return math.inf
     alpha = np.linalg.solve(L, y)
     n = y.shape[0]
-    nll = 0.5 * (alpha @ alpha + 2.0 * np.sum(np.log(np.diag(L))) + n * math.log(2.0 * math.pi))
+    nll = 0.5 * (
+        alpha @ alpha + 2.0 * np.sum(np.log(np.diag(L))) + n * math.log(2.0 * math.pi)
+    )
     return float(nll)
 
 
-def estimate_pagels_lambda(trait: np.ndarray, phylo_cov: np.ndarray) -> Tuple[float, optimize.OptimizeResult]:
+def estimate_pagels_lambda(
+    trait: np.ndarray, phylo_cov: np.ndarray
+) -> Tuple[float, optimize.OptimizeResult]:
     """Estimate Pagel's lambda via bounded scalar minimization in [0, 1]."""
 
     obj = lambda lam: lambda_loss(lam, trait, phylo_cov)
@@ -69,11 +78,17 @@ def estimate_pagels_lambda(trait: np.ndarray, phylo_cov: np.ndarray) -> Tuple[fl
 # ---------------------------------------------------------------------------
 
 
-def simulate_lambda_nulls(key: jrandom.PRNGKey, n_sims: int, cov_matrix: np.ndarray, lambda_val: float) -> jnp.ndarray:
+def _jax_covariance_dtype():
+    return jnp.float64 if jax.config.read("jax_enable_x64") else jnp.float32
+
+
+def simulate_lambda_nulls(
+    key: jrandom.PRNGKey, n_sims: int, cov_matrix: np.ndarray, lambda_val: float
+) -> jnp.ndarray:
     """Simulate MVN(0, V_lambda) phenotypes using JAX for speed."""
 
     V_mod = build_null_covariance(cov_matrix, lambda_val, jitter=1e-6)
-    V_jax = jnp.asarray(V_mod, dtype=jnp.float64)
+    V_jax = jnp.asarray(V_mod, dtype=_jax_covariance_dtype())
     L = jnp.linalg.cholesky(V_jax)
     n_species = V_jax.shape[0]
     z = jrandom.normal(key, (n_species, n_sims))
@@ -113,7 +128,9 @@ def simulate_liability_threshold_nulls(
     n_cases = int(np.sum(y > 0.5))
     n = y.size
     if n_cases <= 0 or n_cases >= n:
-        raise ValueError("Liability-threshold nulls require at least one case and one control")
+        raise ValueError(
+            "Liability-threshold nulls require at least one case and one control"
+        )
     if n_sims <= 0:
         return np.empty((0, n), dtype=float)
 
@@ -170,7 +187,9 @@ class IsotonicCalibrator:
         return apply_isotonic_calibrator(z_scores, {"z": self.z, "p": self.p})
 
 
-def fit_isotonic_calibrator(null_z: np.ndarray, real_z: np.ndarray) -> IsotonicCalibrator:
+def fit_isotonic_calibrator(
+    null_z: np.ndarray, real_z: np.ndarray
+) -> IsotonicCalibrator:
     """Fit an upper-tail isotonic calibrator mapping z -> mid-P."""
 
     null_z = np.asarray(null_z, dtype=float)
@@ -207,7 +226,9 @@ def lambda_null_quantile(z_score: float, null_z: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 
 
-def isotonic_decreasing_fit(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def isotonic_decreasing_fit(
+    x: np.ndarray, y: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
     """Pool-Adjacent-Violators for non-increasing y(x) with x ascending.
 
     Returns (x_sorted_unique, y_fitted_step) compressed to breakpoints.
@@ -235,7 +256,7 @@ def isotonic_decreasing_fit(x: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, n
     idx = 0
     for m, ww in zip(means, weights):
         k = int(round(ww))
-        y_fit[idx: idx + k] = -m
+        y_fit[idx : idx + k] = -m
         idx += k
     xb: List[float] = []
     pb: List[float] = []
@@ -253,7 +274,51 @@ def mid_p_upper(obs: float, vals: Iterable[float]) -> float:
     return _statistics_mid_p_upper(obs, vals)
 
 
-def collect_calibrator_pairs(null_dirs: Iterable[Path]) -> Dict[str, List[Tuple[float, float]]]:
+def _read_null_json(path: Path) -> dict | None:
+    try:
+        obj = json.loads(path.read_text())
+    except Exception as exc:
+        warnings.warn(
+            f"Skipping unreadable null calibration file {path}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    if not isinstance(obj, dict):
+        warnings.warn(
+            f"Skipping null calibration file {path}: expected a JSON object",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    return obj
+
+
+def _stat_pool(canary_null: dict, key: str) -> list[float]:
+    values = canary_null.get(key) or []
+    return [
+        row.get("stat_z_beta")
+        for row in values
+        if isinstance(row, dict) and row.get("stat_z_beta") is not None
+    ]
+
+
+def _append_mid_p_pair(
+    pairs: dict[str, list[tuple[float, float]]],
+    key: str,
+    z_obs: object,
+    pool: Iterable[float],
+) -> None:
+    if z_obs is None:
+        return
+    p = mid_p_upper(float(z_obs), pool)
+    if np.isfinite(p):
+        pairs[key].append((float(z_obs), float(p)))
+
+
+def collect_calibrator_pairs(
+    null_dirs: Iterable[Path],
+) -> Dict[str, List[Tuple[float, float]]]:
     """Collect (z_obs, mid-p) pairs from NULL_*.json files across dirs."""
     pairs = {"presence": [], "copynumber": []}
     files: List[Path] = []
@@ -262,25 +327,22 @@ def collect_calibrator_pairs(null_dirs: Iterable[Path]) -> Dict[str, List[Tuple[
     if not files:
         return pairs
     for jf in files:
-        try:
-            obj = json.loads(jf.read_text())
-        except Exception:
+        obj = _read_null_json(jf)
+        if obj is None:
             continue
         pres = obj.get("gene_presence_enrichment", {})
         can = obj.get("canary_null", {})
-        z_obs = pres.get("stat_z_beta")
-        pool = [d.get("stat_z_beta") for d in (can.get("presence") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
-        if z_obs is not None and pool:
-            p = mid_p_upper(float(z_obs), pool)
-            if np.isfinite(p):
-                pairs["presence"].append((float(z_obs), float(p)))
+        _append_mid_p_pair(
+            pairs, "presence", pres.get("stat_z_beta"), _stat_pool(can, "presence")
+        )
+
         cop = obj.get("gene_copynumber_enrichment", {})
-        zc = cop.get("stat_z_beta")
-        poolc = [d.get("stat_z_beta") for d in (can.get("copynumber") or []) if isinstance(d, dict) and (d.get("stat_z_beta") is not None)]
-        if zc is not None and poolc:
-            pc = mid_p_upper(float(zc), poolc)
-            if np.isfinite(pc):
-                pairs["copynumber"].append((float(zc), float(pc)))
+        _append_mid_p_pair(
+            pairs,
+            "copynumber",
+            cop.get("stat_z_beta"),
+            _stat_pool(can, "copynumber"),
+        )
     return pairs
 
 
