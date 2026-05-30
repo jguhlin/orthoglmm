@@ -66,6 +66,44 @@ def test_load_genotypes_long_defaults_and_lookup_builder(tmp_path: Path):
     assert copy_lookup["OG2"].loc["A"] == 1
 
 
+def test_load_candidate_lookups_from_genotypes(tmp_path: Path):
+    geno = tmp_path / "geno.tsv"
+    geno.write_text(
+        "Species\torthogroup_id\tcopy_number\n"
+        "A\tOG1\t2\n"
+        "B\tOG1\t0\n"
+        "A\tOG2\t1\n",
+        encoding="utf-8",
+    )
+    args = namedtuple(
+        "Args",
+        [
+            "genotypes",
+            "species_column",
+            "og_column",
+            "presence_column",
+            "copy_column",
+            "gene_tree_dir",
+            "species_list",
+        ],
+    )(
+        str(geno),
+        "Species",
+        "orthogroup_id",
+        "presence",
+        "copy_number",
+        "unused",
+        "unused",
+    )
+    hits = pd.DataFrame({"orthogroup_id": ["OG1", "OG2"]})
+
+    presence_lookup, copy_lookup = vc.load_candidate_lookups(args, hits)
+
+    assert presence_lookup["OG1"].loc["A"] == 1
+    assert presence_lookup["OG1"].loc["B"] == 0
+    assert copy_lookup["OG2"].loc["A"] == 1
+
+
 def test_load_genotypes_rejects_unusable_shape(tmp_path: Path):
     geno = tmp_path / "bad.tsv"
     geno.write_text("A\tB\n1\t2\n", encoding="utf-8")
@@ -154,6 +192,58 @@ def test_calibrator_and_target_branch_helpers(tmp_path: Path):
         "p": [0.2],
     }
     assert vc._extract_calibrator_for_mode(None, "presence_absence") is None
+
+
+def test_load_dating_calibrations_json_and_csv(tmp_path: Path):
+    json_path = tmp_path / "calibrations.json"
+    json_path.write_text('{"ROOT": 12.5}', encoding="utf-8")
+    assert vc.load_dating_calibrations(str(json_path)) == {"ROOT": 12.5}
+
+    csv_path = tmp_path / "calibrations.csv"
+    csv_path.write_text("node,age\nAB,4.0\nCD,8.0\n", encoding="utf-8")
+    assert vc.load_dating_calibrations(str(csv_path)) == {"AB": 4.0, "CD": 8.0}
+
+    assert vc.load_dating_calibrations(None) is None
+    assert vc.load_dating_calibrations(str(tmp_path / "missing.csv")) is None
+
+
+def test_calculate_dating_summary_success_and_warning(monkeypatch, tmp_path: Path):
+    args = namedtuple("Args", ["calculate_dating", "calibrations"])(
+        True, str(tmp_path / "missing.json")
+    )
+    monkeypatch.setattr(vc, "DATING_AVAILABLE", True)
+    monkeypatch.setattr(
+        vc, "calculate_node_ages", lambda *args, **kwargs: {"ROOT": 3.0}, raising=False
+    )
+    monkeypatch.setattr(
+        vc,
+        "find_trait_origin_node",
+        lambda *args, **kwargs: ("ROOT", 3.0, {"A", "B"}),
+        raising=False,
+    )
+
+    summary = vc.calculate_dating_summary(
+        args, "tree.nwk", pd.Series([1.0, 1.0], index=["A", "B"])
+    )
+
+    assert summary["trait_origin_node"] == "ROOT"
+    assert summary["trait_origin_age"] == 3.0
+    assert summary["trait_origin_age_unit"] == "relative"
+    assert summary["species_in_origin_clade"] == ["A", "B"]
+
+    monkeypatch.setattr(
+        vc,
+        "calculate_node_ages",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bad tree")),
+        raising=False,
+    )
+    with pytest.warns(UserWarning, match="Failed to calculate dating"):
+        assert (
+            vc.calculate_dating_summary(args, "tree.nwk", pd.Series(dtype=float)) == {}
+        )
+
+    args = namedtuple("Args", ["calculate_dating", "calibrations"])(False, None)
+    assert vc.calculate_dating_summary(args, "tree.nwk", pd.Series(dtype=float)) == {}
 
 
 def test_lambda_quantile_from_calibrator_uses_mode_specific_entry():
@@ -247,6 +337,104 @@ def test_calculate_candidate_metrics_warns_on_bad_calibrator():
         )
 
     assert np.isnan(metrics["lambda_null_quantile"])
+
+
+def test_build_verified_candidates_df_ranks_and_adds_optional_metadata(monkeypatch):
+    args = namedtuple("Args", ["og_column"])("orthogroup_id")
+    hits = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG2", "OG1"],
+            "test_mode": ["copy_number", "presence_absence"],
+            "z_score": [1.0, 5.0],
+            "p_val_calibrated": [0.2, 0.01],
+        }
+    )
+    presence_lookup = {
+        "OG1": pd.Series([1, 0], index=["A", "B"]),
+        "OG2": pd.Series([0, 1], index=["A", "B"]),
+    }
+    copy_lookup = {
+        "OG1": pd.Series([1, 0], index=["A", "B"]),
+        "OG2": pd.Series([0, 2], index=["A", "B"]),
+    }
+
+    def fake_metrics(**kwargs):
+        return {
+            "n_independent_events": 1 if kwargs["og"] == "OG1" else 0,
+            "specificity": 0.5,
+            "bridge_weight_impact": np.nan,
+            "loco_stability": 1.0,
+            "lambda_null_quantile": 0.25,
+            "dosage_z_score": np.nan,
+            "temporal_concordance": np.nan,
+            "event_classification": "NA",
+        }
+
+    monkeypatch.setattr(vc, "calculate_candidate_metrics", fake_metrics)
+    out = vc.build_verified_candidates_df(
+        hits=hits,
+        args=args,
+        trait=pd.Series([1.0, 0.0], index=["A", "B"]),
+        tree_path="tree.nwk",
+        presence_lookup=presence_lookup,
+        copy_lookup=copy_lookup,
+        calibrator_obj=None,
+        target_branches=[],
+        rf_rank_map={"OG1": 2, "OG2": 1},
+        dating_data={
+            "trait_origin_node": "ROOT",
+            "trait_origin_age": 4.0,
+            "trait_origin_age_unit": "relative",
+            "species_in_origin_clade": ["A", "B"],
+        },
+    )
+
+    assert out["orthogroup_id"].tolist() == ["OG1", "OG2"]
+    assert out["rank"].tolist() == [1, 2]
+    assert out["rf_importance_rank"].tolist() == [2, 1]
+    assert out["trait_origin_node"].tolist() == ["ROOT", "ROOT"]
+    assert out["species_in_origin_clade"].tolist() == ["A,B", "A,B"]
+    assert out["module_id"].tolist() == [1, 2]
+
+
+def test_build_verified_candidates_df_warns_when_modules_fail(monkeypatch):
+    args = namedtuple("Args", ["og_column"])("orthogroup_id")
+    hits = pd.DataFrame({"orthogroup_id": ["OG1"], "z_score": [1.0]})
+    monkeypatch.setattr(
+        vc,
+        "calculate_candidate_metrics",
+        lambda **kwargs: {
+            "n_independent_events": np.nan,
+            "specificity": np.nan,
+            "bridge_weight_impact": np.nan,
+            "loco_stability": np.nan,
+            "lambda_null_quantile": np.nan,
+            "dosage_z_score": np.nan,
+            "temporal_concordance": np.nan,
+            "event_classification": "NA",
+        },
+    )
+    monkeypatch.setattr(
+        vc,
+        "assign_modules",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("no modules")),
+    )
+
+    with pytest.warns(RuntimeWarning, match="Failed to assign candidate modules"):
+        out = vc.build_verified_candidates_df(
+            hits=hits,
+            args=args,
+            trait=pd.Series(dtype=float),
+            tree_path="tree.nwk",
+            presence_lookup={},
+            copy_lookup={},
+            calibrator_obj=None,
+            target_branches=[],
+            rf_rank_map=None,
+            dating_data={},
+        )
+
+    assert np.isnan(out["module_id"].iloc[0])
 
 
 def test_rank_verified_candidates_breaks_calibrated_p_ties_by_abs_z():

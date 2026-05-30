@@ -574,13 +574,11 @@ def calculate_candidate_metrics(
     }
 
 
-def main(args: argparse.Namespace) -> None:
-    hits = pd.read_csv(args.top_hits)
-    tree_path = args.tree
-    trait = load_trait(args.phenotype, args.phenotype_column, args.species_column)
+def load_candidate_lookups(
+    args: argparse.Namespace, hits: pd.DataFrame
+) -> tuple[dict, dict]:
+    """Load candidate presence/copy lookups from genotype data or gene trees."""
 
-    presence_lookup = {}
-    copy_lookup = {}
     if args.genotypes:
         geno = load_genotypes(
             args.genotypes,
@@ -596,50 +594,42 @@ def main(args: argparse.Namespace) -> None:
             presence_col=args.presence_column,
             copy_col=args.copy_column,
         )
-    else:
-        og_ids = hits[args.og_column].unique()
-        presence_lookup, copy_lookup = build_lookup_from_gene_trees(
-            og_ids,
-            args.gene_tree_dir,
-            args.species_list,
-            args.presence_column,
-            args.copy_column,
-        )
+        return presence_lookup, copy_lookup
 
-    # optional calibrator for lambda quantile
-    calibrator_obj = load_optional_calibrator(args.calibrator)
-    target_branches = parse_target_branches(args.target_branches)
-
-    # RF importance (Tier 3) precompute once
-    rf_rank_map = compute_rf_importance(
-        trait, presence_lookup, list(hits[args.og_column].unique())
+    og_ids = hits[args.og_column].unique()
+    return build_lookup_from_gene_trees(
+        og_ids,
+        args.gene_tree_dir,
+        args.species_list,
+        args.presence_column,
+        args.copy_column,
     )
 
-    # Dating analysis (optional)
-    dating_data = {}
-    node_ages = None
-    trait_origin = None
-    calibrations = None
+
+def load_dating_calibrations(path: str | None) -> dict | None:
+    """Load dating calibrations from JSON or first-two-column CSV."""
+
+    if not path or not Path(path).exists():
+        return None
+    with open(path, "r") as f:
+        if path.endswith(".json"):
+            return json.load(f)
+        cal_df = pd.read_csv(path)
+    return dict(zip(cal_df.iloc[:, 0], cal_df.iloc[:, 1]))
+
+
+def calculate_dating_summary(
+    args: argparse.Namespace, tree_path: str, trait: pd.Series
+) -> dict:
+    """Calculate optional trait-origin dating metadata."""
 
     if getattr(args, "calculate_dating", False) and DATING_AVAILABLE:
         print("Calculating dating information...")
         try:
-            # Load calibrations if provided
-            if getattr(args, "calibrations", None) and Path(args.calibrations).exists():
-                with open(args.calibrations, "r") as f:
-                    if args.calibrations.endswith(".json"):
-                        calibrations = json.load(f)
-                    else:
-                        # CSV format
-                        cal_df = pd.read_csv(args.calibrations)
-                        calibrations = dict(zip(cal_df.iloc[:, 0], cal_df.iloc[:, 1]))
-
-            # Calculate node ages
+            calibrations = load_dating_calibrations(getattr(args, "calibrations", None))
             node_ages = calculate_node_ages(
                 tree_path, calibration_dict=calibrations, method="sum"
             )
-
-            # Find trait origin
             trait_map = trait.to_dict()
             origin_node, origin_age, species_set = find_trait_origin_node(
                 tree_path, trait_map, node_ages=node_ages, method="fitch"
@@ -659,7 +649,26 @@ def main(args: argparse.Namespace) -> None:
 
         except Exception as e:
             warnings.warn(f"Failed to calculate dating: {e}")
-            dating_data = {}
+            return {}
+    else:
+        dating_data = {}
+    return dating_data
+
+
+def build_verified_candidates_df(
+    *,
+    hits: pd.DataFrame,
+    args: argparse.Namespace,
+    trait: pd.Series,
+    tree_path: str,
+    presence_lookup: dict,
+    copy_lookup: dict,
+    calibrator_obj: dict | None,
+    target_branches: list[str],
+    rf_rank_map: dict | None,
+    dating_data: dict,
+) -> pd.DataFrame:
+    """Build the ranked verification output table without writing it."""
 
     out_rows = []
     for row in hits.itertuples(index=False):
@@ -696,7 +705,6 @@ def main(args: argparse.Namespace) -> None:
         out_rows.append(rec)
 
     out_df = pd.DataFrame(out_rows)
-    # assign rank based on calibrated p if available else z_score magnitude
     out_df = rank_verified_candidates(out_df)
     out_df.insert(0, "rank", np.arange(1, len(out_df) + 1))
     try:
@@ -704,6 +712,33 @@ def main(args: argparse.Namespace) -> None:
     except Exception as exc:
         warnings.warn(f"Failed to assign candidate modules: {exc}", RuntimeWarning)
         out_df["module_id"] = np.nan
+    return out_df
+
+
+def main(args: argparse.Namespace) -> None:
+    hits = pd.read_csv(args.top_hits)
+    tree_path = args.tree
+    trait = load_trait(args.phenotype, args.phenotype_column, args.species_column)
+
+    presence_lookup, copy_lookup = load_candidate_lookups(args, hits)
+    calibrator_obj = load_optional_calibrator(args.calibrator)
+    target_branches = parse_target_branches(args.target_branches)
+    rf_rank_map = compute_rf_importance(
+        trait, presence_lookup, list(hits[args.og_column].unique())
+    )
+    dating_data = calculate_dating_summary(args, tree_path, trait)
+    out_df = build_verified_candidates_df(
+        hits=hits,
+        args=args,
+        trait=trait,
+        tree_path=tree_path,
+        presence_lookup=presence_lookup,
+        copy_lookup=copy_lookup,
+        calibrator_obj=calibrator_obj,
+        target_branches=target_branches,
+        rf_rank_map=rf_rank_map,
+        dating_data=dating_data,
+    )
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     out_df.to_csv(args.out, index=False)
