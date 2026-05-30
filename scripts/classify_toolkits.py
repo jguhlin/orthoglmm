@@ -38,7 +38,9 @@ def _safe_ratio(num: float, den: float) -> float:
     return float(num) / float(den)
 
 
-def _top_ogs(df: pd.DataFrame, top_n: int, fdr_threshold: float | None = None) -> list[str]:
+def _top_ogs(
+    df: pd.DataFrame, top_n: int, fdr_threshold: float | None = None
+) -> list[str]:
     """Return unique top OGs ranked by maximum absolute z-score."""
 
     if "z_score" not in df.columns:
@@ -53,12 +55,16 @@ def _top_ogs(df: pd.DataFrame, top_n: int, fdr_threshold: float | None = None) -
     ranked = (
         d.groupby("orthogroup_id", as_index=False)
         .agg(
-            min_fdr=("fdr", lambda x: pd.to_numeric(x, errors="coerce").min())
-            if "fdr" in d.columns
-            else ("abs_z", "min"),
+            min_fdr=(
+                ("fdr", lambda x: pd.to_numeric(x, errors="coerce").min())
+                if "fdr" in d.columns
+                else ("abs_z", "min")
+            ),
             max_abs_z=("abs_z", "max"),
         )
-        .sort_values(["max_abs_z", "min_fdr", "orthogroup_id"], ascending=[False, True, True])
+        .sort_values(
+            ["max_abs_z", "min_fdr", "orthogroup_id"], ascending=[False, True, True]
+        )
         .head(int(top_n))
     )
     return ranked["orthogroup_id"].astype(str).tolist()
@@ -67,7 +73,10 @@ def _top_ogs(df: pd.DataFrame, top_n: int, fdr_threshold: float | None = None) -
 def _global_stats(df: pd.DataFrame, og: str) -> dict[str, object]:
     out: dict[str, object] = {}
     sub = df.loc[df["orthogroup_id"].astype(str).eq(str(og))]
-    for mode, prefix in [("presence_absence", "global_pa_"), ("copy_number", "global_cn_")]:
+    for mode, prefix in [
+        ("presence_absence", "global_pa_"),
+        ("copy_number", "global_cn_"),
+    ]:
         m = sub.loc[sub["test_mode"].astype(str).eq(mode)]
         if m.empty:
             continue
@@ -196,7 +205,9 @@ def _node_label_summary(matches: pd.DataFrame, significant: pd.Series) -> str:
     return ";".join(subset.index.astype(str).tolist())
 
 
-def _clade_signal(row: pd.Series, clade: str, alpha: float, fixed_threshold: float) -> dict[str, object]:
+def _clade_signal(
+    row: pd.Series, clade: str, alpha: float, fixed_threshold: float
+) -> dict[str, object]:
     prefix = f"{clade.lower()}_"
     prop_trait = float(row.get(prefix + "prop_trait", math.nan))
     prop_ctrl = float(row.get(prefix + "prop_control", math.nan))
@@ -214,7 +225,11 @@ def _clade_signal(row: pd.Series, clade: str, alpha: float, fixed_threshold: flo
         and n_trait > 0
         and n_ctrl > 0
         and (
-            (prop_trait > prop_ctrl and np.isfinite(presence_fold) and presence_fold >= 1.5)
+            (
+                prop_trait > prop_ctrl
+                and np.isfinite(presence_fold)
+                and presence_fold >= 1.5
+            )
             or (np.isfinite(copy_fold) and copy_fold >= 1.5)
         )
     )
@@ -237,7 +252,9 @@ def _classify(
 ) -> tuple[str, str]:
     if isinstance(row, dict):
         row = pd.Series(row)
-    signals = {clade: _clade_signal(row, clade, alpha, fixed_threshold) for clade in clades}
+    signals = {
+        clade: _clade_signal(row, clade, alpha, fixed_threshold) for clade in clades
+    }
     sig = [c for c, s in signals.items() if s["enriched"]]
     fixed = [c for c, s in signals.items() if s["fixed"]]
     present = [c for c, s in signals.items() if s["present"]]
@@ -251,22 +268,42 @@ def _classify(
 
     if node_count_num is not None and node_count_num >= 2:
         labels = row.get("node_labels", "")
-        return "UNIVERSAL", f"significant in multiple dated nodes; node_count={node_count_num}; nodes={labels}"
+        return (
+            "UNIVERSAL",
+            f"significant in multiple dated nodes; node_count={node_count_num}; nodes={labels}",
+        )
     if len(sig) >= 2:
         if node_count_num is None:
-            return "UNIVERSAL_BREADTH_CANDIDATE", "significant in " + ",".join(sig) + "; node tests not supplied"
-        return "UNIVERSAL", "significant in " + ",".join(sig) + f"; node_count={node_count_num}"
+            return (
+                "UNIVERSAL_BREADTH_CANDIDATE",
+                "significant in " + ",".join(sig) + "; node tests not supplied",
+            )
+        return (
+            "UNIVERSAL",
+            "significant in " + ",".join(sig) + f"; node_count={node_count_num}",
+        )
     if fixed and segregating_sig:
-        return "HYBRID", "fixed/high in " + ",".join(fixed) + "; segregating signal in " + ",".join(segregating_sig)
+        return "HYBRID", "fixed/high in " + ",".join(
+            fixed
+        ) + "; segregating signal in " + ",".join(segregating_sig)
     if len(fixed) > 1:
-        return "BROAD_FIXED_MARKER", "fixed/high in " + ",".join(fixed) + " without within-clade contrast"
+        return (
+            "BROAD_FIXED_MARKER",
+            "fixed/high in " + ",".join(fixed) + " without within-clade contrast",
+        )
     if len(sig) == 1:
         primary = sig[0]
         if len(present) <= 1:
             return f"CLADE_SPECIFIC_{primary}", f"single-clade signal in {primary}"
-        return f"CLADE_BIASED_{primary}", f"primary signal in {primary}; present in " + ",".join(present)
+        return (
+            f"CLADE_BIASED_{primary}",
+            f"primary signal in {primary}; present in " + ",".join(present),
+        )
     if len(fixed) == 1:
-        return f"CLADE_MARKER_{fixed[0]}", f"fixed/high in {fixed[0]} without within-clade contrast"
+        return (
+            f"CLADE_MARKER_{fixed[0]}",
+            f"fixed/high in {fixed[0]} without within-clade contrast",
+        )
     return "UNCLASSIFIED", "no within-clade enrichment under current thresholds"
 
 
@@ -289,7 +326,9 @@ def _load_trait_and_meta(
     if prep_npz is not None:
         prep = np.load(prep_npz, allow_pickle=True)
         species_subset = _clean_species(prep["species_list"])
-        trait = pd.Series(prep["phenotype"].astype(float), index=species_subset, name=phenotype_column)
+        trait = pd.Series(
+            prep["phenotype"].astype(float), index=species_subset, name=phenotype_column
+        )
     else:
         if phenotype_column not in pheno.columns:
             raise ValueError(f"phenotype file missing {phenotype_column!r}")
@@ -298,6 +337,124 @@ def _load_trait_and_meta(
     trait = trait.loc[trait.notna()].astype(int)
     meta = pheno.rename(columns={clade_column: "Family"})
     return trait, meta, species_subset
+
+
+def _resolve_count_species(
+    count_matrix: Path, trait: pd.Series, species_subset: list[str] | None = None
+) -> tuple[list[str], list[str]]:
+    """Return count-matrix header and species usable for this analysis."""
+
+    header = pd.read_csv(count_matrix, sep="\t", nrows=0).columns.tolist()
+    trait_species = set(trait.index)
+    species = [s for s in header[1:] if s in trait_species]
+    if species_subset is not None:
+        species_set = set(species_subset)
+        species = [s for s in species if s in species_set]
+    if not species:
+        raise ValueError(
+            "no overlapping count-matrix species and phenotype/prep species"
+        )
+    return header, species
+
+
+def _load_count_subset(
+    count_matrix: Path, ogs: list[str], header: list[str], species: list[str]
+) -> pd.DataFrame:
+    """Load only selected OG rows and selected species columns."""
+
+    usecols = [header[0], *species]
+    counts_df = pd.read_csv(count_matrix, sep="\t", usecols=usecols)
+    counts_df[header[0]] = counts_df[header[0]].astype(str)
+    return counts_df.loc[counts_df[header[0]].isin(ogs)].set_index(header[0])
+
+
+def _load_node_summary(node_summary: Path | None) -> pd.DataFrame:
+    """Load optional internal-node summary and validate its join key."""
+
+    if node_summary is None or not Path(node_summary).exists():
+        return pd.DataFrame()
+    node_df = pd.read_csv(node_summary)
+    if "orthogroup_id" not in node_df.columns:
+        raise ValueError("node summary must include orthogroup_id")
+    return node_df
+
+
+def _global_count_summary(
+    counts: pd.Series, trait_aligned: pd.Series
+) -> dict[str, object]:
+    """Summarize global presence and copy-number contrasts."""
+
+    trait_mask = trait_aligned.eq(1)
+    ctrl_mask = trait_aligned.eq(0)
+    counts = counts.loc[trait_aligned.index]
+    pres = counts.gt(0)
+    return {
+        "global_present_species": int(pres.sum()),
+        "global_mean_copy_trait": (
+            float(counts.loc[trait_mask.index[trait_mask]].mean())
+            if trait_mask.any()
+            else math.nan
+        ),
+        "global_mean_copy_control": (
+            float(counts.loc[ctrl_mask.index[ctrl_mask]].mean())
+            if ctrl_mask.any()
+            else math.nan
+        ),
+        "global_prop_trait": _safe_ratio(
+            int((pres & trait_mask).sum()), int(trait_mask.sum())
+        ),
+        "global_prop_control": _safe_ratio(
+            int((pres & ctrl_mask).sum()), int(ctrl_mask.sum())
+        ),
+    }
+
+
+def _node_summary_for_og(
+    node_df: pd.DataFrame, og: str, node_alpha: float
+) -> dict[str, object]:
+    """Return significant-node count and labels for one OG."""
+
+    if node_df.empty:
+        return {"node_significant_count": np.nan, "node_labels": np.nan}
+    matches = node_df.loc[node_df["orthogroup_id"].astype(str).eq(str(og))]
+    significant = _node_significant_mask(matches, node_alpha)
+    return {
+        "node_significant_count": int(significant.sum()),
+        "node_labels": _node_label_summary(matches, significant),
+    }
+
+
+def _build_toolkit_rows(
+    *,
+    ogs: list[str],
+    counts_df: pd.DataFrame,
+    species: list[str],
+    trait: pd.Series,
+    meta: pd.DataFrame,
+    stats_df: pd.DataFrame,
+    clades: Iterable[str],
+    node_df: pd.DataFrame,
+    node_alpha: float,
+) -> list[dict[str, object]]:
+    """Build unclassified toolkit summary rows for selected OGs."""
+
+    rows: list[dict[str, object]] = []
+    for og in ogs:
+        if og not in counts_df.index:
+            continue
+        counts = pd.to_numeric(counts_df.loc[og, species], errors="coerce")
+        trait_aligned = trait.loc[trait.index.intersection(species)]
+        row: dict[str, object] = {"orthogroup_id": og}
+        row.update(_global_stats(stats_df, og))
+        row.update(_global_count_summary(counts, trait_aligned))
+        row["global_presence_fold"] = _safe_ratio(
+            row["global_prop_trait"], row["global_prop_control"]
+        )
+        for clade in clades:
+            row.update(_clade_stats(counts, trait_aligned, meta, "Family", clade))
+        row.update(_node_summary_for_og(node_df, og, node_alpha))
+        rows.append(row)
+    return rows
 
 
 def classify_toolkits(
@@ -329,61 +486,26 @@ def classify_toolkits(
         prep_npz=prep_npz,
     )
 
-    header = pd.read_csv(count_matrix, sep="\t", nrows=0).columns.tolist()
-    species = [s for s in header[1:] if s in set(trait.index)]
-    if species_subset is not None:
-        species_set = set(species_subset)
-        species = [s for s in species if s in species_set]
-    if not species:
-        raise ValueError("no overlapping count-matrix species and phenotype/prep species")
-
-    usecols = [header[0], *species]
-    counts_df = pd.read_csv(count_matrix, sep="\t", usecols=usecols)
-    counts_df[header[0]] = counts_df[header[0]].astype(str)
-    counts_df = counts_df.loc[counts_df[header[0]].isin(ogs)].set_index(header[0])
-
-    node_df = pd.DataFrame()
-    if node_summary is not None and Path(node_summary).exists():
-        node_df = pd.read_csv(node_summary)
-        if "orthogroup_id" not in node_df.columns:
-            raise ValueError("node summary must include orthogroup_id")
-
-    rows: list[dict[str, object]] = []
-    for og in ogs:
-        if og not in counts_df.index:
-            continue
-        counts = pd.to_numeric(counts_df.loc[og, species], errors="coerce")
-        trait_aligned = trait.loc[trait.index.intersection(species)]
-        row: dict[str, object] = {"orthogroup_id": og}
-        row.update(_global_stats(stats_df, og))
-        trait_mask = trait_aligned.eq(1)
-        ctrl_mask = trait_aligned.eq(0)
-        pres = counts.loc[trait_aligned.index].gt(0)
-        row.update(
-            {
-                "global_present_species": int(pres.sum()),
-                "global_mean_copy_trait": float(counts.loc[trait_mask.index[trait_mask]].mean()) if trait_mask.any() else math.nan,
-                "global_mean_copy_control": float(counts.loc[ctrl_mask.index[ctrl_mask]].mean()) if ctrl_mask.any() else math.nan,
-                "global_prop_trait": _safe_ratio(int((pres & trait_mask).sum()), int(trait_mask.sum())),
-                "global_prop_control": _safe_ratio(int((pres & ctrl_mask).sum()), int(ctrl_mask.sum())),
-            }
-        )
-        row["global_presence_fold"] = _safe_ratio(row["global_prop_trait"], row["global_prop_control"])
-        for clade in clades:
-            row.update(_clade_stats(counts, trait_aligned, meta, "Family", clade))
-        if not node_df.empty:
-            matches = node_df.loc[node_df["orthogroup_id"].astype(str).eq(str(og))]
-            significant = _node_significant_mask(matches, node_alpha)
-            row["node_significant_count"] = int(significant.sum())
-            row["node_labels"] = _node_label_summary(matches, significant)
-        else:
-            row["node_significant_count"] = np.nan
-            row["node_labels"] = np.nan
-        rows.append(row)
+    header, species = _resolve_count_species(count_matrix, trait, species_subset)
+    counts_df = _load_count_subset(count_matrix, ogs, header, species)
+    node_df = _load_node_summary(node_summary)
+    rows = _build_toolkit_rows(
+        ogs=ogs,
+        counts_df=counts_df,
+        species=species,
+        trait=trait,
+        meta=meta,
+        stats_df=stats_df,
+        clades=clades,
+        node_df=node_df,
+        node_alpha=node_alpha,
+    )
 
     _assign_fdr(rows, clades)
     for row in rows:
-        tag, reason = _classify(row, clades=clades, alpha=alpha, fixed_threshold=fixed_threshold)
+        tag, reason = _classify(
+            row, clades=clades, alpha=alpha, fixed_threshold=fixed_threshold
+        )
         row["toolkit_tag"] = tag
         row["classification_reason"] = reason
 

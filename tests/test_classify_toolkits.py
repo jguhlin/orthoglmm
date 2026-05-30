@@ -2,6 +2,7 @@ import importlib
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from orthoglmm.statistics import bh_fdr, mannwhitneyu_greater
 
@@ -20,7 +21,9 @@ def test_clade_stats_copy_mw_matches_shared_statistic():
     row = mod._clade_stats(counts, trait, meta, "clade", "Formicidae")
     expected = mannwhitneyu_greater([4.0, 5.0], [1.0, 2.0])
 
-    np.testing.assert_allclose(row["formicidae_copy_mw_p"], expected["p"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        row["formicidae_copy_mw_p"], expected["p"], rtol=0, atol=1e-12
+    )
     assert row["formicidae_present_trait"] == 2
     assert row["formicidae_present_control"] == 2
 
@@ -45,6 +48,87 @@ def test_assign_fdr_preserves_invalid_pvalues_as_nan():
     assert np.isnan(rows[2]["formicidae_presence_fisher_q"])
     assert np.isfinite(rows[0]["formicidae_copy_mw_q"])
     assert np.isnan(rows[1]["formicidae_copy_mw_q"])
+
+
+def test_count_species_subset_and_node_summary_helpers(tmp_path):
+    mod = _load_module()
+    counts_path = tmp_path / "counts.tsv"
+    counts_path.write_text(
+        "Orthogroup\tS1\tS2\tS3\nOG1\t1\t0\t2\nOG2\t0\t1\t0\n",
+        encoding="utf-8",
+    )
+    trait = pd.Series([1, 0], index=["S1", "S3"])
+
+    header, species = mod._resolve_count_species(counts_path, trait, None)
+    assert header == ["Orthogroup", "S1", "S2", "S3"]
+    assert species == ["S1", "S3"]
+
+    _, subset_species = mod._resolve_count_species(counts_path, trait, ["S3"])
+    assert subset_species == ["S3"]
+
+    with pytest.raises(ValueError, match="no overlapping"):
+        mod._resolve_count_species(counts_path, pd.Series([1], index=["MISSING"]), None)
+
+    counts_df = mod._load_count_subset(counts_path, ["OG2"], header, species)
+    assert counts_df.index.tolist() == ["OG2"]
+    assert counts_df.columns.tolist() == ["S1", "S3"]
+
+    assert mod._load_node_summary(None).empty
+    missing = tmp_path / "missing_nodes.csv"
+    assert mod._load_node_summary(missing).empty
+
+    node_path = tmp_path / "nodes.csv"
+    pd.DataFrame({"node_id": ["n1"], "node_fdr": [0.01]}).to_csv(node_path, index=False)
+    with pytest.raises(ValueError, match="orthogroup_id"):
+        mod._load_node_summary(node_path)
+
+
+def test_global_and_toolkit_row_helpers():
+    mod = _load_module()
+    species = ["S1", "S2", "S3", "S4"]
+    counts = pd.Series([5.0, 0.0, 2.0, 0.0], index=species)
+    trait = pd.Series([1, 1, 0, 0], index=species)
+    summary = mod._global_count_summary(counts, trait)
+
+    assert summary["global_present_species"] == 2
+    assert summary["global_mean_copy_trait"] == 2.5
+    assert summary["global_mean_copy_control"] == 1.0
+    assert summary["global_prop_trait"] == 0.5
+    assert summary["global_prop_control"] == 0.5
+
+    stats_df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1"],
+            "test_mode": ["presence_absence"],
+            "z_score": [4.0],
+            "fdr": [0.01],
+        }
+    )
+    counts_df = pd.DataFrame([counts], index=["OG1"])
+    meta = pd.DataFrame({"Family": ["Formicidae"] * 4}, index=species)
+    node_df = pd.DataFrame(
+        {"orthogroup_id": ["OG1"], "node_label": ["n1"], "node_fdr": [0.01]}
+    )
+
+    rows = mod._build_toolkit_rows(
+        ogs=["OG1", "MISSING"],
+        counts_df=counts_df,
+        species=species,
+        trait=trait,
+        meta=meta,
+        stats_df=stats_df,
+        clades=("Formicidae",),
+        node_df=node_df,
+        node_alpha=0.05,
+    )
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["orthogroup_id"] == "OG1"
+    assert row["global_pa_z_score"] == 4.0
+    assert row["node_significant_count"] == 1
+    assert row["node_labels"] == "n1"
+    assert row["formicidae_n"] == 4
 
 
 def test_classify_toolkits_end_to_end_uses_global_clade_and_node_evidence(tmp_path):
@@ -105,7 +189,16 @@ def test_classify_toolkits_end_to_end_uses_global_clade_and_node_evidence(tmp_pa
     pd.DataFrame(
         {
             "Species": ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"],
-            "Family": ["Formicidae", "Formicidae", "Formicidae", "Formicidae", "Apidae", "Apidae", "Apidae", "Apidae"],
+            "Family": [
+                "Formicidae",
+                "Formicidae",
+                "Formicidae",
+                "Formicidae",
+                "Apidae",
+                "Apidae",
+                "Apidae",
+                "Apidae",
+            ],
             "Eusocial_binary": [1, 1, 0, 0, 1, 1, 0, 0],
         }
     ).to_csv(phenotype_path, sep="\t", index=False)
