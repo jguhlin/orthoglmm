@@ -201,6 +201,111 @@ def solver_input_paths(args: argparse.Namespace) -> list[str | Path]:
     return input_paths
 
 
+def _solver_covariates_and_weights(
+    prep: dict, use_pc: bool
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Return fixed covariates and bridge weights for the selected solver path."""
+
+    pcs = prep.get("pc_covariates", None)
+    base_covs = prep.get("covariates")
+    extra_covs = pcs if use_pc else base_covs
+    if use_pc and base_covs is not None:
+        extra_covs = np.column_stack([base_covs, pcs])
+    weights_used = None if use_pc else prep.get("bridge_weights")
+    return extra_covs, weights_used
+
+
+def _solver_pad_target(prep: dict, pad_length: int | None) -> int:
+    """Resolve JAX pad length while keeping shape stable by default."""
+
+    if pad_length and pad_length > 0:
+        return int(pad_length)
+    return int(len(prep["phenotype"]))
+
+
+def _solve_response_pair(
+    *,
+    x_pheno: np.ndarray,
+    y_vec: np.ndarray,
+    phylo_cov: np.ndarray,
+    covariates: np.ndarray | None,
+    weights_used: np.ndarray | None,
+    family: str,
+    ridge_lambda: float,
+    neff_threshold: float,
+    rho: float,
+    pad_target: int,
+    use_pc: bool,
+    solver_func=solve_glmm_robust,
+) -> tuple[dict, dict]:
+    """Run weighted and unweighted versions of one response model."""
+
+    y_arr = np.asarray(y_vec, float)
+    res_w = solver_func(
+        x_pheno,
+        y_arr,
+        phylo_cov,
+        covariates=covariates,
+        weights=weights_used,
+        family=family,
+        ridge_lambda=ridge_lambda,
+        neff_threshold=neff_threshold,
+        rho_blend=rho,
+        pad_to_n=pad_target,
+    )
+
+    if use_pc:
+        return res_w, res_w
+
+    res_uw = solver_func(
+        x_pheno,
+        y_arr,
+        phylo_cov,
+        covariates=covariates,
+        weights=None,
+        family=family,
+        ridge_lambda=ridge_lambda,
+        neff_threshold=neff_threshold,
+        rho_blend=rho,
+        pad_to_n=pad_target,
+    )
+    return res_w, res_uw
+
+
+def _solver_result_row(
+    *,
+    orthogroup_id: str,
+    test_mode: str,
+    predictor_source: str,
+    use_pc: bool,
+    weights_used: np.ndarray | None,
+    res_w: dict,
+    res_uw: dict,
+) -> dict:
+    """Normalize one solver response into the genome-wide stats schema."""
+
+    return {
+        "orthogroup_id": orthogroup_id,
+        "test_mode": test_mode,
+        "predictor_source": predictor_source,
+        "solver_model": "pc_ridge" if use_pc else res_w.get("method", "weighted_ridge"),
+        "beta": res_w.get("beta"),
+        "se": res_w.get("se_beta"),
+        "z_score": res_w.get("z_beta"),
+        "wald_p": res_w.get("wald_p"),
+        "converged": res_w.get("converged"),
+        "n_eff": res_w.get("n_eff"),
+        "rho_used": res_w.get("rho_used"),
+        "z_score_weighted": res_w.get("z_beta"),
+        "z_score_unweighted": res_uw.get("z_beta"),
+        "bridge_applied": bool(weights_used is not None),
+        "solver_method": res_w.get("solver_method"),
+        "solver_iterations": res_w.get("solver_iterations"),
+        "solver_condition": res_w.get("solver_condition"),
+        "response_transform": res_w.get("transform"),
+    }
+
+
 def _solve_for_predictors(
     *,
     orthogroup_id: str,
@@ -211,16 +316,13 @@ def _solve_for_predictors(
     rho: float,
     pad_length: int | None,
     predictor_source: str,
+    solver_func=solve_glmm_robust,
 ):
     """Run ridge models for a single (presence, copy) predictor pair."""
 
     x_presence, x_copynumber = predictors
     use_pc = _use_pc_fallback(prep, neff_threshold)
-    pcs = prep.get("pc_covariates", None)
-    base_covs = prep.get("covariates")
-    extra_covs = pcs if use_pc else base_covs
-    if use_pc and base_covs is not None:
-        extra_covs = np.column_stack([base_covs, pcs])
+    extra_covs, weights_used = _solver_covariates_and_weights(prep, use_pc)
 
     x_pheno, covs = assemble_design_matrix(
         prep["phenotype"],
@@ -228,72 +330,37 @@ def _solve_for_predictors(
         extra_covariates=extra_covs,
     )
 
-    pad_target = (
-        pad_length if pad_length and pad_length > 0 else int(len(prep["phenotype"]))
-    )
-    weights_used = None if use_pc else prep.get("bridge_weights")
-
-    def _solve_response(y_vec, family):
-        res_w = solve_glmm_robust(
-            x_pheno,
-            np.asarray(y_vec, float),
-            prep["phylo_cov"],
-            covariates=covs,
-            weights=weights_used,
-            family=family,
-            ridge_lambda=ridge_lambda,
-            neff_threshold=neff_threshold,
-            rho_blend=rho,
-            pad_to_n=pad_target,
-        )
-
-        res_uw = (
-            res_w
-            if use_pc
-            else solve_glmm_robust(
-                x_pheno,
-                np.asarray(y_vec, float),
-                prep["phylo_cov"],
-                covariates=covs,
-                weights=None,
-                family=family,
-                ridge_lambda=ridge_lambda,
-                neff_threshold=neff_threshold,
-                rho_blend=rho,
-                pad_to_n=pad_target,
-            )
-        )
-        return res_w, res_uw
+    pad_target = _solver_pad_target(prep, pad_length)
 
     rows = []
     for test_mode, y_vec, family in (
         ("presence_absence", x_presence, "bernoulli"),
         ("copy_number", x_copynumber, "poisson"),
     ):
-        res_w, res_uw = _solve_response(y_vec, family)
+        res_w, res_uw = _solve_response_pair(
+            x_pheno=x_pheno,
+            y_vec=y_vec,
+            phylo_cov=prep["phylo_cov"],
+            covariates=covs,
+            weights_used=weights_used,
+            family=family,
+            ridge_lambda=ridge_lambda,
+            neff_threshold=neff_threshold,
+            rho=rho,
+            pad_target=pad_target,
+            use_pc=use_pc,
+            solver_func=solver_func,
+        )
         rows.append(
-            {
-                "orthogroup_id": orthogroup_id,
-                "test_mode": test_mode,
-                "predictor_source": predictor_source,
-                "solver_model": (
-                    "pc_ridge" if use_pc else res_w.get("method", "weighted_ridge")
-                ),
-                "beta": res_w.get("beta"),
-                "se": res_w.get("se_beta"),
-                "z_score": res_w.get("z_beta"),
-                "wald_p": res_w.get("wald_p"),
-                "converged": res_w.get("converged"),
-                "n_eff": res_w.get("n_eff"),
-                "rho_used": res_w.get("rho_used"),
-                "z_score_weighted": res_w.get("z_beta"),
-                "z_score_unweighted": res_uw.get("z_beta"),
-                "bridge_applied": bool(weights_used is not None),
-                "solver_method": res_w.get("solver_method"),
-                "solver_iterations": res_w.get("solver_iterations"),
-                "solver_condition": res_w.get("solver_condition"),
-                "response_transform": res_w.get("transform"),
-            }
+            _solver_result_row(
+                orthogroup_id=orthogroup_id,
+                test_mode=test_mode,
+                predictor_source=predictor_source,
+                use_pc=use_pc,
+                weights_used=weights_used,
+                res_w=res_w,
+                res_uw=res_uw,
+            )
         )
     return rows
 

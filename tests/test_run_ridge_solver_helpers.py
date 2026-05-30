@@ -15,6 +15,11 @@ from scripts.run_ridge_solver import (
     _maybe_write_checkpoint,
     _resolve_checkpoint_path,
     _solve_count_matrix_rows,
+    _solve_for_predictors,
+    _solve_response_pair,
+    _solver_covariates_and_weights,
+    _solver_pad_target,
+    _solver_result_row,
     _use_pc_fallback,
     load_prep_bundle,
     run_count_matrix,
@@ -280,6 +285,178 @@ def test_build_solver_meta_and_input_paths():
     args.gene_tree_list = None
     args.gene_tree_glob = "*_tree.txt"
     assert solver_input_paths(args) == ["prep.npz", "*_tree.txt"]
+
+
+def test_solver_covariate_weight_and_pad_helpers():
+    base = np.arange(6).reshape(3, 2)
+    pcs = np.ones((3, 1))
+    weights = np.array([0.1, 0.2, 0.3])
+    prep = {
+        "phenotype": np.array([1.0, 0.0, 1.0]),
+        "covariates": base,
+        "pc_covariates": pcs,
+        "bridge_weights": weights,
+    }
+
+    extra, selected_weights = _solver_covariates_and_weights(prep, use_pc=False)
+    np.testing.assert_array_equal(extra, base)
+    np.testing.assert_array_equal(selected_weights, weights)
+
+    extra, selected_weights = _solver_covariates_and_weights(prep, use_pc=True)
+    np.testing.assert_array_equal(extra, np.column_stack([base, pcs]))
+    assert selected_weights is None
+
+    assert _solver_pad_target(prep, pad_length=0) == 3
+    assert _solver_pad_target(prep, pad_length=None) == 3
+    assert _solver_pad_target(prep, pad_length=8) == 8
+
+
+def test_solve_response_pair_runs_unweighted_only_without_pc():
+    calls = []
+
+    def fake_solver(x_pheno, y_vec, phylo_cov, **kwargs):
+        calls.append(kwargs)
+        return {
+            "z_beta": 2.0 if kwargs["weights"] is not None else -1.0,
+            "method": "fake",
+        }
+
+    x_pheno = np.array([1.0, 0.0, 1.0])
+    y_vec = np.array([0.0, 1.0, 1.0])
+    phylo = np.eye(3)
+    weights = np.array([0.2, 0.3, 0.4])
+
+    res_w, res_uw = _solve_response_pair(
+        x_pheno=x_pheno,
+        y_vec=y_vec,
+        phylo_cov=phylo,
+        covariates=None,
+        weights_used=weights,
+        family="bernoulli",
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        rho=0.1,
+        pad_target=8,
+        use_pc=False,
+        solver_func=fake_solver,
+    )
+
+    assert res_w["z_beta"] == 2.0
+    assert res_uw["z_beta"] == -1.0
+    assert [call["weights"] is not None for call in calls] == [True, False]
+    assert {call["pad_to_n"] for call in calls} == {8}
+
+    calls.clear()
+    res_w, res_uw = _solve_response_pair(
+        x_pheno=x_pheno,
+        y_vec=y_vec,
+        phylo_cov=phylo,
+        covariates=None,
+        weights_used=None,
+        family="bernoulli",
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        rho=0.1,
+        pad_target=8,
+        use_pc=True,
+        solver_func=fake_solver,
+    )
+    assert res_w is res_uw
+    assert len(calls) == 1
+
+
+def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch):
+    row = _solver_result_row(
+        orthogroup_id="OG1",
+        test_mode="presence_absence",
+        predictor_source="matrix",
+        use_pc=False,
+        weights_used=np.ones(3),
+        res_w={
+            "method": "weighted",
+            "beta": 0.5,
+            "se_beta": 0.25,
+            "z_beta": 2.0,
+            "wald_p": 0.04,
+            "converged": True,
+            "n_eff": 3.0,
+            "rho_used": 0.1,
+            "solver_method": "pql",
+            "solver_iterations": 4,
+            "solver_condition": 10.0,
+            "transform": "none",
+        },
+        res_uw={"z_beta": -0.5},
+    )
+    assert row["solver_model"] == "weighted"
+    assert row["bridge_applied"] is True
+    assert row["z_score_weighted"] == 2.0
+    assert row["z_score_unweighted"] == -0.5
+
+    import scripts.run_ridge_solver as rrs
+
+    assembled = {}
+
+    def fake_assemble(phenotype, *, busco_completeness, extra_covariates):
+        assembled["phenotype"] = phenotype
+        assembled["busco"] = busco_completeness
+        assembled["extra_covariates"] = extra_covariates
+        return np.asarray(phenotype, float), np.ones((len(phenotype), 1))
+
+    monkeypatch.setattr(rrs, "assemble_design_matrix", fake_assemble)
+    calls = []
+
+    def fake_solver(_x_pheno, _y_vec, _phylo_cov, **kwargs):
+        calls.append(kwargs)
+        return {
+            "method": "fake_weighted" if kwargs["weights"] is not None else "fake",
+            "beta": 0.1,
+            "se_beta": 0.2,
+            "z_beta": 3.0 if kwargs["weights"] is not None else 1.0,
+            "wald_p": 0.01,
+            "converged": True,
+            "n_eff": 3.0,
+            "rho_used": kwargs["rho_blend"],
+            "solver_method": kwargs["family"],
+            "solver_iterations": 2,
+            "solver_condition": 1.0,
+            "transform": "none",
+        }
+
+    prep = {
+        "phenotype": np.array([1.0, 0.0, 1.0]),
+        "phylo_cov": np.eye(3),
+        "busco": np.array([0.9, 0.8, 0.7]),
+        "covariates": np.ones((3, 1)),
+        "pc_covariates": None,
+        "bridge_weights": np.array([0.4, 0.5, 0.6]),
+        "n_eff": 3.0,
+    }
+    rows = _solve_for_predictors(
+        orthogroup_id="OG9",
+        predictors=(np.array([1, 0, 1]), np.array([2, 0, 1])),
+        prep=prep,
+        ridge_lambda=0.5,
+        neff_threshold=1.0,
+        rho=0.2,
+        pad_length=5,
+        predictor_source="matrix",
+        solver_func=fake_solver,
+    )
+
+    assert [row["test_mode"] for row in rows] == ["presence_absence", "copy_number"]
+    assert [row["solver_method"] for row in rows] == ["bernoulli", "poisson"]
+    assert all(row["bridge_applied"] for row in rows)
+    assert all(row["z_score_weighted"] == 3.0 for row in rows)
+    assert all(row["z_score_unweighted"] == 1.0 for row in rows)
+    assert [call["family"] for call in calls] == [
+        "bernoulli",
+        "bernoulli",
+        "poisson",
+        "poisson",
+    ]
+    assert {call["pad_to_n"] for call in calls} == {5}
+    np.testing.assert_array_equal(assembled["extra_covariates"], np.ones((3, 1)))
 
 
 def test_solve_count_matrix_rows_skips_resume_and_checkpoints(tmp_path: Path):
