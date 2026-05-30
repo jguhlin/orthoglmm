@@ -1354,6 +1354,65 @@ def _solver_null_task_count(state: dict) -> int:
     )
 
 
+_SOLVER_NULL_COLUMNS = [
+    "mode",
+    "bin_id",
+    "orthogroup_id",
+    "perm_index",
+    "task_index",
+    "z",
+    "settings_hash",
+]
+
+
+def _solver_null_output_path(args: argparse.Namespace, chunk_index: int) -> Path:
+    return Path(
+        args.solver_null_output or f"{args.out_prefix}_null_chunk{chunk_index}.parquet"
+    )
+
+
+def _write_solver_null_rows(rows: list[dict], output: Path) -> pd.DataFrame:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    out_df = pd.DataFrame(rows, columns=_SOLVER_NULL_COLUMNS)
+    if output.suffix.lower() == ".csv":
+        out_df.to_csv(output, index=False)
+    else:
+        out_df.to_parquet(output, index=False)
+    return out_df
+
+
+def _solver_null_fit_metadata(
+    *,
+    state: dict,
+    total_task_count: int,
+    selected_task_count: int,
+    finite_z: int,
+    finite_by_mode: Counter[str],
+    nonfinite_by_mode: Counter[str],
+    error_by_mode: Counter[str],
+    selected_by_mode: Counter[str],
+    selected_by_bin: Counter[str],
+) -> dict[str, object]:
+    return {
+        "settings_hash": state["settings_hash"],
+        "settings": state["settings_payload"],
+        "task_count_total": total_task_count,
+        "task_count_chunk": selected_task_count,
+        "finite_z": finite_z,
+        "finite_by_mode": dict(finite_by_mode),
+        "nonfinite_by_mode": dict(nonfinite_by_mode),
+        "error_by_mode": dict(error_by_mode),
+        "selected_by_mode": dict(selected_by_mode),
+        "selected_by_bin": dict(selected_by_bin),
+    }
+
+
+def _write_solver_null_fit_metadata(output: Path, metadata: dict[str, object]) -> Path:
+    meta_path = output.with_suffix(output.suffix + ".json")
+    meta_path.write_text(json.dumps(metadata, indent=2))
+    return meta_path
+
+
 def _write_solver_null_fit(
     df: pd.DataFrame, prep: dict, args: argparse.Namespace
 ) -> Path:
@@ -1362,10 +1421,7 @@ def _write_solver_null_fit(
     n_chunks = max(1, int(args.solver_null_n_chunks))
     chunk_index = int(args.solver_null_chunk_index)
     _validate_solver_null_chunk(chunk_index, n_chunks)
-    output = Path(
-        args.solver_null_output or f"{args.out_prefix}_null_chunk{chunk_index}.parquet"
-    )
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output = _solver_null_output_path(args, chunk_index)
     rows = []
     import time as _time
     import queue as _queue
@@ -1458,41 +1514,43 @@ def _write_solver_null_fit(
             )
     _log_q.put(None)
     _log_thread.join(timeout=10)
-    out_df = pd.DataFrame(
-        rows,
-        columns=[
-            "mode",
-            "bin_id",
-            "orthogroup_id",
-            "perm_index",
-            "task_index",
-            "z",
-            "settings_hash",
-        ],
-    )
-    if output.suffix.lower() == ".csv":
-        out_df.to_csv(output, index=False)
-    else:
-        out_df.to_parquet(output, index=False)
-    output.with_suffix(output.suffix + ".json").write_text(
-        json.dumps(
-            {
-                "settings_hash": state["settings_hash"],
-                "settings": state["settings_payload"],
-                "task_count_total": total_task_count,
-                "task_count_chunk": selected_task_count,
-                "finite_z": len(rows),
-                "finite_by_mode": dict(finite_by_mode),
-                "nonfinite_by_mode": dict(nonfinite_by_mode),
-                "error_by_mode": dict(error_by_mode),
-                "selected_by_mode": dict(selected_by_mode),
-                "selected_by_bin": dict(selected_by_bin),
-            },
-            indent=2,
-        )
+    _write_solver_null_rows(rows, output)
+    _write_solver_null_fit_metadata(
+        output,
+        _solver_null_fit_metadata(
+            state=state,
+            total_task_count=total_task_count,
+            selected_task_count=selected_task_count,
+            finite_z=len(rows),
+            finite_by_mode=finite_by_mode,
+            nonfinite_by_mode=nonfinite_by_mode,
+            error_by_mode=error_by_mode,
+            selected_by_mode=selected_by_mode,
+            selected_by_bin=selected_by_bin,
+        ),
     )
     print(f"Wrote {output} ({len(rows)} finite null z rows)")
     return output
+
+
+def _read_solver_null_shard(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path)
+    return pd.read_parquet(path)
+
+
+def _validate_solver_null_shard(
+    shard: pd.DataFrame, path: Path, expected_hash: str
+) -> None:
+    required = {"settings_hash", "mode", "bin_id", "z"}
+    missing = sorted(required.difference(shard.columns))
+    if missing:
+        raise ValueError(f"Null shard lacks required columns {missing}: {path}")
+    hashes = {str(x) for x in shard["settings_hash"].dropna().unique()}
+    if hashes and hashes != {expected_hash}:
+        raise ValueError(
+            f"Null shard settings hash mismatch for {path}: {hashes} != {expected_hash}"
+        )
 
 
 def _load_solver_null_pools(
@@ -1507,17 +1565,8 @@ def _load_solver_null_pools(
             "--solver-null-input is required when --solver-null-task=apply"
         )
     for path in paths:
-        if path.suffix.lower() == ".csv":
-            sub = pd.read_csv(path)
-        else:
-            sub = pd.read_parquet(path)
-        if "settings_hash" not in sub.columns:
-            raise ValueError(f"Null shard lacks settings_hash column: {path}")
-        hashes = {str(x) for x in sub["settings_hash"].dropna().unique()}
-        if hashes and hashes != {expected_hash}:
-            raise ValueError(
-                f"Null shard settings hash mismatch for {path}: {hashes} != {expected_hash}"
-            )
+        sub = _read_solver_null_shard(path)
+        _validate_solver_null_shard(sub, path, expected_hash)
         for row in sub.itertuples(index=False):
             mode = str(getattr(row, "mode"))
             bin_id = str(getattr(row, "bin_id"))

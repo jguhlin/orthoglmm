@@ -2,6 +2,7 @@ import numpy as np
 import importlib.util
 import json
 import os
+from collections import Counter
 from argparse import Namespace
 from pathlib import Path
 import subprocess
@@ -755,6 +756,93 @@ def test_solver_null_chunk_helpers_partition_tasks():
 
     with pytest.raises(ValueError, match="solver-null-chunk-index"):
         _MODULE._solver_null_chunk_task_count(10, 3, 3)
+
+
+def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
+    args = Namespace(solver_null_output=None, out_prefix=str(tmp_path / "cal"))
+    assert (
+        _MODULE._solver_null_output_path(args, 2)
+        == tmp_path / "cal_null_chunk2.parquet"
+    )
+
+    explicit = Namespace(
+        solver_null_output=str(tmp_path / "custom.csv"), out_prefix="x"
+    )
+    assert _MODULE._solver_null_output_path(explicit, 0) == tmp_path / "custom.csv"
+
+    rows = [
+        {
+            "mode": "presence_absence",
+            "bin_id": "global",
+            "orthogroup_id": "OG1",
+            "perm_index": 0,
+            "task_index": 1,
+            "z": 1.2,
+            "settings_hash": "hash1",
+        }
+    ]
+    out_csv = tmp_path / "nested" / "nulls.csv"
+    out_df = _MODULE._write_solver_null_rows(rows, out_csv)
+
+    assert out_df.columns.tolist() == _MODULE._SOLVER_NULL_COLUMNS
+    assert pd.read_csv(out_csv)["z"].tolist() == [1.2]
+
+    metadata = _MODULE._solver_null_fit_metadata(
+        state={"settings_hash": "hash1", "settings_payload": {"x": 1}},
+        total_task_count=10,
+        selected_task_count=4,
+        finite_z=1,
+        finite_by_mode=Counter({"presence_absence": 1}),
+        nonfinite_by_mode=Counter({"copy_number": 2}),
+        error_by_mode=Counter({"copy_number": 1}),
+        selected_by_mode=Counter({"presence_absence": 4}),
+        selected_by_bin=Counter({"presence_absence:global": 4}),
+    )
+    meta_path = _MODULE._write_solver_null_fit_metadata(out_csv, metadata)
+    loaded_meta = json.loads(meta_path.read_text())
+
+    assert loaded_meta["settings_hash"] == "hash1"
+    assert loaded_meta["task_count_total"] == 10
+    assert loaded_meta["finite_by_mode"] == {"presence_absence": 1}
+
+
+def test_load_solver_null_pools_validates_shards(tmp_path: Path):
+    valid = tmp_path / "valid.csv"
+    pd.DataFrame(
+        {
+            "mode": ["presence_absence", "presence_absence", "copy_number"],
+            "bin_id": ["global", "global", "b1"],
+            "z": [1.0, np.nan, -2.0],
+            "settings_hash": ["abc", "abc", "abc"],
+        }
+    ).to_csv(valid, index=False)
+
+    pools = _MODULE._load_solver_null_pools([valid], "abc")
+
+    assert pools["presence_absence"]["global"] == [1.0]
+    assert pools["copy_number"]["b1"] == [-2.0]
+
+    missing = tmp_path / "missing.csv"
+    pd.DataFrame({"mode": ["presence_absence"], "settings_hash": ["abc"]}).to_csv(
+        missing, index=False
+    )
+    with pytest.raises(ValueError, match="required columns"):
+        _MODULE._load_solver_null_pools([missing], "abc")
+
+    mismatch = tmp_path / "mismatch.csv"
+    pd.DataFrame(
+        {
+            "mode": ["presence_absence"],
+            "bin_id": ["global"],
+            "z": [1.0],
+            "settings_hash": ["wrong"],
+        }
+    ).to_csv(mismatch, index=False)
+    with pytest.raises(ValueError, match="settings hash mismatch"):
+        _MODULE._load_solver_null_pools([mismatch], "abc")
+
+    with pytest.raises(ValueError, match="solver-null-input is required"):
+        _MODULE._load_solver_null_pools([], "abc")
 
 
 def test_solver_settings_payload_hash_inputs_global_and_matched():
