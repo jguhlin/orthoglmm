@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import dendropy
@@ -9,6 +10,67 @@ import pandas as pd
 import pytest
 
 from orthoglmm import tools
+
+
+def test_node_calibrator_extracts_values_with_explicit_warnings(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.json"
+    valid.write_text(
+        json.dumps({"node_canary_null": {"zbeta": [0.0, "1.5", "bad", float("inf")]}}),
+        encoding="utf-8",
+    )
+    missing = tmp_path / "missing.json"
+    missing.write_text(json.dumps({"node_canary_null": {}}), encoding="utf-8")
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("{not json", encoding="utf-8")
+
+    with pytest.warns(UserWarning) as warnings:
+        values = []
+        for path in (valid, missing, invalid):
+            values.extend(tools._extract_node_canary_zbeta(path))
+
+    assert values == [0.0, 1.5]
+    messages = "\n".join(str(w.message) for w in warnings)
+    assert "non-numeric node_canary_null.zbeta[2]" in messages
+    assert "non-finite node_canary_null.zbeta[3]" in messages
+    assert "missing node_canary_null.zbeta" in messages
+    assert "failed to read JSON" in messages
+
+
+def test_build_node_calibrator_payload_and_command(tmp_path: Path, capsys) -> None:
+    first = tmp_path / "a.json"
+    second = tmp_path / "b.json"
+    first.write_text(json.dumps({"node_canary_null": {"zbeta": [0.0, 1.0]}}))
+    second.write_text(json.dumps({"node_canary_null": {"zbeta": [2.0, 3.0]}}))
+
+    payload = tools._build_node_calibrator_payload(
+        str(tmp_path / "*.json"),
+        created="2026-05-31T00:00:00",
+    )
+
+    assert payload["stat"] == "z_beta"
+    assert payload["tail"] == "upper"
+    assert payload["source"] == str(tmp_path / "*.json")
+    assert payload["created"] == "2026-05-31T00:00:00"
+    assert payload["n_points"] == 4
+    assert payload["node"]["z"] == sorted(payload["node"]["z"])
+    assert all(0.0 <= p <= 1.0 for p in payload["node"]["p"])
+
+    out_path = tmp_path / "node_calibrator.json"
+    tools.cmd_build_node_calibrator(
+        argparse.Namespace(json_glob=str(tmp_path / "*.json"), out=out_path)
+    )
+    written = json.loads(out_path.read_text())
+    assert written["n_points"] == 4
+    assert "Wrote node calibrator" in capsys.readouterr().out
+
+
+def test_build_node_calibrator_payload_rejects_empty_input(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"node_canary_null": {"zbeta": []}}))
+
+    with pytest.warns(UserWarning, match="empty node_canary_null.zbeta"):
+        with pytest.raises(SystemExit, match="No finite zbeta values"):
+            tools._build_node_calibrator_payload(str(tmp_path / "*.json"))
 
 
 def test_mapping_genus_and_tree_helper_edges(tmp_path: Path) -> None:

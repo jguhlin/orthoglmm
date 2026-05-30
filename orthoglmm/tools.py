@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
@@ -134,6 +135,89 @@ def cmd_build_calibrator(args: argparse.Namespace) -> None:
             )
         else:
             print(f"  {k}: no data")
+
+
+def _extract_node_canary_zbeta(path: Path) -> list[float]:
+    """Extract finite node-canary z_beta values from one result JSON."""
+    try:
+        obj = json.loads(path.read_text())
+    except Exception as exc:
+        warnings.warn(f"{path}: failed to read JSON: {exc}", UserWarning)
+        return []
+
+    node_canary = obj.get("node_canary_null") or {}
+    values = node_canary.get("zbeta")
+    if values is None:
+        warnings.warn(f"{path}: missing node_canary_null.zbeta", UserWarning)
+        return []
+    if not isinstance(values, (list, tuple)):
+        warnings.warn(f"{path}: node_canary_null.zbeta is not a list", UserWarning)
+        return []
+    if not values:
+        warnings.warn(f"{path}: empty node_canary_null.zbeta", UserWarning)
+        return []
+
+    out: list[float] = []
+    for idx, value in enumerate(values):
+        try:
+            z = float(value)
+        except (TypeError, ValueError):
+            warnings.warn(
+                f"{path}: non-numeric node_canary_null.zbeta[{idx}]={value!r}",
+                UserWarning,
+            )
+            continue
+        if np.isfinite(z):
+            out.append(z)
+        else:
+            warnings.warn(
+                f"{path}: non-finite node_canary_null.zbeta[{idx}]={value!r}",
+                UserWarning,
+            )
+    return out
+
+
+def _build_node_calibrator_payload(
+    json_glob: str,
+    *,
+    created: str | None = None,
+) -> dict[str, object]:
+    """Build an isotonic node-calibrator payload from result JSON files."""
+    from orthoglmm.nulls import isotonic_decreasing_fit
+
+    import glob
+
+    zs: list[float] = []
+    for path in sorted(glob.glob(json_glob)):
+        zs.extend(_extract_node_canary_zbeta(Path(path)))
+    if not zs:
+        raise SystemExit(
+            "No finite zbeta values found in node_canary_null across JSONs."
+        )
+
+    z_arr = np.asarray(zs, dtype=float)
+    zs_sorted = np.sort(z_arr)
+    pvals = mid_p_upper_array(zs_sorted, z_arr)
+    zb, pb = isotonic_decreasing_fit(zs_sorted, pvals)
+    if created is None:
+        created = __import__("datetime").datetime.now().isoformat(timespec="seconds")
+    return {
+        "stat": "z_beta",
+        "tail": "upper",
+        "source": json_glob,
+        "created": created,
+        "node": {"z": list(map(float, zb)), "p": list(map(float, pb))},
+        "n_points": int(z_arr.size),
+    }
+
+
+def cmd_build_node_calibrator(args: argparse.Namespace) -> None:
+    out = _build_node_calibrator_payload(args.json_glob)
+    Path(args.out).write_text(json.dumps(out, indent=2))
+    print(
+        f"Wrote node calibrator to {args.out} "
+        f"(n={out['n_points']}, steps={len(out['node']['z'])})"
+    )
 
 
 # ------------------------------- summarize-og -------------------------------
@@ -1123,46 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_node.add_argument("--out", type=Path, required=True)
 
-    def _cmd(args: argparse.Namespace) -> None:
-        from orthoglmm.nulls import isotonic_decreasing_fit
-
-        import glob, json
-
-        zs: List[float] = []
-        for path in glob.glob(args.json_glob):
-            try:
-                obj = json.loads(Path(path).read_text())
-            except Exception:
-                continue
-            nc = obj.get("node_canary_null") or {}
-            arr = nc.get("zbeta") or []
-            for v in arr:
-                try:
-                    zs.append(float(v))
-                except Exception:
-                    pass
-        if not zs:
-            raise SystemExit("No zbeta values found in node_canary_null across JSONs.")
-        zs = np.array([z for z in zs if np.isfinite(z)], dtype=float)
-        zs_sorted = np.sort(zs)
-        pvals = mid_p_upper_array(zs_sorted, zs)
-        zb, pb = isotonic_decreasing_fit(zs_sorted, pvals)
-        out = {
-            "stat": "z_beta",
-            "tail": "upper",
-            "source": args.json_glob,
-            "created": __import__("datetime")
-            .datetime.now()
-            .isoformat(timespec="seconds"),
-            "node": {"z": list(map(float, zb)), "p": list(map(float, pb))},
-            "n_points": int(zs.size),
-        }
-        Path(args.out).write_text(json.dumps(out, indent=2))
-        print(
-            f"Wrote node calibrator to {args.out} (n={zs.size}, steps={len(out['node']['z'])})"
-        )
-
-    p_node.set_defaults(func=_cmd)
+    p_node.set_defaults(func=cmd_build_node_calibrator)
 
     p_sweep = sub.add_parser(
         "tree-sweep-summary",
