@@ -1354,6 +1354,68 @@ def _solver_null_task_count(state: dict) -> int:
     )
 
 
+def _solver_null_pool_container(resolved_binning: str) -> dict:
+    if resolved_binning == "global":
+        return {"presence_absence": [], "copy_number": []}
+    return {"presence_absence": {}, "copy_number": {}}
+
+
+def _collect_solver_null_pools(
+    *,
+    tasks,
+    resolved_binning: str,
+    solve_task,
+    total_tasks: int,
+    progress_started_at: float,
+    failure_message: str,
+    progress_every: int = 50,
+) -> tuple[dict, Counter]:
+    """Solve null tasks into global or matched-bin null pools."""
+
+    import time as _time
+
+    pools = _solver_null_pool_container(resolved_binning)
+    solve_errors = Counter()
+    solves_done = 0
+    for task in tasks:
+        mode_name = task["mode"]
+        try:
+            z_val = solve_task(task)
+            if np.isfinite(z_val):
+                if resolved_binning == "global":
+                    pools[mode_name].append(float(z_val))
+                else:
+                    pool = pools[mode_name].setdefault(str(task["bin_id"]), [])
+                    pool.append(float(z_val))
+        except Exception as exc:
+            err_key = f"{mode_name}:{type(exc).__name__}"
+            solve_errors[err_key] += 1
+            if sum(solve_errors.values()) <= 3:
+                details = (
+                    f"og_id={task.get('og_id')}, "
+                    f"bin_id={task.get('bin_id')}, "
+                    f"perm_index={task.get('perm_index')}, "
+                    f"mode={mode_name}, "
+                    f"error={type(exc).__name__}: {exc}"
+                )
+                warnings.warn(
+                    f"{failure_message}; emitting NaN and continuing: {details}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        solves_done += 1
+        if progress_every > 0 and solves_done % progress_every == 0:
+            elapsed = _time.time() - progress_started_at
+            rate = solves_done / max(elapsed, 1e-6)
+            eta = (total_tasks - solves_done) / max(rate, 1e-6)
+            print(
+                f"[calibrate] solves {solves_done}/{total_tasks} "
+                f"({elapsed:.0f}s elapsed, {rate:.2f}/s, ETA {eta/60:.1f}min, {_memory_status_mb()})",
+                flush=True,
+            )
+    return pools, solve_errors
+
+
 _SOLVER_NULL_COLUMNS = [
     "mode",
     "bin_id",
@@ -1919,11 +1981,6 @@ def _solver_permutation_calibration(
                 "Solver-permutation calibration did not select any orthogroups"
             )
 
-        pooled_nulls: dict[str, list[float]] = {
-            "presence_absence": [],
-            "copy_number": [],
-        }
-        _solves_done = 0
         _solves_total = len(selected_ogs) * int(null_phenotypes.shape[0]) * 2
         print(
             f"[calibrate] solver_permutation global loop: {len(selected_ogs)} OGs x "
@@ -1931,52 +1988,23 @@ def _solver_permutation_calibration(
             flush=True,
         )
 
-        solve_errors = Counter()
-        for og_id in selected_ogs:
-            predictors = predictor_map.get(og_id)
-            if predictors is None:
-                continue
-            x_presence, x_copynumber = predictors
-            for perm_index, null_pheno in enumerate(null_phenotypes):
-                perm_idx = (
-                    None
-                    if null_response_permutation_indices is None
-                    else null_response_permutation_indices[perm_index]
-                )
-                null_presence = x_presence if perm_idx is None else x_presence[perm_idx]
-                null_copynumber = (
-                    x_copynumber if perm_idx is None else x_copynumber[perm_idx]
-                )
-                for mode_name, response, family in (
-                    ("presence_absence", null_presence, "bernoulli"),
-                    ("copy_number", null_copynumber, "poisson"),
-                ):
-                    try:
-                        z_val = _solve_z(response, family, null_pheno)
-                        if np.isfinite(z_val):
-                            pooled_nulls[mode_name].append(z_val)
-                    except Exception as exc:
-                        err_key = f"{mode_name}:{type(exc).__name__}"
-                        solve_errors[err_key] += 1
-                        if sum(solve_errors.values()) <= 3:
-                            warnings.warn(
-                                "Solver-permutation null solve failed; emitting NaN and continuing: "
-                                f"og_id={og_id}, perm_index={perm_index}, mode={mode_name}, "
-                                f"error={type(exc).__name__}: {exc}",
-                                RuntimeWarning,
-                                stacklevel=2,
-                            )
-                        z_val = float("nan")
-                    _solves_done += 1
-                    if _solves_done % 50 == 0:
-                        _elapsed = _time.time() - _t_start
-                        _rate = _solves_done / max(_elapsed, 1e-6)
-                        _eta = (_solves_total - _solves_done) / max(_rate, 1e-6)
-                        print(
-                            f"[calibrate] solves {_solves_done}/{_solves_total} "
-                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min, {_memory_status_mb()})",
-                            flush=True,
-                        )
+        task_state = {
+            "predictor_map": predictor_map,
+            "null_phenotypes": null_phenotypes,
+            "null_response_permutation_indices": null_response_permutation_indices,
+            "resolved_binning": "global",
+            "selected_ogs": selected_ogs,
+        }
+        pooled_nulls, solve_errors = _collect_solver_null_pools(
+            tasks=_iter_solver_null_tasks(task_state),
+            resolved_binning="global",
+            solve_task=lambda task: _solve_z(
+                task["response"], task["family"], task["null_pheno"]
+            ),
+            total_tasks=_solves_total,
+            progress_started_at=_t_start,
+            failure_message="Solver-permutation null solve failed",
+        )
 
         for mode_name, sub in out_df.groupby("test_mode"):
             obs_z = sub["z_score"].to_numpy(dtype=float)
@@ -2041,66 +2069,32 @@ def _solver_permutation_calibration(
             "Matched solver-permutation calibration did not select any representative orthogroups"
         )
 
-    bin_pools: dict[str, dict[str, list[float]]] = {
-        "presence_absence": {},
-        "copy_number": {},
-    }
-    mode_family = {"presence_absence": "bernoulli", "copy_number": "poisson"}
-    mode_response_idx = {"presence_absence": 0, "copy_number": 1}
     _solves_total = int(null_phenotypes.shape[0]) * sum(
         len(ogs) for by_bin in selected_by_mode.values() for ogs in by_bin.values()
     )
-    _solves_done = 0
     print(
         f"[calibrate] solver_permutation matched loop: "
         f"{sum(len(ogs) for by_bin in selected_by_mode.values() for ogs in by_bin.values())} representative mode-OGs "
         f"x {null_phenotypes.shape[0]} null phenotypes = {_solves_total} solves",
         flush=True,
     )
-    solve_errors_by_mode = Counter()
-    for mode_name, by_bin in selected_by_mode.items():
-        family = mode_family[mode_name]
-        resp_idx = mode_response_idx[mode_name]
-        for bin_id, og_ids in by_bin.items():
-            pool = bin_pools[mode_name].setdefault(bin_id, [])
-            for og_id in og_ids:
-                predictors = predictor_map.get(og_id)
-                if predictors is None:
-                    continue
-                response = predictors[resp_idx]
-                for perm_index, null_pheno in enumerate(null_phenotypes):
-                    perm_idx = (
-                        None
-                        if null_response_permutation_indices is None
-                        else null_response_permutation_indices[perm_index]
-                    )
-                    null_response = response if perm_idx is None else response[perm_idx]
-                    try:
-                        z_val = _solve_z(null_response, family, null_pheno)
-                        if np.isfinite(z_val):
-                            pool.append(z_val)
-                    except Exception as exc:
-                        err_key = f"{mode_name}:{type(exc).__name__}"
-                        solve_errors_by_mode[err_key] += 1
-                        if sum(solve_errors_by_mode.values()) <= 3:
-                            warnings.warn(
-                                "Solver-permutation matched-bin null solve failed; emitting NaN and continuing: "
-                                f"og_id={og_id}, bin_id={bin_id}, perm_index={perm_index}, mode={mode_name}, "
-                                f"error={type(exc).__name__}: {exc}",
-                                RuntimeWarning,
-                                stacklevel=2,
-                            )
-                        z_val = float("nan")
-                    _solves_done += 1
-                    if _solves_done % 50 == 0:
-                        _elapsed = _time.time() - _t_start
-                        _rate = _solves_done / max(_elapsed, 1e-6)
-                        _eta = (_solves_total - _solves_done) / max(_rate, 1e-6)
-                        print(
-                            f"[calibrate] solves {_solves_done}/{_solves_total} "
-                            f"({_elapsed:.0f}s elapsed, {_rate:.2f}/s, ETA {_eta/60:.1f}min, {_memory_status_mb()})",
-                            flush=True,
-                        )
+    task_state = {
+        "predictor_map": predictor_map,
+        "null_phenotypes": null_phenotypes,
+        "null_response_permutation_indices": null_response_permutation_indices,
+        "resolved_binning": "matched",
+        "selected_by_mode": selected_by_mode,
+    }
+    bin_pools, solve_errors_by_mode = _collect_solver_null_pools(
+        tasks=_iter_solver_null_tasks(task_state),
+        resolved_binning="matched",
+        solve_task=lambda task: _solve_z(
+            task["response"], task["family"], task["null_pheno"]
+        ),
+        total_tasks=_solves_total,
+        progress_started_at=_t_start,
+        failure_message="Solver-permutation matched-bin null solve failed",
+    )
 
     for mode_name, sub in out_df.groupby("test_mode"):
         obs_z = sub["z_score"].to_numpy(dtype=float)

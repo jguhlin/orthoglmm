@@ -44,6 +44,70 @@ _solver_null_tasks = _MODULE._solver_null_tasks
 _solver_null_task_count = _MODULE._solver_null_task_count
 
 
+def test_collect_solver_null_pools_global_records_errors_without_swallowing():
+    tasks = [
+        {
+            "mode": "presence_absence",
+            "bin_id": "global",
+            "og_id": "OG1",
+            "perm_index": 0,
+        },
+        {"mode": "copy_number", "bin_id": "global", "og_id": "OG1", "perm_index": 0},
+        {
+            "mode": "presence_absence",
+            "bin_id": "global",
+            "og_id": "OG2",
+            "perm_index": 1,
+        },
+        {"mode": "copy_number", "bin_id": "global", "og_id": "BAD", "perm_index": 1},
+    ]
+
+    def solve_task(task):
+        if task["og_id"] == "BAD":
+            raise RuntimeError("failed")
+        if task["og_id"] == "OG2":
+            return np.nan
+        return 1.0 if task["mode"] == "presence_absence" else -2.0
+
+    with pytest.warns(RuntimeWarning, match="test failure; emitting NaN"):
+        pools, errors = _MODULE._collect_solver_null_pools(
+            tasks=tasks,
+            resolved_binning="global",
+            solve_task=solve_task,
+            total_tasks=len(tasks),
+            progress_started_at=0.0,
+            failure_message="test failure",
+            progress_every=0,
+        )
+
+    assert pools == {"presence_absence": [1.0], "copy_number": [-2.0]}
+    assert errors == Counter({"copy_number:RuntimeError": 1})
+
+
+def test_collect_solver_null_pools_matched_keeps_mode_and_bin_pools():
+    tasks = [
+        {"mode": "presence_absence", "bin_id": "p00", "og_id": "OG1", "perm_index": 0},
+        {"mode": "presence_absence", "bin_id": "p00", "og_id": "OG2", "perm_index": 0},
+        {"mode": "copy_number", "bin_id": "m00_z00", "og_id": "OG3", "perm_index": 0},
+    ]
+
+    pools, errors = _MODULE._collect_solver_null_pools(
+        tasks=tasks,
+        resolved_binning="matched",
+        solve_task=lambda task: len(task["og_id"]),
+        total_tasks=len(tasks),
+        progress_started_at=0.0,
+        failure_message="unused",
+        progress_every=0,
+    )
+
+    assert pools == {
+        "presence_absence": {"p00": [3.0, 3.0]},
+        "copy_number": {"m00_z00": [3.0]},
+    }
+    assert errors == Counter()
+
+
 def test_bh_fdr_matches_known_example():
     p = np.array([0.01, 0.03, 0.04], dtype=float)
     out = bh_fdr(p)
