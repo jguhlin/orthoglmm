@@ -437,6 +437,84 @@ def test_build_verified_candidates_df_warns_when_modules_fail(monkeypatch):
     assert np.isnan(out["module_id"].iloc[0])
 
 
+def test_prepare_and_write_verified_candidates_orchestration(
+    tmp_path: Path, monkeypatch, capsys
+):
+    hits_path = tmp_path / "hits.csv"
+    hits_path.write_text(
+        "orthogroup_id,test_mode,z_score,p_val_calibrated\n"
+        "OG1,presence_absence,3.0,0.01\n",
+        encoding="utf-8",
+    )
+    args = namedtuple(
+        "Args",
+        [
+            "top_hits",
+            "tree",
+            "phenotype",
+            "phenotype_column",
+            "species_column",
+            "og_column",
+            "calibrator",
+            "target_branches",
+            "out",
+        ],
+    )(
+        str(hits_path),
+        "tree.nwk",
+        "phenotypes.csv",
+        "trait",
+        "Species",
+        "orthogroup_id",
+        "calibrator.json",
+        "node_a,node_b",
+        str(tmp_path / "nested" / "verified.csv"),
+    )
+    trait = pd.Series([1.0, 0.0], index=["A", "B"])
+    presence_lookup = {"OG1": pd.Series([1, 0], index=["A", "B"])}
+    copy_lookup = {"OG1": pd.Series([1, 0], index=["A", "B"])}
+    calibrator = {"z": [0.0, 3.0], "p": [1.0, 0.01]}
+    captured = {}
+
+    monkeypatch.setattr(vc, "load_trait", lambda *a, **k: trait)
+    monkeypatch.setattr(
+        vc, "load_candidate_lookups", lambda *a, **k: (presence_lookup, copy_lookup)
+    )
+    monkeypatch.setattr(vc, "load_optional_calibrator", lambda path: calibrator)
+    monkeypatch.setattr(vc, "compute_rf_importance", lambda *a, **k: {"OG1": 1})
+    monkeypatch.setattr(
+        vc,
+        "calculate_dating_summary",
+        lambda *a, **k: {"trait_origin_node": "ROOT"},
+    )
+
+    def fake_build_verified_candidates_df(**kwargs):
+        captured.update(kwargs)
+        return pd.DataFrame({"orthogroup_id": ["OG1"], "rank": [1]})
+
+    monkeypatch.setattr(
+        vc, "build_verified_candidates_df", fake_build_verified_candidates_df
+    )
+
+    out_df = vc.prepare_verified_candidates(args)
+    assert out_df["orthogroup_id"].tolist() == ["OG1"]
+    assert captured["trait"].equals(trait)
+    assert captured["presence_lookup"] == presence_lookup
+    assert captured["copy_lookup"] == copy_lookup
+    assert captured["calibrator_obj"] == calibrator
+    assert captured["target_branches"] == ["node_a", "node_b"]
+    assert captured["rf_rank_map"] == {"OG1": 1}
+    assert captured["dating_data"] == {"trait_origin_node": "ROOT"}
+
+    written = vc.write_verified_candidates(out_df, args.out)
+    assert written == tmp_path / "nested" / "verified.csv"
+    assert pd.read_csv(written)["orthogroup_id"].tolist() == ["OG1"]
+
+    monkeypatch.setattr(vc, "prepare_verified_candidates", lambda parsed_args: out_df)
+    vc.main(args)
+    assert "wrote 1 rows" in capsys.readouterr().out
+
+
 def test_rank_verified_candidates_breaks_calibrated_p_ties_by_abs_z():
     df = pd.DataFrame(
         {

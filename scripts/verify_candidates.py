@@ -715,7 +715,8 @@ def build_verified_candidates_df(
     return out_df
 
 
-def main(args: argparse.Namespace) -> None:
+def prepare_verified_candidates(args: argparse.Namespace) -> pd.DataFrame:
+    """Load inputs and build the ranked candidate verification table."""
     hits = pd.read_csv(args.top_hits)
     tree_path = args.tree
     trait = load_trait(args.phenotype, args.phenotype_column, args.species_column)
@@ -727,7 +728,7 @@ def main(args: argparse.Namespace) -> None:
         trait, presence_lookup, list(hits[args.og_column].unique())
     )
     dating_data = calculate_dating_summary(args, tree_path, trait)
-    out_df = build_verified_candidates_df(
+    return build_verified_candidates_df(
         hits=hits,
         args=args,
         trait=trait,
@@ -740,9 +741,19 @@ def main(args: argparse.Namespace) -> None:
         dating_data=dating_data,
     )
 
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    out_df.to_csv(args.out, index=False)
-    print(f"wrote {len(out_df)} rows to {args.out}")
+
+def write_verified_candidates(out_df: pd.DataFrame, output: str | Path) -> Path:
+    """Write verified candidates to CSV and return the output path."""
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(out_path, index=False)
+    return out_path
+
+
+def main(args: argparse.Namespace) -> None:
+    out_df = prepare_verified_candidates(args)
+    out_path = write_verified_candidates(out_df, args.out)
+    print(f"wrote {len(out_df)} rows to {out_path}")
 
 
 def build_parser() -> argparse.ArgumentParser:
