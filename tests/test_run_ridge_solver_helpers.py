@@ -8,12 +8,17 @@ import pandas as pd
 import pytest
 
 from scripts.run_ridge_solver import (
+    build_solver_meta,
     _find_resume_checkpoint,
     _resolve_checkpoint_path,
     _use_pc_fallback,
     load_prep_bundle,
+    slice_family_chunk,
+    solver_input_paths,
+    tree_paths_from_args,
     validate_prep_bundle,
     write_checkpoint,
+    write_solver_outputs,
 )
 
 
@@ -111,3 +116,87 @@ def test_write_checkpoint_replaces_atomically_and_cleans_temp(tmp_path: Path):
     second = pd.read_csv(checkpoint)
     assert second["orthogroup_id"].tolist() == ["OG2"]
     assert not list(checkpoint.parent.glob(".*.tmp-*"))
+
+
+def test_slice_family_chunk_handles_full_and_empty_chunks():
+    family_ids = ["OG1", "OG2", "OG3", "OG4", "OG5"]
+    counts = np.arange(10).reshape(5, 2)
+
+    ids, chunk, start, end = slice_family_chunk(family_ids, counts, 1, 3)
+    assert ids == ["OG3", "OG4"]
+    assert start == 2
+    assert end == 4
+    np.testing.assert_array_equal(chunk, counts[2:4])
+
+    ids, chunk, start, end = slice_family_chunk(family_ids, counts, 9, 3)
+    assert ids == []
+    assert start == 18
+    assert end == 5
+    assert chunk.shape == (0, 2)
+
+    ids, chunk, start, end = slice_family_chunk(family_ids, counts, 0, 1)
+    assert ids == family_ids
+    assert start == 0
+    assert end == len(family_ids)
+    np.testing.assert_array_equal(chunk, counts)
+
+
+def test_tree_paths_from_args_reads_list_and_glob(tmp_path: Path):
+    first = tmp_path / "OG1_tree.txt"
+    second = tmp_path / "OG2_tree.txt"
+    first.write_text("(A,B);\n", encoding="utf-8")
+    second.write_text("(A,C);\n", encoding="utf-8")
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{second}\n\n{first}\n", encoding="utf-8")
+
+    args = Namespace(gene_tree_list=str(tree_list), gene_tree_glob=None)
+    assert tree_paths_from_args(args) == [second, first]
+
+    args = Namespace(gene_tree_list=None, gene_tree_glob=str(tmp_path / "*_tree.txt"))
+    assert tree_paths_from_args(args) == [first, second]
+
+    args = Namespace(gene_tree_list=None, gene_tree_glob=str(tmp_path / "missing*.txt"))
+    with pytest.raises(ValueError, match="No gene tree files"):
+        tree_paths_from_args(args)
+
+
+def test_write_solver_outputs_respects_format_and_creates_parent(tmp_path: Path):
+    df = pd.DataFrame({"orthogroup_id": ["OG1"], "z_score": [1.2]})
+    out_csv = tmp_path / "nested" / "stats.csv"
+
+    written = write_solver_outputs(df, out_csv, "csv")
+
+    assert written == [str(out_csv)]
+    assert pd.read_csv(out_csv)["orthogroup_id"].tolist() == ["OG1"]
+
+
+def test_build_solver_meta_and_input_paths():
+    args = Namespace(
+        prep_npz="prep.npz",
+        count_matrix="counts.tsv",
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        auto_rho=True,
+    )
+
+    meta = build_solver_meta([Path("OG1_tree.txt")], 4, args, rho=0.3)
+
+    assert meta == {
+        "gene_trees": 1,
+        "families_matrix": 4,
+        "ridge_lambda": 0.5,
+        "neff_threshold": 12.0,
+        "rho_blend": 0.3,
+        "auto_rho": True,
+    }
+    assert solver_input_paths(args) == ["prep.npz", "counts.tsv"]
+
+    args.count_matrix = None
+    args.gene_tree_list = "trees.txt"
+    assert solver_input_paths(args) == ["prep.npz", "trees.txt"]
+
+    args.gene_tree_list = None
+    args.gene_tree_glob = "*_tree.txt"
+    assert solver_input_paths(args) == ["prep.npz", "*_tree.txt"]

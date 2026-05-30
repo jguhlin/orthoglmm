@@ -95,6 +95,77 @@ def write_checkpoint(rows: list[dict], checkpoint_path: Path) -> None:
             tmp_path.unlink()
 
 
+def slice_family_chunk(
+    family_ids: list[str], counts: np.ndarray, chunk_index: int, n_chunks: int
+) -> tuple[list[str], np.ndarray, int, int]:
+    """Return the family/count slice assigned to a chunk."""
+
+    n_families = len(family_ids)
+    if n_chunks <= 1:
+        return family_ids, counts, 0, n_families
+    chunk_size = (n_families + n_chunks - 1) // n_chunks
+    start = chunk_index * chunk_size
+    end = min(start + chunk_size, n_families)
+    return family_ids[start:end], counts[start:end], start, end
+
+
+def tree_paths_from_args(args: argparse.Namespace) -> list[Path]:
+    """Resolve gene tree paths from --gene-tree-list or --gene-tree-glob."""
+
+    if args.gene_tree_list:
+        with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
+            entries = [line.strip() for line in fh if line.strip()]
+        tree_paths = [Path(entry) for entry in entries]
+    else:
+        tree_paths = sorted([Path(p) for p in glob.glob(args.gene_tree_glob)])
+    if not tree_paths:
+        raise ValueError(
+            "No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs."
+        )
+    return tree_paths
+
+
+def write_solver_outputs(df: pd.DataFrame, out_csv: Path, out_format: str) -> list[str]:
+    """Write solver results in the requested format and return output paths."""
+
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    if out_format in ("csv", "both"):
+        df.to_csv(out_csv, index=False)
+        written.append(str(out_csv))
+    if out_format in ("parquet", "both"):
+        pq_path = (
+            out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
+        )
+        df.to_parquet(pq_path, index=False)
+        written.append(str(pq_path))
+    return written
+
+
+def build_solver_meta(
+    tree_paths: list[Path], n_families: int, args: argparse.Namespace, rho: float
+) -> dict:
+    return {
+        "gene_trees": len(tree_paths),
+        "families_matrix": int(n_families),
+        "ridge_lambda": args.ridge_lambda,
+        "neff_threshold": args.neff_threshold,
+        "rho_blend": rho,
+        "auto_rho": args.auto_rho,
+    }
+
+
+def solver_input_paths(args: argparse.Namespace) -> list[str | Path]:
+    input_paths: list[str | Path] = [args.prep_npz]
+    if args.count_matrix:
+        input_paths.append(args.count_matrix)
+    elif args.gene_tree_list:
+        input_paths.append(args.gene_tree_list)
+    else:
+        input_paths.append(args.gene_tree_glob)
+    return input_paths
+
+
 def _solve_for_predictors(
     *,
     orthogroup_id: str,
@@ -255,11 +326,9 @@ def main(args: argparse.Namespace) -> None:
         n_families = len(family_ids)
         # Chunking for parallel SLURM array jobs
         if args.n_chunks > 1:
-            chunk_size = (n_families + args.n_chunks - 1) // args.n_chunks
-            start = args.chunk_index * chunk_size
-            end = min(start + chunk_size, n_families)
-            family_ids = family_ids[start:end]
-            counts = counts[start:end]
+            family_ids, counts, start, end = slice_family_chunk(
+                family_ids, counts, args.chunk_index, args.n_chunks
+            )
             print(
                 f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: OGs {start}–{end-1} ({len(family_ids)} total)",
                 flush=False,
@@ -345,16 +414,7 @@ def main(args: argparse.Namespace) -> None:
         _log_q.put(None)
         _log_thread.join(timeout=10)
     else:
-        if args.gene_tree_list:
-            with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
-                entries = [line.strip() for line in fh if line.strip()]
-            tree_paths = [Path(entry) for entry in entries]
-        else:
-            tree_paths = sorted([Path(p) for p in glob.glob(args.gene_tree_glob)])
-        if not tree_paths:
-            raise ValueError(
-                "No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs."
-            )
+        tree_paths = tree_paths_from_args(args)
         for p in tree_paths:
             all_rows.extend(
                 run_on_tree(
@@ -368,36 +428,11 @@ def main(args: argparse.Namespace) -> None:
             )
 
     out_csv = Path(args.out_csv)
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-
     df = pd.DataFrame(all_rows)
-    fmt = args.out_format
-    written = []
-    if fmt in ("csv", "both"):
-        df.to_csv(out_csv, index=False)
-        written.append(str(out_csv))
-    if fmt in ("parquet", "both"):
-        pq_path = (
-            out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
-        )
-        df.to_parquet(pq_path, index=False)
-        written.append(str(pq_path))
-    meta = {
-        "gene_trees": len(tree_paths),
-        "families_matrix": int(n_families),
-        "ridge_lambda": args.ridge_lambda,
-        "neff_threshold": args.neff_threshold,
-        "rho_blend": rho,
-        "auto_rho": args.auto_rho,
-    }
+    written = write_solver_outputs(df, out_csv, args.out_format)
+    meta = build_solver_meta(tree_paths, n_families, args, rho)
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
-    input_paths = [args.prep_npz]
-    if args.count_matrix:
-        input_paths.append(args.count_matrix)
-    elif args.gene_tree_list:
-        input_paths.append(args.gene_tree_list)
-    else:
-        input_paths.append(args.gene_tree_glob)
+    input_paths = solver_input_paths(args)
     output_paths = written + [args.out_meta]
     if args.checkpoint_every > 0:
         ckpt = _resolve_checkpoint_path(args)
