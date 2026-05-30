@@ -1177,6 +1177,46 @@ def _write_calibration_artifacts(
     return paths, cal_payload, parquet_map
 
 
+def _calibration_provenance_outputs(paths: dict[str, Path | str]) -> list[Path | str]:
+    """Return calibration artifacts that should be recorded in provenance."""
+    return [
+        paths["genome_wide"],
+        paths["top_candidates"],
+        paths["calibrator"],
+        paths["null_archive"],
+    ]
+
+
+def _solver_fit_provenance_outputs(out_null: Path) -> list[Path | str]:
+    """Return solver-null fit artifacts that should be recorded in provenance."""
+    return [out_null, str(out_null) + ".json"]
+
+
+def _finalize_calibration_results(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    df: pd.DataFrame,
+    mode_payload: dict[str, dict],
+    lambda_raw_map: dict[str, float],
+    lambda_cal_map: dict[str, float],
+    lam_hat: float,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Path | str]]:
+    """Attach diagnostics, compute FDR/top rows, and write calibration outputs."""
+    df = _add_calibration_diagnostics(df, mode_payload, lambda_raw_map, lambda_cal_map)
+    df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
+    top = rank_top_candidates(df, args.top_n)
+    paths, _, _ = _write_calibration_artifacts(
+        args=args,
+        prep=prep,
+        df=df,
+        top=top,
+        mode_payload=mode_payload,
+        lam_hat=lam_hat,
+    )
+    return df, top, paths
+
+
 def _solver_state(
     df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool
 ) -> dict:
@@ -2551,7 +2591,7 @@ def main(args: argparse.Namespace) -> None:
                 repo_root=repo_root,
                 argv=sys.argv,
                 inputs=_solver_fit_input_paths(args),
-                outputs=[out_null, str(out_null) + ".json"],
+                outputs=_solver_fit_provenance_outputs(out_null),
                 extra={"stage": "calibrate_fit", "solver_null_task": "fit"},
             )
             return
@@ -2580,17 +2620,13 @@ def main(args: argparse.Namespace) -> None:
             _parametric_calibration(df, prep, args)
         )
 
-    df = _add_calibration_diagnostics(df, mode_payload, lambda_raw_map, lambda_cal_map)
-    df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
-
-    top = rank_top_candidates(df, args.top_n)
-
-    paths, _, _ = _write_calibration_artifacts(
+    df, top, paths = _finalize_calibration_results(
         args=args,
         prep=prep,
         df=df,
-        top=top,
         mode_payload=mode_payload,
+        lambda_raw_map=lambda_raw_map,
+        lambda_cal_map=lambda_cal_map,
         lam_hat=lam_hat,
     )
     write_provenance(
@@ -2598,12 +2634,7 @@ def main(args: argparse.Namespace) -> None:
         repo_root=repo_root,
         argv=sys.argv,
         inputs=_calibration_input_paths(args),
-        outputs=[
-            paths["genome_wide"],
-            paths["top_candidates"],
-            paths["calibrator"],
-            paths["null_archive"],
-        ],
+        outputs=_calibration_provenance_outputs(paths),
         extra={
             "stage": "calibrate",
             "calibration_backend": args.calibration_backend,

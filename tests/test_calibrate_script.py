@@ -44,6 +44,114 @@ _solver_null_tasks = _MODULE._solver_null_tasks
 _solver_null_task_count = _MODULE._solver_null_task_count
 
 
+def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
+    tmp_path: Path,
+):
+    args = Namespace(
+        out_prefix=str(tmp_path / "cal"),
+        top_n=1,
+        calibration_backend="parametric",
+        rho_blend=0.2,
+        auto_rho=False,
+        n_null=5,
+        null_batch_size=2,
+        null_mode="iid",
+    )
+    prep = {"phenotype": np.array([1.0, 0.0]), "n_eff": 2.0}
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2"],
+            "test_mode": ["presence_absence", "presence_absence"],
+            "wald_p": [0.2, 0.01],
+            "p_val_calibrated": [0.2, 0.01],
+            "z_score": [1.0, 3.0],
+        }
+    )
+    mode_payload = {
+        "presence_absence": {"mode": "empirical"},
+        "_meta": {"n_null": 5, "null_batch_size": 2, "null_modes": ["iid"]},
+        "_parquet": {},
+    }
+
+    out_df, top, paths = _MODULE._finalize_calibration_results(
+        args=args,
+        prep=prep,
+        df=df,
+        mode_payload=mode_payload,
+        lambda_raw_map={"presence_absence": 1.2},
+        lambda_cal_map={"presence_absence": 0.8},
+        lam_hat=0.1,
+    )
+
+    assert out_df["fdr"].tolist() == [0.2, 0.02]
+    assert top["orthogroup_id"].tolist() == ["OG2"]
+    assert Path(paths["genome_wide"]).exists()
+    assert Path(paths["top_candidates"]).exists()
+    assert Path(paths["calibrator"]).exists()
+    assert Path(paths["null_archive"]).exists()
+    assert _MODULE._calibration_provenance_outputs(paths) == [
+        paths["genome_wide"],
+        paths["top_candidates"],
+        paths["calibrator"],
+        paths["null_archive"],
+    ]
+    out_null = tmp_path / "null_shard.parquet"
+    assert _MODULE._solver_fit_provenance_outputs(out_null) == [
+        out_null,
+        str(out_null) + ".json",
+    ]
+
+
+def test_parametric_null_plan_and_stats_edge_paths():
+    with pytest.raises(ValueError, match="Number of null draws"):
+        _MODULE._build_plan(["pagel", "iid"], total_draws=0, batch=10, seed=1)
+
+    plan, mode_counts = _MODULE._build_plan(
+        ["iid", "clade"], total_draws=5, batch=2, seed=11
+    )
+    assert mode_counts == {"iid": 3, "clade": 2}
+    assert [entry["size"] for entry in plan] == [2, 1, 2]
+
+    ctx = {
+        "n_species": 3,
+        "block_map": np.array([0, 1, 0], dtype=int),
+        "n_blocks": 2,
+        "clade_noise": 0.0,
+    }
+    stats = _MODULE._compute_null_stats(plan, ctx)
+    assert set(stats) == {"iid", "clade"}
+    assert stats["iid"]["count"] == 9
+    assert stats["clade"]["count"] == 6
+    assert stats["iid"]["std"] > 0
+    assert stats["clade"]["std"] > 0
+
+    with pytest.raises(ValueError, match="Unsupported null mode"):
+        _MODULE._generate_chunk(
+            {"mode": "unsupported", "size": 1, "np_seed": 1},
+            {"n_species": 2},
+        )
+
+
+def test_path_expansion_and_solver_null_chunk_helpers(tmp_path: Path):
+    first = tmp_path / "a.csv"
+    second = tmp_path / "b.csv"
+    first.write_text("x\n1\n")
+    second.write_text("x\n2\n")
+
+    expanded = _MODULE._expand_paths(
+        [str(tmp_path / "*.csv"), str(first), str(tmp_path / "missing.csv")]
+    )
+    assert expanded == [first, second]
+
+    assert _MODULE._solver_null_chunk_task_count(10, 3, 0) == 4
+    assert _MODULE._solver_null_chunk_task_count(10, 3, 2) == 3
+    assert _MODULE._solver_null_chunk_task_count(2, 5, 3) == 0
+    assert _MODULE._task_belongs_to_solver_null_chunk(8, 3, 2) is True
+    assert _MODULE._task_belongs_to_solver_null_chunk(8, 3, 1) is False
+    with pytest.raises(ValueError, match="chunk-index"):
+        _MODULE._validate_solver_null_chunk(3, 3)
+
+
 def test_collect_solver_null_pools_global_records_errors_without_swallowing():
     tasks = [
         {
