@@ -65,6 +65,35 @@ def _summarize_uniform_pvalues(
     }
 
 
+def _evaluate_null_columns(df: pd.DataFrame, requested: Iterable[str]) -> list[str]:
+    """Return requested p-value columns plus legacy isotonic columns if present."""
+
+    cols = list(requested)
+    for col in ("presence_iso", "copynumber_iso"):
+        if col in df.columns and col not in cols:
+            cols.append(col)
+    return cols
+
+
+def _format_uniform_summary(res: dict) -> str:
+    return (
+        f"- {res['name']}: n={res['n']}, KS D={res['ks_D']:.3f}, p={res['ks_p']:.3g}; "
+        f"chi2={res['chi2']:.2f}, p={res['chi2_p']:.3g}; "
+        f"≤0.01={res['frac_le_0.01']:.3f}, ≤0.05={res['frac_le_0.05']:.3f}, ≤0.10={res['frac_le_0.10']:.3f}; "
+        f"q10/50/90={res['q10']:.3f}/{res['q50']:.3f}/{res['q90']:.3f}"
+    )
+
+
+def _summarize_bayes_column(name: str, values: np.ndarray) -> dict[str, object]:
+    x = np.asarray(values, dtype=float)
+    x = x[np.isfinite(x)]
+    return {
+        "name": name,
+        "n": int(x.size),
+        "frac_le_0.05": float((x <= 0.05).mean()) if x.size else float("nan"),
+    }
+
+
 def cmd_evaluate_null(args: argparse.Namespace) -> None:
     summary_path = Path(args.summary)
     if summary_path.is_dir():
@@ -73,31 +102,23 @@ def cmd_evaluate_null(args: argparse.Namespace) -> None:
         raise SystemExit(f"Summary CSV not found: {summary_path}")
 
     df = pd.read_csv(summary_path)
-    extra_cols = []
-    for c in ("presence_iso", "copynumber_iso"):
-        if c in df.columns and c not in args.columns:
-            extra_cols.append(c)
 
     print("Calibration summary (Uniform(0,1) checks):")
-    for col in list(args.columns) + extra_cols:
+    for col in _evaluate_null_columns(df, args.columns):
         if col not in df.columns:
             print(f"- {col}: [missing column]")
             continue
         res = _summarize_uniform_pvalues(
             col, df[col].dropna().to_numpy(), bins=args.bins, alpha=args.alpha
         )
-        print(
-            f"- {res['name']}: n={res['n']}, KS D={res['ks_D']:.3f}, p={res['ks_p']:.3g}; "
-            f"chi2={res['chi2']:.2f}, p={res['chi2_p']:.3g}; "
-            f"≤0.01={res['frac_le_0.01']:.3f}, ≤0.05={res['frac_le_0.05']:.3f}, ≤0.10={res['frac_le_0.10']:.3f}; "
-            f"q10/50/90={res['q10']:.3f}/{res['q50']:.3f}/{res['q90']:.3f}"
-        )
+        print(_format_uniform_summary(res))
 
     for bayes_col in ("presence_bayes", "copynumber_bayes"):
         if bayes_col in df.columns:
-            x = df[bayes_col].dropna().to_numpy()
-            frac05 = float((x <= 0.05).mean()) if x.size else float("nan")
-            print(f"- {bayes_col}: n={x.size}, frac ≤0.05 = {frac05:.3f}")
+            res = _summarize_bayes_column(bayes_col, df[bayes_col].dropna().to_numpy())
+            print(
+                f"- {res['name']}: n={res['n']}, frac ≤0.05 = {res['frac_le_0.05']:.3f}"
+            )
 
 
 def cmd_build_calibrator(args: argparse.Namespace) -> None:
