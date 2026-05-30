@@ -361,6 +361,94 @@ def test_build_calibrator_and_null_archive_payloads_for_backends():
     assert solver_archive["solver_null_scheme"] == "fixed_trait_clade"
 
 
+def test_auto_rho_validation_and_output_artifact_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    args = Namespace(
+        auto_rho=True,
+        solver_meta=str(tmp_path / "solver_meta.json"),
+        rho_blend=0.0,
+        neff_threshold=12.0,
+    )
+    Path(args.solver_meta).write_text(json.dumps({"rho_blend": 0.35}))
+    _MODULE._apply_auto_rho(args, {"phylo_cov": np.eye(3)})
+    assert args.rho_blend == 0.35
+    assert "read rho=0.3500" in capsys.readouterr().out
+
+    args.solver_meta = str(tmp_path / "missing.json")
+    monkeypatch.setattr(_MODULE, "find_optimal_rho", lambda *a, **k: 0.97)
+    _MODULE._apply_auto_rho(args, {"phylo_cov": np.eye(3)})
+    assert args.rho_blend == 1.0
+
+    args.auto_rho = False
+    args.rho_blend = 0.12
+    _MODULE._apply_auto_rho(args, {"phylo_cov": np.eye(3)})
+    assert args.rho_blend == 0.12
+
+    valid = Namespace(
+        gene_tree_glob=None,
+        gene_tree_list=None,
+        count_matrix="counts.tsv",
+        solver_null_perms=1,
+    )
+    _MODULE._validate_solver_permutation_args(valid)
+    with pytest.raises(ValueError, match="requires --gene-tree"):
+        _MODULE._validate_solver_permutation_args(
+            Namespace(
+                gene_tree_glob=None,
+                gene_tree_list=None,
+                count_matrix=None,
+                solver_null_perms=1,
+            )
+        )
+    with pytest.raises(ValueError, match="must be > 0"):
+        _MODULE._validate_solver_permutation_args(
+            Namespace(
+                gene_tree_glob="*.nwk",
+                gene_tree_list=None,
+                count_matrix=None,
+                solver_null_perms=0,
+            )
+        )
+
+    out_prefix = str(tmp_path / "cal")
+    paths = _MODULE._calibration_output_paths(out_prefix)
+    assert paths["genome_wide"] == tmp_path / "cal_genome_wide_stats.csv"
+    assert paths["null_archive"] == out_prefix + "_null_z.npy"
+
+    artifact_args = Namespace(
+        out_prefix=out_prefix,
+        calibration_backend="parametric",
+        rho_blend=0.2,
+        auto_rho=False,
+        n_null=5,
+        null_batch_size=2,
+        null_mode="iid",
+    )
+    prep = {"phenotype": np.array([1.0, 0.0]), "n_eff": 2.0}
+    df = pd.DataFrame({"orthogroup_id": ["OG1"], "p_val_calibrated": [0.5]})
+    top = df.copy()
+    mode_payload = {
+        "presence_absence": {"mode": "empirical"},
+        "_meta": {"n_null": 5, "null_batch_size": 2, "null_modes": ["iid"]},
+        "_parquet": {"presence_absence": None},
+    }
+    paths, cal_payload, parquet_map = _MODULE._write_calibration_artifacts(
+        args=artifact_args,
+        prep=prep,
+        df=df,
+        top=top,
+        mode_payload=mode_payload,
+        lam_hat=0.1,
+    )
+    assert Path(paths["genome_wide"]).exists()
+    assert Path(paths["top_candidates"]).exists()
+    assert Path(paths["calibrator"]).exists()
+    assert Path(paths["null_archive"]).exists()
+    assert cal_payload["diagnostic_only"] is True
+    assert parquet_map == {"presence_absence": None}
+
+
 def test_parametric_null_mode_resolution_and_guard_helpers():
     args = Namespace(null_mode="mix", null_mix=" Pagel, iid ,clade ")
     assert _MODULE._resolve_parametric_null_modes(args) == ["pagel", "iid", "clade"]

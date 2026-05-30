@@ -1105,6 +1105,78 @@ def _null_archive_payload(
     }
 
 
+def _apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
+    """Resolve --auto-rho in place from solver metadata or phylogenetic covariance."""
+
+    if not args.auto_rho:
+        return
+    if args.solver_meta and Path(args.solver_meta).exists():
+        with open(args.solver_meta) as fh:
+            solver_meta = json.load(fh)
+        args.rho_blend = solver_meta["rho_blend"]
+        print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
+        return
+    rho_opt = find_optimal_rho(
+        np.asarray(prep["phylo_cov"], float), target_neff=args.neff_threshold
+    )
+    args.rho_blend = min(1.0, rho_opt + 0.05)
+    print(
+        f"Auto-rho: optimal={rho_opt:.4f}, using={args.rho_blend:.4f} (with +0.05 margin)"
+    )
+
+
+def _validate_solver_permutation_args(args: argparse.Namespace) -> None:
+    """Validate inputs required by solver-permutation calibration."""
+
+    if not (args.gene_tree_glob or args.gene_tree_list or args.count_matrix):
+        raise ValueError(
+            "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list or --count-matrix"
+        )
+    if args.solver_null_perms <= 0:
+        raise ValueError(
+            "--solver-null-perms must be > 0 for solver-permutation calibration"
+        )
+
+
+def _calibration_output_paths(out_prefix: str) -> dict[str, Path | str]:
+    """Return standard calibration artifact paths for an output prefix."""
+
+    return {
+        "genome_wide": Path(out_prefix + "_genome_wide_stats.csv"),
+        "top_candidates": Path(out_prefix + "_top_candidates.csv"),
+        "calibrator": Path(out_prefix + "_calibrator.json"),
+        "null_archive": out_prefix + "_null_z.npy",
+        "provenance": out_prefix + "_provenance.json",
+    }
+
+
+def _write_calibration_artifacts(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    df: pd.DataFrame,
+    top: pd.DataFrame,
+    mode_payload: dict[str, dict],
+    lam_hat: float,
+) -> tuple[dict[str, Path | str], dict[str, object], dict]:
+    """Write calibrated tables, calibrator JSON, and null archive."""
+
+    paths = _calibration_output_paths(args.out_prefix)
+    df.to_csv(paths["genome_wide"], index=False)
+    top.to_csv(paths["top_candidates"], index=False)
+    cal_payload, parquet_map = _build_calibrator_payload(
+        args=args, prep=prep, mode_payload=mode_payload, lam_hat=lam_hat
+    )
+    Path(paths["calibrator"]).write_text(json.dumps(cal_payload, indent=2))
+    np.save(
+        paths["null_archive"],
+        _null_archive_payload(
+            args=args, prep=prep, cal_payload=cal_payload, parquet_map=parquet_map
+        ),
+    )
+    return paths, cal_payload, parquet_map
+
+
 def _solver_state(
     df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool
 ) -> dict:
@@ -2468,31 +2540,10 @@ def main(args: argparse.Namespace) -> None:
     df = _ensure_test_mode_column(pd.read_csv(args.genome_wide))
     prep = _load_prep_bundle(args.prep_npz)
 
-    # Auto-rho: compute from prep phylo_cov or read from solver_meta.json
-    if args.auto_rho:
-        if args.solver_meta and Path(args.solver_meta).exists():
-            with open(args.solver_meta) as fh:
-                solver_meta = json.load(fh)
-            args.rho_blend = solver_meta["rho_blend"]
-            print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
-        else:
-            rho_opt = find_optimal_rho(
-                np.asarray(prep["phylo_cov"], float), target_neff=args.neff_threshold
-            )
-            args.rho_blend = min(1.0, rho_opt + 0.05)
-            print(
-                f"Auto-rho: optimal={rho_opt:.4f}, using={args.rho_blend:.4f} (with +0.05 margin)"
-            )
+    _apply_auto_rho(args, prep)
 
     if args.calibration_backend == "solver_permutation":
-        if not (args.gene_tree_glob or args.gene_tree_list or args.count_matrix):
-            raise ValueError(
-                "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list or --count-matrix"
-            )
-        if args.solver_null_perms <= 0:
-            raise ValueError(
-                "--solver-null-perms must be > 0 for solver-permutation calibration"
-            )
+        _validate_solver_permutation_args(args)
         if args.solver_null_task == "fit":
             out_null = _write_solver_null_fit(df, prep, args)
             write_provenance(
@@ -2534,35 +2585,32 @@ def main(args: argparse.Namespace) -> None:
 
     top = rank_top_candidates(df, args.top_n)
 
-    out_gw = Path(args.out_prefix + "_genome_wide_stats.csv")
-    out_top = Path(args.out_prefix + "_top_candidates.csv")
-    out_cal = Path(args.out_prefix + "_calibrator.json")
-    df.to_csv(out_gw, index=False)
-    top.to_csv(out_top, index=False)
-
-    cal_payload, parquet_map = _build_calibrator_payload(
-        args=args, prep=prep, mode_payload=mode_payload, lam_hat=lam_hat
-    )
-    out_cal.write_text(json.dumps(cal_payload, indent=2))
-    np.save(
-        args.out_prefix + "_null_z.npy",
-        _null_archive_payload(
-            args=args, prep=prep, cal_payload=cal_payload, parquet_map=parquet_map
-        ),
+    paths, _, _ = _write_calibration_artifacts(
+        args=args,
+        prep=prep,
+        df=df,
+        top=top,
+        mode_payload=mode_payload,
+        lam_hat=lam_hat,
     )
     write_provenance(
-        args.out_prefix + "_provenance.json",
+        paths["provenance"],
         repo_root=repo_root,
         argv=sys.argv,
         inputs=_calibration_input_paths(args),
-        outputs=[out_gw, out_top, out_cal, args.out_prefix + "_null_z.npy"],
+        outputs=[
+            paths["genome_wide"],
+            paths["top_candidates"],
+            paths["calibrator"],
+            paths["null_archive"],
+        ],
         extra={
             "stage": "calibrate",
             "calibration_backend": args.calibration_backend,
             "solver_null_task": args.solver_null_task,
         },
     )
-    print(f"Wrote {out_gw} and {out_top}")
+    print(f"Wrote {paths['genome_wide']} and {paths['top_candidates']}")
 
 
 def build_parser() -> argparse.ArgumentParser:
