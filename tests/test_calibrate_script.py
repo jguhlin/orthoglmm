@@ -161,6 +161,141 @@ def test_selected_predictor_fingerprint_changes_when_values_change():
     assert original_hash != changed_hash
 
 
+def test_calibration_output_helpers_normalize_modes_and_inputs():
+    no_mode = pd.DataFrame({"orthogroup_id": ["OG1"]})
+    from_test = pd.DataFrame({"orthogroup_id": ["OG2"], "test": ["copy_number"]})
+
+    assert _MODULE._ensure_test_mode_column(no_mode)["test_mode"].tolist() == [
+        "presence_absence"
+    ]
+    assert _MODULE._ensure_test_mode_column(from_test)["test_mode"].tolist() == [
+        "copy_number"
+    ]
+
+    args = Namespace(
+        genome_wide="gw.csv",
+        prep_npz="prep.npz",
+        count_matrix=None,
+        gene_tree_list=None,
+        gene_tree_glob="trees/*.nwk",
+        solver_null_input=["null0.csv", "null1.csv"],
+    )
+    assert _MODULE._calibration_input_paths(args) == [
+        "gw.csv",
+        "prep.npz",
+        "trees/*.nwk",
+        "null0.csv",
+        "null1.csv",
+    ]
+
+    args.count_matrix = "counts.tsv"
+    assert _MODULE._solver_fit_input_paths(args) == [
+        "gw.csv",
+        "prep.npz",
+        "counts.tsv",
+    ]
+
+
+def test_add_calibration_diagnostics_adds_qc_columns_and_payload_metrics():
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG3"],
+            "test_mode": ["presence_absence", "presence_absence", "copy_number"],
+            "wald_p": [0.2, 0.05, 0.4],
+            "p_val_calibrated": [0.3, 0.1, 0.5],
+            "z_score": [0.5, 2.0, -0.2],
+        }
+    )
+    mode_payload = {"presence_absence": {}, "copy_number": {}}
+
+    out = _MODULE._add_calibration_diagnostics(
+        df,
+        mode_payload,
+        {"presence_absence": 1.2, "copy_number": 0.8},
+        {"presence_absence": 1.0, "copy_number": 0.7},
+    )
+
+    for col in [
+        "p_value_raw",
+        "p_value_calibrated",
+        "lambda_gc_raw",
+        "lambda_gc_calibrated",
+        "ks_d_raw",
+        "ks_d_calibrated",
+        "lambda_gc_90_raw",
+        "lambda_gc_90_calibrated",
+    ]:
+        assert col in out.columns
+    assert out["p_value_raw"].tolist() == [0.2, 0.05, 0.4]
+    assert mode_payload["presence_absence"]["ks_n_raw"] == 2
+    assert np.isfinite(mode_payload["presence_absence"]["lambda_gc_90_calibrated"])
+
+
+def test_build_calibrator_and_null_archive_payloads_for_backends():
+    prep = {"phenotype": np.array([1.0, 0.0]), "n_eff": 2.0}
+    param_args = Namespace(
+        calibration_backend="parametric",
+        rho_blend=0.1,
+        auto_rho=False,
+        n_null=50,
+        null_batch_size=10,
+        null_mode="pagel",
+    )
+    mode_payload = {
+        "presence_absence": {"mode": "isotonic"},
+        "_meta": {"n_null": 40, "null_batch_size": 5, "null_modes": ["iid"]},
+        "_parquet": {"presence_absence": "nulls.parquet"},
+    }
+
+    cal_payload, parquet_map = _MODULE._build_calibrator_payload(
+        args=param_args, prep=prep, mode_payload=mode_payload, lam_hat=0.25
+    )
+    archive = _MODULE._null_archive_payload(
+        args=param_args, prep=prep, cal_payload=cal_payload, parquet_map=parquet_map
+    )
+
+    assert cal_payload["diagnostic_only"] is True
+    assert cal_payload["presence"] == {"mode": "isotonic"}
+    assert cal_payload["n_null"] == 40
+    assert archive["n_null"] == 50
+    assert archive["null_modes"] == ["iid"]
+    assert archive["parquet"] == {"presence_absence": "nulls.parquet"}
+
+    solver_args = Namespace(
+        calibration_backend="solver_permutation",
+        rho_blend=0.2,
+        auto_rho=True,
+        solver_null_ogs=3,
+        solver_null_perms=7,
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_binning="matched",
+        solver_presence_bins=4,
+        solver_copy_bins=5,
+        solver_reps_per_bin=2,
+        solver_representative_min_raw_p=0.1,
+        n_null=999,
+        null_batch_size=999,
+    )
+    solver_payload, solver_parquet = _MODULE._build_calibrator_payload(
+        args=solver_args,
+        prep=prep,
+        mode_payload={"copy_number": {"mode": "empirical"}},
+        lam_hat=0.5,
+    )
+    solver_archive = _MODULE._null_archive_payload(
+        args=solver_args,
+        prep=prep,
+        cal_payload=solver_payload,
+        parquet_map=solver_parquet,
+    )
+
+    assert solver_payload["diagnostic_only"] is False
+    assert solver_payload["copynumber"] == {"mode": "empirical"}
+    assert solver_payload["solver_null_perms"] == 7
+    assert solver_archive["n_null"] is None
+    assert solver_archive["solver_null_scheme"] == "fixed_trait_clade"
+
+
 def test_liability_threshold_nulls_preserve_binary_case_count():
     observed = np.array([1, 0, 0, 1, 0], dtype=float)
     sims = simulate_liability_threshold_nulls(

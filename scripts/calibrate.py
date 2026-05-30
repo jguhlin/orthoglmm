@@ -906,6 +906,205 @@ def _solver_settings_payload(
     }
 
 
+def _ensure_test_mode_column(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "test_mode" not in out.columns:
+        if "test" in out.columns:
+            out["test_mode"] = out["test"]
+        else:
+            out["test_mode"] = "presence_absence"
+    return out
+
+
+def _calibration_input_paths(args: argparse.Namespace) -> list[str | Path]:
+    input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
+    if getattr(args, "count_matrix", None):
+        input_paths.append(args.count_matrix)
+    elif getattr(args, "gene_tree_list", None):
+        input_paths.append(args.gene_tree_list)
+    elif getattr(args, "gene_tree_glob", None):
+        input_paths.append(args.gene_tree_glob)
+    input_paths.extend(getattr(args, "solver_null_input", None) or [])
+    return input_paths
+
+
+def _solver_fit_input_paths(args: argparse.Namespace) -> list[str | Path]:
+    input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
+    if args.count_matrix:
+        input_paths.append(args.count_matrix)
+    elif args.gene_tree_list:
+        input_paths.append(args.gene_tree_list)
+    else:
+        input_paths.append(args.gene_tree_glob)
+    return input_paths
+
+
+def _add_calibration_diagnostics(
+    df: pd.DataFrame,
+    mode_payload: dict[str, dict],
+    lambda_raw_map: dict[str, float],
+    lambda_cal_map: dict[str, float],
+) -> pd.DataFrame:
+    out = df.copy()
+    if "wald_p" in out.columns:
+        out["p_value_raw"] = out["wald_p"]
+    elif "p_value" in out.columns:
+        out["p_value_raw"] = out["p_value"]
+    else:
+        out["p_value_raw"] = np.nan
+    out["p_value_calibrated"] = out["p_val_calibrated"]
+    out["lambda_gc_raw"] = out["test_mode"].map(lambda_raw_map)
+    out["lambda_gc_calibrated"] = out["test_mode"].map(lambda_cal_map)
+
+    ks_raw_map: dict[str, dict[str, float | int]] = {}
+    ks_cal_map: dict[str, dict[str, float | int]] = {}
+    lambda90_raw_map: dict[str, float] = {}
+    lambda90_cal_map: dict[str, float] = {}
+    for mode_name, sub in out.groupby("test_mode"):
+        raw_stats = uniform_ks(sub["p_value_raw"])
+        cal_stats = uniform_ks(sub["p_value_calibrated"])
+        if "z_score" in sub.columns:
+            lambda90_raw = lambda_gc_tail90_from_chi2(
+                sub["z_score"].to_numpy(dtype=float) ** 2
+            )
+        else:
+            lambda90_raw = lambda_gc_tail90_from_p(sub["p_value_raw"])
+        lambda90_cal = lambda_gc_tail90_from_p(sub["p_value_calibrated"])
+
+        ks_raw_map[mode_name] = raw_stats
+        ks_cal_map[mode_name] = cal_stats
+        lambda90_raw_map[mode_name] = lambda90_raw
+        lambda90_cal_map[mode_name] = lambda90_cal
+
+        payload = mode_payload.get(mode_name)
+        if payload is not None:
+            payload["ks_d_raw"] = raw_stats["ks_d"]
+            payload["ks_p_raw"] = raw_stats["ks_p"]
+            payload["ks_n_raw"] = raw_stats["ks_n"]
+            payload["ks_d_calibrated"] = cal_stats["ks_d"]
+            payload["ks_p_calibrated"] = cal_stats["ks_p"]
+            payload["ks_n_calibrated"] = cal_stats["ks_n"]
+            payload["lambda_gc_90_raw"] = lambda90_raw
+            payload["lambda_gc_90_calibrated"] = lambda90_cal
+
+    out["ks_d_raw"] = out["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_d", np.nan)
+    )
+    out["ks_p_raw"] = out["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_p", np.nan)
+    )
+    out["ks_n_raw"] = out["test_mode"].map(
+        lambda mode: ks_raw_map.get(mode, {}).get("ks_n", 0)
+    )
+    out["ks_d_calibrated"] = out["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_d", np.nan)
+    )
+    out["ks_p_calibrated"] = out["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_p", np.nan)
+    )
+    out["ks_n_calibrated"] = out["test_mode"].map(
+        lambda mode: ks_cal_map.get(mode, {}).get("ks_n", 0)
+    )
+    out["lambda_gc_90_raw"] = out["test_mode"].map(lambda90_raw_map)
+    out["lambda_gc_90_calibrated"] = out["test_mode"].map(lambda90_cal_map)
+    return out
+
+
+def _build_calibrator_payload(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    mode_payload: dict[str, dict],
+    lam_hat: float,
+) -> tuple[dict[str, object], dict]:
+    cal_payload: dict[str, object] = {
+        "stat": "z_beta",
+        "calibration_backend": args.calibration_backend,
+        "diagnostic_only": bool(args.calibration_backend == "parametric"),
+        "lambda_hat": lam_hat,
+        "n_eff": float(prep.get("n_eff", np.nan)),
+        "rho_blend": args.rho_blend,
+        "auto_rho": args.auto_rho,
+        "modes": {k: v for k, v in mode_payload.items() if not k.startswith("_")},
+    }
+    if args.calibration_backend == "parametric":
+        meta = mode_payload.get("_meta", {})
+        cal_payload["n_null"] = meta.get("n_null", args.n_null)
+        cal_payload["null_batch_size"] = meta.get(
+            "null_batch_size", args.null_batch_size
+        )
+        cal_payload["null_modes"] = meta.get("null_modes", [args.null_mode])
+        parquet_map = mode_payload.get("_parquet", {})
+    else:
+        cal_payload["solver_null_ogs"] = args.solver_null_ogs
+        cal_payload["solver_null_perms"] = args.solver_null_perms
+        cal_payload["solver_null_scheme"] = args.solver_null_scheme
+        cal_payload["solver_null_binning"] = args.solver_null_binning
+        cal_payload["solver_presence_bins"] = args.solver_presence_bins
+        cal_payload["solver_copy_bins"] = args.solver_copy_bins
+        cal_payload["solver_reps_per_bin"] = args.solver_reps_per_bin
+        cal_payload["solver_representative_min_raw_p"] = (
+            args.solver_representative_min_raw_p
+        )
+        parquet_map = {}
+
+    alias_map = {
+        "presence": "presence",
+        "presence_absence": "presence",
+        "copy": "copynumber",
+        "copynumber": "copynumber",
+        "copy_number": "copynumber",
+    }
+    for key, payload in mode_payload.items():
+        alias = alias_map.get(key)
+        if alias:
+            cal_payload[alias] = payload
+    return cal_payload, parquet_map
+
+
+def _null_archive_payload(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    cal_payload: dict[str, object],
+    parquet_map: dict,
+) -> dict[str, object]:
+    return {
+        "calibration_backend": args.calibration_backend,
+        "n_null": args.n_null if args.calibration_backend == "parametric" else None,
+        "n_species": len(prep["phenotype"]),
+        "batch_size": (
+            args.null_batch_size if args.calibration_backend == "parametric" else None
+        ),
+        "null_modes": (
+            cal_payload.get("null_modes")
+            if args.calibration_backend == "parametric"
+            else None
+        ),
+        "solver_null_ogs": (
+            args.solver_null_ogs
+            if args.calibration_backend == "solver_permutation"
+            else None
+        ),
+        "solver_null_perms": (
+            args.solver_null_perms
+            if args.calibration_backend == "solver_permutation"
+            else None
+        ),
+        "solver_null_scheme": (
+            args.solver_null_scheme
+            if args.calibration_backend == "solver_permutation"
+            else None
+        ),
+        "solver_null_binning": (
+            args.solver_null_binning
+            if args.calibration_backend == "solver_permutation"
+            else None
+        ),
+        "parquet": parquet_map,
+    }
+
+
 def _solver_state(
     df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool
 ) -> dict:
@@ -2074,12 +2273,7 @@ def _parametric_calibration(
 
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    df = pd.read_csv(args.genome_wide)
-    if "test_mode" not in df.columns:
-        if "test" in df.columns:
-            df["test_mode"] = df["test"]
-        else:
-            df["test_mode"] = "presence_absence"
+    df = _ensure_test_mode_column(pd.read_csv(args.genome_wide))
     prep = _load_prep_bundle(args.prep_npz)
 
     # Auto-rho: compute from prep phylo_cov or read from solver_meta.json
@@ -2109,18 +2303,11 @@ def main(args: argparse.Namespace) -> None:
             )
         if args.solver_null_task == "fit":
             out_null = _write_solver_null_fit(df, prep, args)
-            input_paths = [args.genome_wide, args.prep_npz]
-            if args.count_matrix:
-                input_paths.append(args.count_matrix)
-            elif args.gene_tree_list:
-                input_paths.append(args.gene_tree_list)
-            else:
-                input_paths.append(args.gene_tree_glob)
             write_provenance(
                 Path(str(out_null) + ".provenance.json"),
                 repo_root=repo_root,
                 argv=sys.argv,
-                inputs=input_paths,
+                inputs=_solver_fit_input_paths(args),
                 outputs=[out_null, str(out_null) + ".json"],
                 extra={"stage": "calibrate_fit", "solver_null_task": "fit"},
             )
@@ -2150,68 +2337,7 @@ def main(args: argparse.Namespace) -> None:
             _parametric_calibration(df, prep, args)
         )
 
-    if "wald_p" in df.columns:
-        df["p_value_raw"] = df["wald_p"]
-    elif "p_value" in df.columns:
-        df["p_value_raw"] = df["p_value"]
-    else:
-        df["p_value_raw"] = np.nan
-    df["p_value_calibrated"] = df["p_val_calibrated"]
-    df["lambda_gc_raw"] = df["test_mode"].map(lambda_raw_map)
-    df["lambda_gc_calibrated"] = df["test_mode"].map(lambda_cal_map)
-
-    ks_raw_map: dict[str, dict[str, float | int]] = {}
-    ks_cal_map: dict[str, dict[str, float | int]] = {}
-    lambda90_raw_map: dict[str, float] = {}
-    lambda90_cal_map: dict[str, float] = {}
-    for mode_name, sub in df.groupby("test_mode"):
-        raw_stats = uniform_ks(sub["p_value_raw"])
-        cal_stats = uniform_ks(sub["p_value_calibrated"])
-        if "z_score" in sub.columns:
-            lambda90_raw = lambda_gc_tail90_from_chi2(
-                sub["z_score"].to_numpy(dtype=float) ** 2
-            )
-        else:
-            lambda90_raw = lambda_gc_tail90_from_p(sub["p_value_raw"])
-        lambda90_cal = lambda_gc_tail90_from_p(sub["p_value_calibrated"])
-
-        ks_raw_map[mode_name] = raw_stats
-        ks_cal_map[mode_name] = cal_stats
-        lambda90_raw_map[mode_name] = lambda90_raw
-        lambda90_cal_map[mode_name] = lambda90_cal
-
-        payload = mode_payload.get(mode_name)
-        if payload is not None:
-            payload["ks_d_raw"] = raw_stats["ks_d"]
-            payload["ks_p_raw"] = raw_stats["ks_p"]
-            payload["ks_n_raw"] = raw_stats["ks_n"]
-            payload["ks_d_calibrated"] = cal_stats["ks_d"]
-            payload["ks_p_calibrated"] = cal_stats["ks_p"]
-            payload["ks_n_calibrated"] = cal_stats["ks_n"]
-            payload["lambda_gc_90_raw"] = lambda90_raw
-            payload["lambda_gc_90_calibrated"] = lambda90_cal
-
-    df["ks_d_raw"] = df["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_d", np.nan)
-    )
-    df["ks_p_raw"] = df["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_p", np.nan)
-    )
-    df["ks_n_raw"] = df["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_n", 0)
-    )
-    df["ks_d_calibrated"] = df["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_d", np.nan)
-    )
-    df["ks_p_calibrated"] = df["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_p", np.nan)
-    )
-    df["ks_n_calibrated"] = df["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_n", 0)
-    )
-    df["lambda_gc_90_raw"] = df["test_mode"].map(lambda90_raw_map)
-    df["lambda_gc_90_calibrated"] = df["test_mode"].map(lambda90_cal_map)
-
+    df = _add_calibration_diagnostics(df, mode_payload, lambda_raw_map, lambda_cal_map)
     df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
 
     top = rank_top_candidates(df, args.top_n)
@@ -2222,101 +2348,21 @@ def main(args: argparse.Namespace) -> None:
     df.to_csv(out_gw, index=False)
     top.to_csv(out_top, index=False)
 
-    cal_payload = {
-        "stat": "z_beta",
-        "calibration_backend": args.calibration_backend,
-        "diagnostic_only": bool(args.calibration_backend == "parametric"),
-        "lambda_hat": lam_hat,
-        "n_eff": float(prep.get("n_eff", np.nan)),
-        "rho_blend": args.rho_blend,
-        "auto_rho": args.auto_rho,
-        "modes": {k: v for k, v in mode_payload.items() if not k.startswith("_")},
-    }
-    if args.calibration_backend == "parametric":
-        meta = mode_payload.get("_meta", {})
-        cal_payload["n_null"] = meta.get("n_null", args.n_null)
-        cal_payload["null_batch_size"] = meta.get(
-            "null_batch_size", args.null_batch_size
-        )
-        cal_payload["null_modes"] = meta.get("null_modes", [args.null_mode])
-        parquet_map = mode_payload.get("_parquet", {})
-    else:
-        cal_payload["solver_null_ogs"] = args.solver_null_ogs
-        cal_payload["solver_null_perms"] = args.solver_null_perms
-        cal_payload["solver_null_scheme"] = args.solver_null_scheme
-        cal_payload["solver_null_binning"] = args.solver_null_binning
-        cal_payload["solver_presence_bins"] = args.solver_presence_bins
-        cal_payload["solver_copy_bins"] = args.solver_copy_bins
-        cal_payload["solver_reps_per_bin"] = args.solver_reps_per_bin
-        cal_payload["solver_representative_min_raw_p"] = (
-            args.solver_representative_min_raw_p
-        )
-        parquet_map = {}
-    alias_map = {
-        "presence": "presence",
-        "presence_absence": "presence",
-        "copy": "copynumber",
-        "copynumber": "copynumber",
-        "copy_number": "copynumber",
-    }
-    for key, payload in mode_payload.items():
-        alias = alias_map.get(key)
-        if alias:
-            cal_payload[alias] = payload
-
+    cal_payload, parquet_map = _build_calibrator_payload(
+        args=args, prep=prep, mode_payload=mode_payload, lam_hat=lam_hat
+    )
     out_cal.write_text(json.dumps(cal_payload, indent=2))
     np.save(
         args.out_prefix + "_null_z.npy",
-        {
-            "calibration_backend": args.calibration_backend,
-            "n_null": args.n_null if args.calibration_backend == "parametric" else None,
-            "n_species": len(prep["phenotype"]),
-            "batch_size": (
-                args.null_batch_size
-                if args.calibration_backend == "parametric"
-                else None
-            ),
-            "null_modes": (
-                cal_payload.get("null_modes")
-                if args.calibration_backend == "parametric"
-                else None
-            ),
-            "solver_null_ogs": (
-                args.solver_null_ogs
-                if args.calibration_backend == "solver_permutation"
-                else None
-            ),
-            "solver_null_perms": (
-                args.solver_null_perms
-                if args.calibration_backend == "solver_permutation"
-                else None
-            ),
-            "solver_null_scheme": (
-                args.solver_null_scheme
-                if args.calibration_backend == "solver_permutation"
-                else None
-            ),
-            "solver_null_binning": (
-                args.solver_null_binning
-                if args.calibration_backend == "solver_permutation"
-                else None
-            ),
-            "parquet": parquet_map,
-        },
+        _null_archive_payload(
+            args=args, prep=prep, cal_payload=cal_payload, parquet_map=parquet_map
+        ),
     )
-    input_paths = [args.genome_wide, args.prep_npz]
-    if args.count_matrix:
-        input_paths.append(args.count_matrix)
-    elif args.gene_tree_list:
-        input_paths.append(args.gene_tree_list)
-    elif args.gene_tree_glob:
-        input_paths.append(args.gene_tree_glob)
-    input_paths.extend(args.solver_null_input or [])
     write_provenance(
         args.out_prefix + "_provenance.json",
         repo_root=repo_root,
         argv=sys.argv,
-        inputs=input_paths,
+        inputs=_calibration_input_paths(args),
         outputs=[out_gw, out_top, out_cal, args.out_prefix + "_null_z.npy"],
         extra={
             "stage": "calibrate",
