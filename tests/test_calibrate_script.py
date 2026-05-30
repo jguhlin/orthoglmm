@@ -845,6 +845,179 @@ def test_load_solver_null_pools_validates_shards(tmp_path: Path):
         _MODULE._load_solver_null_pools([], "abc")
 
 
+def test_solver_pool_apply_helpers_global_payload_and_columns():
+    df = pd.DataFrame({"orthogroup_id": ["OG1"], "test_mode": ["presence_absence"]})
+    state = {
+        "resolved_scheme": "liability",
+        "resolved_binning": "global",
+        "selected_ogs": ["OG1", "OG2"],
+    }
+    initialized = _MODULE._init_solver_calibration_columns(df, state)
+
+    assert initialized["calibration_null_scheme"].tolist() == ["liability"]
+    assert initialized["calibration_null_binning"].tolist() == ["global"]
+    assert initialized["calibration_null_pool_size"].tolist() == [0]
+
+    args = Namespace(
+        solver_null_min_pool=1,
+        solver_null_scheme="phylo_matched",
+        solver_null_perms=5,
+    )
+    obs_z = np.array([0.2, 1.0], dtype=float)
+    p_cal, payload, lambda_raw, lambda_cal = _MODULE._calibrate_global_solver_pool(
+        obs_z,
+        np.array([-1.0, 0.0, 1.0], dtype=float),
+        args=args,
+        state=state,
+    )
+
+    assert np.all(np.isfinite(p_cal))
+    assert payload["solver_null_ogs"] == 2
+    assert payload["solver_null_scheme_resolved"] == "liability"
+    assert payload["solver_null_perms"] == 5
+    np.testing.assert_allclose(payload["lambda_gc"], lambda_raw, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        payload["lambda_gc_calibrated"], lambda_cal, rtol=0, atol=1e-12
+    )
+
+
+def test_binned_solver_pool_helpers_handle_bin_pool_fallback_and_unavailable():
+    sub = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG3"],
+            "z_score": [0.2, 1.0, 2.0],
+        }
+    )
+    mode_meta = {
+        "presence_absence": {
+            "OG1": {"bin": "b1"},
+            "OG2": {"bin": "b2"},
+        }
+    }
+    bin_pools = {"presence_absence": {"b1": [0.0, 0.5], "b2": [1.5]}}
+
+    (
+        p_cal,
+        row_bins,
+        row_pool_sizes,
+        fallback_count,
+        unavailable_count,
+        global_pool,
+    ) = _MODULE._calibrate_binned_solver_rows(
+        sub,
+        mode_name="presence_absence",
+        mode_meta=mode_meta,
+        bin_pools=bin_pools,
+        min_pool=2,
+    )
+
+    assert row_bins == [
+        "presence_absence:b1",
+        "presence_absence:b2:global_fallback",
+        "unavailable",
+    ]
+    assert row_pool_sizes == [2, 3, 0]
+    assert fallback_count == 1
+    assert unavailable_count == 1
+    assert global_pool.tolist() == [0.0, 0.5, 1.5]
+    assert np.isfinite(p_cal[0])
+    assert np.isfinite(p_cal[1])
+    assert np.isnan(p_cal[2])
+
+    args = Namespace(
+        solver_null_scheme="phylo_matched",
+        solver_null_perms=4,
+        solver_reps_per_bin=2,
+        solver_representative_min_raw_p=0.25,
+    )
+    state = {"resolved_scheme": "liability", "resolved_binning": "matched"}
+    payload = _MODULE._binned_solver_pool_payload(
+        args=args,
+        state=state,
+        mode_name="presence_absence",
+        selected_by_mode={"presence_absence": {"b1": ["OG1"], "b2": ["OG2"]}},
+        bin_payload={"presence_absence": {"edges": [0.0, 1.0]}},
+        bin_pools=bin_pools,
+        global_pool=global_pool,
+        fallback_count=fallback_count,
+        unavailable_count=unavailable_count,
+        lambda_gc=1.5,
+        lambda_gc_cal=0.9,
+    )
+
+    assert payload["mode"] == "solver_permutation_binned_empirical"
+    assert payload["solver_null_ogs"] == 2
+    assert payload["global_fallback_rows"] == 1
+    assert payload["unavailable_rows"] == 1
+    assert payload["bins"]["b1"]["representative_ogs"] == ["OG1"]
+    assert payload["bins"]["b2"]["null_pool_size"] == 1
+    assert payload["lambda_gc_calibrated"] == 0.9
+
+
+def test_apply_solver_pools_to_df_global_and_matched_paths():
+    args = Namespace(
+        solver_null_min_pool=1,
+        solver_null_scheme="phylo_matched",
+        solver_null_perms=3,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.0,
+    )
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2"],
+            "test_mode": ["presence_absence", "presence_absence"],
+            "z_score": [0.2, 1.0],
+        }
+    )
+    global_state = {
+        "resolved_scheme": "liability",
+        "resolved_binning": "global",
+        "selected_ogs": ["OG1"],
+        "lam_hat": 0.4,
+    }
+
+    out, payload, raw, cal, lam = _MODULE._apply_solver_pools_to_df(
+        df,
+        args,
+        global_state,
+        {"presence_absence": {"global": [0.0, 0.5, 1.5]}},
+    )
+
+    assert out["calibration_bin"].tolist() == ["global", "global"]
+    assert out["calibration_null_pool_size"].tolist() == [3, 3]
+    assert payload["presence_absence"]["solver_null_ogs"] == 1
+    assert set(raw) == {"presence_absence"}
+    assert set(cal) == {"presence_absence"}
+    assert lam == 0.4
+
+    matched_state = {
+        "resolved_scheme": "liability",
+        "resolved_binning": "matched",
+        "lam_hat": 0.7,
+        "mode_meta": {
+            "presence_absence": {
+                "OG1": {"bin": "b1"},
+                "OG2": {"bin": "b2"},
+            }
+        },
+        "bin_payload": {"presence_absence": {"edges": [0.0, 1.0]}},
+        "selected_by_mode": {"presence_absence": {"b1": ["OG1"]}},
+    }
+    out, payload, _raw, _cal, lam = _MODULE._apply_solver_pools_to_df(
+        df,
+        args,
+        matched_state,
+        {"presence_absence": {"b1": [0.0, 0.5], "b2": [1.5]}},
+    )
+
+    assert out["calibration_bin"].tolist() == [
+        "presence_absence:b1",
+        "presence_absence:b2",
+    ]
+    assert payload["presence_absence"]["solver_null_binning"] == "matched"
+    assert lam == 0.7
+
+
 def test_solver_settings_payload_hash_inputs_global_and_matched():
     predictor_map = {
         "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
