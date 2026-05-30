@@ -1881,6 +1881,103 @@ def _apply_solver_pools_to_df(
     return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(state["lam_hat"])
 
 
+def _resolve_parametric_null_modes(args: argparse.Namespace) -> list[str]:
+    """Resolve and validate diagnostic parametric null-mode sequence."""
+
+    allowed_modes = {"pagel", "iid", "clade"}
+
+    def _norm_mode(name: str) -> str:
+        return name.strip().lower()
+
+    if args.null_mode == "mix":
+        if not args.null_mix:
+            raise ValueError("--null-mix must be provided when --null-mode=mix")
+        mode_sequence = [_norm_mode(m) for m in args.null_mix.split(",") if m.strip()]
+    else:
+        mode_sequence = [_norm_mode(args.null_mode)]
+    if not mode_sequence:
+        raise ValueError("At least one null mode must be specified")
+    for mode in mode_sequence:
+        if mode not in allowed_modes:
+            raise ValueError(
+                f"Unsupported null mode '{mode}'. Choose from {sorted(allowed_modes)}"
+            )
+    return mode_sequence
+
+
+def _parametric_clade_block_map(
+    *,
+    args: argparse.Namespace,
+    species_list: list[str] | None,
+    n_species: int,
+    mode_sequence: list[str],
+) -> tuple[np.ndarray | None, int]:
+    """Build per-species clade block ids for clade-mode parametric nulls."""
+
+    if "clade" not in mode_sequence:
+        return None, 0
+    if species_list is None or not species_list:
+        raise ValueError(
+            "prep NPZ must include species_list when using clade null mode"
+        )
+    if not args.species_tree:
+        raise ValueError("--species-tree is required when using clade null mode")
+    blocks = derive_clade_blocks(
+        args.species_tree, species_list, target_blocks=args.clade_blocks
+    )
+    block_map = np.full(n_species, -1, dtype=int)
+    for idx, blk in enumerate(blocks):
+        for sp_idx in blk:
+            block_map[sp_idx] = idx
+    if np.any(block_map < 0):
+        missing = np.where(block_map < 0)[0]
+        for sp_idx in missing:
+            block_map[sp_idx] = int(block_map.max() + 1)
+    n_blocks = int(block_map.max() + 1) if block_map.size else 0
+    return block_map, n_blocks
+
+
+def _parametric_guard_info(
+    obs_z: np.ndarray,
+    n_eff: float,
+    *,
+    guard_neff: float = 25.0,
+    guard_sd_hi: float = 2.0,
+) -> tuple[float, dict[str, object]]:
+    """Return diagnostic guard scale and metadata for parametric null calibration."""
+
+    obs_sd = float(np.std(obs_z))
+    reasons = []
+    if n_eff < guard_neff:
+        reasons.append("low_neff")
+    if obs_sd > guard_sd_hi:
+        reasons.append("inflated_sd")
+    guard_scale = obs_sd if reasons else 1.0
+    return obs_sd, {
+        "enabled": bool(reasons),
+        "reasons": reasons,
+        "scale_factor": guard_scale,
+    }
+
+
+def _accumulate_midp_counts_from_chunk(
+    *,
+    gt: np.ndarray,
+    eq: np.ndarray,
+    abs_obs: np.ndarray,
+    chunk_scaled: np.ndarray,
+) -> None:
+    """Update greater-than/equal mid-p counts from one sorted null chunk."""
+
+    abs_norm = np.abs(chunk_scaled)
+    abs_norm.sort()
+    m = abs_norm.size
+    hi = np.searchsorted(abs_norm, abs_obs, side="right")
+    lo = np.searchsorted(abs_norm, abs_obs, side="left")
+    gt += m - hi
+    eq += hi - lo
+
+
 def _solver_permutation_calibration(
     df: pd.DataFrame,
     prep: dict,
@@ -2222,47 +2319,13 @@ def _parametric_calibration(
     phylo_cov = prep["phylo_cov"]
     n_eff = float(prep["n_eff"])
     species_list = prep.get("species_list")
-    allowed_modes = {"pagel", "iid", "clade"}
-
-    def _norm_mode(name: str) -> str:
-        return name.strip().lower()
-
-    if args.null_mode == "mix":
-        if not args.null_mix:
-            raise ValueError("--null-mix must be provided when --null-mode=mix")
-        mode_sequence = [_norm_mode(m) for m in args.null_mix.split(",") if m.strip()]
-    else:
-        mode_sequence = [_norm_mode(args.null_mode)]
-    if not mode_sequence:
-        raise ValueError("At least one null mode must be specified")
-    for mode in mode_sequence:
-        if mode not in allowed_modes:
-            raise ValueError(
-                f"Unsupported null mode '{mode}'. Choose from {sorted(allowed_modes)}"
-            )
-
-    needs_clade = "clade" in mode_sequence
-    block_map = None
-    n_blocks = 0
-    if needs_clade:
-        if species_list is None or not species_list:
-            raise ValueError(
-                "prep NPZ must include species_list when using clade null mode"
-            )
-        if not args.species_tree:
-            raise ValueError("--species-tree is required when using clade null mode")
-        blocks = derive_clade_blocks(
-            args.species_tree, species_list, target_blocks=args.clade_blocks
-        )
-        block_map = np.full(len(species_list), -1, dtype=int)
-        for idx, blk in enumerate(blocks):
-            for sp_idx in blk:
-                block_map[sp_idx] = idx
-        if np.any(block_map < 0):
-            missing = np.where(block_map < 0)[0]
-            for sp_idx in missing:
-                block_map[sp_idx] = int(block_map.max() + 1)
-        n_blocks = int(block_map.max() + 1) if block_map.size else 0
+    mode_sequence = _resolve_parametric_null_modes(args)
+    block_map, n_blocks = _parametric_clade_block_map(
+        args=args,
+        species_list=species_list,
+        n_species=len(pheno),
+        mode_sequence=mode_sequence,
+    )
 
     lam_hat, _ = estimate_pagels_lambda(pheno, phylo_cov)
     ctx = {
@@ -2289,9 +2352,6 @@ def _parametric_calibration(
     lambda_cal_map: dict[str, float] = {}
     parquet_map: dict[str, str | None] = {}
 
-    guard_neff = 25.0
-    guard_sd_hi = 2.0
-
     grouped = list(out_df.groupby("test_mode"))
     if not grouped:
         raise ValueError("No test_mode column found in genome-wide stats")
@@ -2308,18 +2368,8 @@ def _parametric_calibration(
         mode_stats = _compute_null_stats(plan, ctx)
         pool_size = len(pheno) * args.n_null
 
-        obs_sd = float(np.std(obs_z))
-        reasons = []
-        if n_eff < guard_neff:
-            reasons.append("low_neff")
-        if obs_sd > guard_sd_hi:
-            reasons.append("inflated_sd")
-        guard_scale = obs_sd if reasons else 1.0
-        guard_info = {
-            "enabled": bool(reasons),
-            "reasons": reasons,
-            "scale_factor": guard_scale,
-        }
+        obs_sd, guard_info = _parametric_guard_info(obs_z, n_eff)
+        guard_scale = float(guard_info["scale_factor"])
 
         pq_writer = None
         pq_path = None
@@ -2349,13 +2399,12 @@ def _parametric_calibration(
                 )
                 pq_writer.write_table(table)
 
-            abs_norm = np.abs(chunk_scaled)
-            abs_norm.sort()
-            m = abs_norm.size
-            hi = np.searchsorted(abs_norm, abs_obs, side="right")
-            lo = np.searchsorted(abs_norm, abs_obs, side="left")
-            gt += m - hi
-            eq += hi - lo
+            _accumulate_midp_counts_from_chunk(
+                gt=gt,
+                eq=eq,
+                abs_obs=abs_obs,
+                chunk_scaled=chunk_scaled,
+            )
             chunk_counter += 1
 
         if pq_writer is not None:

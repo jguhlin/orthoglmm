@@ -361,6 +361,81 @@ def test_build_calibrator_and_null_archive_payloads_for_backends():
     assert solver_archive["solver_null_scheme"] == "fixed_trait_clade"
 
 
+def test_parametric_null_mode_resolution_and_guard_helpers():
+    args = Namespace(null_mode="mix", null_mix=" Pagel, iid ,clade ")
+    assert _MODULE._resolve_parametric_null_modes(args) == ["pagel", "iid", "clade"]
+
+    with pytest.raises(ValueError, match="--null-mix"):
+        _MODULE._resolve_parametric_null_modes(
+            Namespace(null_mode="mix", null_mix=None)
+        )
+    with pytest.raises(ValueError, match="Unsupported null mode"):
+        _MODULE._resolve_parametric_null_modes(
+            Namespace(null_mode="bad", null_mix=None)
+        )
+
+    obs_sd, guard = _MODULE._parametric_guard_info(
+        np.array([0.0, 3.0, 6.0], dtype=float), n_eff=10.0
+    )
+    assert obs_sd > 2.0
+    assert guard["enabled"] is True
+    assert guard["reasons"] == ["low_neff", "inflated_sd"]
+    assert guard["scale_factor"] == obs_sd
+
+    obs_sd, guard = _MODULE._parametric_guard_info(
+        np.array([0.0, 0.5, 1.0], dtype=float), n_eff=30.0
+    )
+    assert guard == {"enabled": False, "reasons": [], "scale_factor": 1.0}
+
+
+def test_parametric_clade_block_map_and_midp_count_accumulator(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    args = Namespace(species_tree="tree.nwk", clade_blocks=2)
+    monkeypatch.setattr(
+        _MODULE,
+        "derive_clade_blocks",
+        lambda *args, **kwargs: [np.array([0, 2]), np.array([1])],
+    )
+
+    block_map, n_blocks = _MODULE._parametric_clade_block_map(
+        args=args,
+        species_list=["A", "B", "C", "D"],
+        n_species=4,
+        mode_sequence=["clade"],
+    )
+
+    np.testing.assert_array_equal(block_map, np.array([0, 1, 0, 2]))
+    assert n_blocks == 3
+
+    no_map, no_blocks = _MODULE._parametric_clade_block_map(
+        args=args,
+        species_list=None,
+        n_species=4,
+        mode_sequence=["pagel"],
+    )
+    assert no_map is None
+    assert no_blocks == 0
+
+    with pytest.raises(ValueError, match="species_list"):
+        _MODULE._parametric_clade_block_map(
+            args=args,
+            species_list=None,
+            n_species=4,
+            mode_sequence=["clade"],
+        )
+
+    gt = np.zeros(3, dtype=np.int64)
+    eq = np.zeros(3, dtype=np.int64)
+    abs_obs = np.array([0.5, 1.0, 2.0], dtype=float)
+    chunk = np.array([-1.0, 0.5, 2.5], dtype=float)
+    _MODULE._accumulate_midp_counts_from_chunk(
+        gt=gt, eq=eq, abs_obs=abs_obs, chunk_scaled=chunk
+    )
+    np.testing.assert_array_equal(gt, np.array([2, 1, 1]))
+    np.testing.assert_array_equal(eq, np.array([1, 1, 0]))
+
+
 def test_liability_threshold_nulls_preserve_binary_case_count():
     observed = np.array([1, 0, 0, 1, 0], dtype=float)
     sims = simulate_liability_threshold_nulls(
