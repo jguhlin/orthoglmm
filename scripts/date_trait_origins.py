@@ -24,15 +24,19 @@ from pathlib import Path
 import pandas as pd
 
 from orthoglmm.dating import (
-    calculate_node_ages,
-    find_trait_origin_node,
-    reconstruct_ancestral_states,
     date_trait_origin,
     DatingResult,
 )
 
 
-def load_trait_mapping(trait_file: str, trait_column: str | None = None) -> dict[str, float]:
+def _detect_table_sep(path: Path) -> str:
+    """Return the expected delimiter for a small CSV/TSV-style input."""
+    return "\t" if path.suffix in {".tsv", ".txt"} else ","
+
+
+def load_trait_mapping(
+    trait_file: str, trait_column: str | None = None
+) -> dict[str, float]:
     """Load trait mapping from CSV or TSV file.
 
     Parameters
@@ -52,14 +56,8 @@ def load_trait_mapping(trait_file: str, trait_column: str | None = None) -> dict
     if not path.exists():
         raise FileNotFoundError(f"Trait file not found: {trait_file}")
 
-    # Detect separator
-    if path.suffix == ".tsv" or path.suffix == ".txt":
-        sep = "\t"
-    else:
-        sep = ","
-
     # Read file
-    df = pd.read_csv(path, sep=sep)
+    df = pd.read_csv(path, sep=_detect_table_sep(path))
 
     # Determine columns
     if len(df.columns) < 2:
@@ -100,16 +98,95 @@ def load_calibrations(cal_file: str) -> dict[str, float]:
         with open(path, "r") as f:
             calibrations = json.load(f)
     else:
-        # CSV/TSV format
-        sep = "\t" if path.suffix in [".tsv", ".txt"] else ","
-        df = pd.read_csv(path, sep=sep)
+        df = pd.read_csv(path, sep=_detect_table_sep(path))
 
         if len(df.columns) < 2:
-            raise ValueError(f"Calibration file must have at least 2 columns: {cal_file}")
+            raise ValueError(
+                f"Calibration file must have at least 2 columns: {cal_file}"
+            )
 
         calibrations = dict(zip(df.iloc[:, 0].astype(str), df.iloc[:, 1].astype(float)))
 
     return calibrations
+
+
+def trait_species_count(
+    trait_map: dict[str, float],
+    *,
+    threshold: float = 0.5,
+) -> tuple[int, int]:
+    """Count trait-positive and total species from a species-to-trait map."""
+    return sum(1 for value in trait_map.values() if float(value) > threshold), len(
+        trait_map
+    )
+
+
+def dating_result_payload(result: DatingResult) -> dict[str, object]:
+    """Convert a dating result to the stable JSON output payload."""
+    return {
+        "origin_node": result.origin_node,
+        "origin_age": float(result.origin_age),
+        "origin_age_unit": result.origin_age_unit,
+        "n_species_with_trait": result.n_species_with_trait,
+        "n_species_total": result.n_species_total,
+        "species_in_clade": sorted(result.species_in_clade),
+        "calibration_info": result.calibration_info,
+    }
+
+
+def _format_state_value(state: object) -> str:
+    """Format an ancestral-state value for text or CSV output."""
+    if isinstance(state, list):
+        return ",".join(map(str, state))
+    return str(state)
+
+
+def _format_optional_float(value: object, digits: int) -> str:
+    """Format numeric metadata while preserving missing values as N/A."""
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def ancestral_state_rows(result: DatingResult) -> list[dict[str, object]]:
+    """Convert reconstructed ancestral states to CSV-ready rows."""
+    rows = []
+    for node_id, state_info in result.ancestral_states.items():
+        state = state_info["state"]
+        rows.append(
+            {
+                "node": node_id,
+                "state": _format_state_value(state),
+                "certainty": (
+                    0.0 if isinstance(state, list) else state_info.get("certainty", 1.0)
+                ),
+            }
+        )
+    return rows
+
+
+def write_dating_outputs(
+    result: DatingResult,
+    output: str | Path,
+    *,
+    save_ancestral: bool = False,
+) -> dict[str, Path]:
+    """Write dating outputs and return the paths that were created."""
+    out_path = Path(output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    json_path = out_path.with_suffix(".json")
+    with json_path.open("w") as f:
+        json.dump(dating_result_payload(result), f, indent=2)
+
+    written = {"json": json_path}
+    if save_ancestral:
+        ancestral_path = out_path.parent / f"{out_path.stem}_ancestral.csv"
+        pd.DataFrame(ancestral_state_rows(result)).to_csv(ancestral_path, index=False)
+        written["ancestral"] = ancestral_path
+
+    return written
 
 
 def main(args: argparse.Namespace) -> None:
@@ -121,8 +198,8 @@ def main(args: argparse.Namespace) -> None:
     print(f"  Loaded {len(trait_map)} species")
 
     # Count species with trait
-    n_with_trait = sum(1 for v in trait_map.values() if float(v) > 0.5)
-    print(f"  Species with trait: {n_with_trait}/{len(trait_map)}")
+    n_with_trait, n_total = trait_species_count(trait_map)
+    print(f"  Species with trait: {n_with_trait}/{n_total}")
 
     # Load calibrations if provided
     calibrations = None
@@ -152,7 +229,9 @@ def main(args: argparse.Namespace) -> None:
     print(f"  Origin node: {result.origin_node}")
     print(f"  Origin age: {result.origin_age:.2f} {result.origin_age_unit}")
     print(f"  Species in originating clade: {len(result.species_in_clade)}")
-    print(f"  Species with trait: {result.n_species_with_trait}/{result.n_species_total}")
+    print(
+        f"  Species with trait: {result.n_species_with_trait}/{result.n_species_total}"
+    )
 
     if result.species_in_clade:
         print(f"\n  Species in clade:")
@@ -162,9 +241,20 @@ def main(args: argparse.Namespace) -> None:
     # Print calibration info
     if result.calibration_info:
         print(f"\nCalibration Information:")
-        print(f"  Number of calibration points: {result.calibration_info.get('n_calibrations', 'N/A')}")
-        print(f"  R²: {result.calibration_info.get('r_squared', 'N/A'):.3f}")
-        print(f"  Scaling: age = {result.calibration_info.get('slope', 'N/A'):.2f} * distance + {result.calibration_info.get('intercept', 'N/A'):.2f}")
+        print(
+            f"  Number of calibration points: {result.calibration_info.get('n_calibrations', 'N/A')}"
+        )
+        r_squared = _format_optional_float(
+            result.calibration_info.get("r_squared"),
+            digits=3,
+        )
+        slope = _format_optional_float(result.calibration_info.get("slope"), digits=2)
+        intercept = _format_optional_float(
+            result.calibration_info.get("intercept"),
+            digits=2,
+        )
+        print(f"  R²: {r_squared}")
+        print(f"  Scaling: age = {slope} * distance + {intercept}")
 
     # Print ancestral states for internal nodes
     if args.show_ancestral:
@@ -175,52 +265,19 @@ def main(args: argparse.Namespace) -> None:
                 if isinstance(state, list):
                     state_str = f"[{','.join(map(str, state))}]"
                 else:
-                    state_str = str(state)
+                    state_str = _format_state_value(state)
                 print(f"  {node_id}: {state_str}")
 
     # Save results
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    written_paths = write_dating_outputs(
+        result,
+        args.output,
+        save_ancestral=args.save_ancestral,
+    )
+    print(f"\nSaved results to: {written_paths['json']}")
 
-    # Create output data
-    output_data = {
-        "origin_node": result.origin_node,
-        "origin_age": float(result.origin_age),
-        "origin_age_unit": result.origin_age_unit,
-        "n_species_with_trait": result.n_species_with_trait,
-        "n_species_total": result.n_species_total,
-        "species_in_clade": sorted(result.species_in_clade),
-        "calibration_info": result.calibration_info,
-    }
-
-    # Save JSON
-    json_path = out_path.with_suffix(".json")
-    with open(json_path, "w") as f:
-        json.dump(output_data, f, indent=2)
-    print(f"\nSaved results to: {json_path}")
-
-    # Save ancestral states to CSV
     if args.save_ancestral:
-        ancestral_rows = []
-        for node_id, state_info in result.ancestral_states.items():
-            state = state_info["state"]
-            if isinstance(state, list):
-                state_str = ",".join(map(str, state))
-                certainty = 0.0
-            else:
-                state_str = str(state)
-                certainty = state_info.get("certainty", 1.0)
-
-            ancestral_rows.append({
-                "node": node_id,
-                "state": state_str,
-                "certainty": certainty,
-            })
-
-        ancestral_df = pd.DataFrame(ancestral_rows)
-        ancestral_path = out_path.parent / f"{out_path.stem}_ancestral.csv"
-        ancestral_df.to_csv(ancestral_path, index=False)
-        print(f"Saved ancestral states to: {ancestral_path}")
+        print(f"Saved ancestral states to: {written_paths['ancestral']}")
 
     print(f"\n{'='*60}")
     print("Dating analysis complete!")
