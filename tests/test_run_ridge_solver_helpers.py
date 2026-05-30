@@ -8,11 +8,16 @@ import pandas as pd
 import pytest
 
 from scripts.run_ridge_solver import (
+    AsyncProgressLogger,
     build_solver_meta,
     _find_resume_checkpoint,
+    _load_resume_rows,
+    _maybe_write_checkpoint,
     _resolve_checkpoint_path,
+    _solve_count_matrix_rows,
     _use_pc_fallback,
     load_prep_bundle,
+    run_count_matrix,
     slice_family_chunk,
     solver_input_paths,
     tree_paths_from_args,
@@ -118,6 +123,81 @@ def test_write_checkpoint_replaces_atomically_and_cleans_temp(tmp_path: Path):
     assert not list(checkpoint.parent.glob(".*.tmp-*"))
 
 
+def test_async_progress_logger_records_write_errors():
+    def broken_printer(_msg):
+        raise RuntimeError("print failed")
+
+    logger = AsyncProgressLogger(printer=broken_printer).start()
+    assert logger.put("hello")
+    logger.close()
+
+    assert logger.write_errors == ["print failed"]
+
+
+def test_resume_rows_and_checkpoint_due_helpers(tmp_path: Path, capsys):
+    args = Namespace(
+        out_csv=str(tmp_path / "stats.csv"),
+        checkpoint_path=None,
+        resume=False,
+        checkpoint_every=2,
+    )
+    checkpoint = _resolve_checkpoint_path(args)
+    assert _load_resume_rows(args, checkpoint) == ([], set(), 0)
+
+    write_checkpoint(
+        [
+            {"orthogroup_id": "OG1", "test_mode": "presence_absence"},
+            {"orthogroup_id": "OG1", "test_mode": "copy_number"},
+        ],
+        checkpoint,
+    )
+    args.resume = True
+    rows, done, written = _load_resume_rows(args, checkpoint)
+    assert len(rows) == 2
+    assert done == {"OG1"}
+    assert written == 2
+    assert "Resume: loaded 2 rows" in capsys.readouterr().out
+
+    class Logger:
+        def __init__(self):
+            self.messages = []
+
+        def put(self, msg):
+            self.messages.append(msg)
+            return True
+
+    logger = Logger()
+    assert (
+        _maybe_write_checkpoint(
+            rows=rows,
+            checkpoint_path=checkpoint,
+            checkpoint_every=3,
+            checkpoint_written=2,
+            progress_logger=logger,
+        )
+        == 2
+    )
+    rows.append({"orthogroup_id": "OG2", "test_mode": "presence_absence"})
+    rows.append({"orthogroup_id": "OG2", "test_mode": "copy_number"})
+    assert (
+        _maybe_write_checkpoint(
+            rows=rows,
+            checkpoint_path=checkpoint,
+            checkpoint_every=2,
+            checkpoint_written=2,
+            progress_logger=logger,
+        )
+        == 4
+    )
+    assert pd.read_csv(checkpoint)["orthogroup_id"].tolist() == [
+        "OG1",
+        "OG1",
+        "OG2",
+        "OG2",
+    ]
+    assert logger.messages[-1].startswith("[solver] checkpoint ->")
+
+
 def test_slice_family_chunk_handles_full_and_empty_chunks():
     family_ids = ["OG1", "OG2", "OG3", "OG4", "OG5"]
     counts = np.arange(10).reshape(5, 2)
@@ -200,3 +280,106 @@ def test_build_solver_meta_and_input_paths():
     args.gene_tree_list = None
     args.gene_tree_glob = "*_tree.txt"
     assert solver_input_paths(args) == ["prep.npz", "*_tree.txt"]
+
+
+def test_solve_count_matrix_rows_skips_resume_and_checkpoints(tmp_path: Path):
+    args = Namespace(
+        out_csv=str(tmp_path / "stats.csv"),
+        checkpoint_path=None,
+        resume=True,
+        checkpoint_every=2,
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        pad_length=8,
+    )
+    checkpoint = _resolve_checkpoint_path(args)
+    write_checkpoint(
+        [{"orthogroup_id": "OG1", "test_mode": "presence_absence", "z_score": 1.0}],
+        checkpoint,
+    )
+    seen = []
+
+    def fake_solve(**kwargs):
+        seen.append(kwargs)
+        assert kwargs["predictor_source"] == "matrix"
+        presence, copy_number = kwargs["predictors"]
+        return [
+            {
+                "orthogroup_id": kwargs["orthogroup_id"],
+                "test_mode": "presence_absence",
+                "presence_sum": int(presence.sum()),
+                "copy_sum": int(copy_number.sum()),
+            },
+            {"orthogroup_id": kwargs["orthogroup_id"], "test_mode": "copy_number"},
+        ]
+
+    class Logger:
+        def __init__(self):
+            self.messages = []
+
+        def put(self, msg):
+            self.messages.append(msg)
+            return True
+
+    logger = Logger()
+    rows = _solve_count_matrix_rows(
+        family_ids=["OG1", "OG2", "OG3"],
+        counts=np.array([[1, 0, 1], [0, 0, 0], [2, 0, 1]], dtype=float),
+        prep={"species_list": ["A", "B", "C"]},
+        args=args,
+        rho=0.2,
+        checkpoint_path=checkpoint,
+        solve_func=fake_solve,
+        progress_logger=logger,
+        clock=iter([0.0, 1.0, 1.5, 2.0, 3.0, 3.2, 4.0]).__next__,
+    )
+
+    assert [call["orthogroup_id"] for call in seen] == ["OG2", "OG3"]
+    assert [row["orthogroup_id"] for row in rows] == ["OG1", "OG2", "OG2", "OG3", "OG3"]
+    assert logger.messages[0].startswith("[solver] OG 2/3 OG2")
+    assert any("checkpoint ->" in msg for msg in logger.messages)
+    ckpt = pd.read_csv(checkpoint)
+    assert ckpt["orthogroup_id"].tolist() == ["OG1", "OG2", "OG2", "OG3", "OG3"]
+
+
+def test_run_count_matrix_chunks_and_injects_solver(tmp_path: Path, capsys):
+    count_matrix = tmp_path / "counts.tsv"
+    count_matrix.write_text(
+        "orthogroup_id\tA\tB\tC\n" "OG1\t1\t0\t1\n" "OG2\t0\t2\t0\n" "OG3\t1\t1\t1\n",
+        encoding="utf-8",
+    )
+    args = Namespace(
+        count_matrix=str(count_matrix),
+        count_matrix_sep="\t",
+        chunk_index=1,
+        n_chunks=2,
+        out_csv=str(tmp_path / "stats.csv"),
+        checkpoint_path=None,
+        checkpoint_every=0,
+        resume=False,
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        pad_length=0,
+    )
+    calls = []
+
+    def fake_solve(**kwargs):
+        calls.append(kwargs["orthogroup_id"])
+        return [{"orthogroup_id": kwargs["orthogroup_id"]}]
+
+    class Logger:
+        def put(self, _msg):
+            return True
+
+    rows, n_families = run_count_matrix(
+        args,
+        {"species_list": ["A", "B", "C"]},
+        rho=0.1,
+        solve_func=fake_solve,
+        progress_logger=Logger(),
+    )
+
+    assert n_families == 3
+    assert calls == ["OG3"]
+    assert rows == [{"orthogroup_id": "OG3"}]
+    assert "Chunk 1/2: OGs 2-2 (1 total)" in capsys.readouterr().out

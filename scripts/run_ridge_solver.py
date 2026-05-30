@@ -95,6 +95,41 @@ def write_checkpoint(rows: list[dict], checkpoint_path: Path) -> None:
             tmp_path.unlink()
 
 
+class AsyncProgressLogger:
+    """Best-effort nonblocking progress logger for solver loops."""
+
+    def __init__(self, *, maxsize: int = 512, printer=print):
+        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._printer = printer
+        self._thread = threading.Thread(target=self._log_writer, daemon=True)
+        self.write_errors: list[str] = []
+
+    def _log_writer(self) -> None:
+        while True:
+            msg = self._queue.get()
+            if msg is None:
+                break
+            try:
+                self._printer(msg)
+            except Exception as exc:  # pragma: no cover - defensive progress I/O
+                self.write_errors.append(str(exc))
+
+    def start(self) -> "AsyncProgressLogger":
+        self._thread.start()
+        return self
+
+    def put(self, msg: str) -> bool:
+        try:
+            self._queue.put_nowait(msg)
+        except queue.Full:
+            return False
+        return True
+
+    def close(self, *, timeout: float = 10.0) -> None:
+        self._queue.put(None)
+        self._thread.join(timeout=timeout)
+
+
 def slice_family_chunk(
     family_ids: list[str], counts: np.ndarray, chunk_index: int, n_chunks: int
 ) -> tuple[list[str], np.ndarray, int, int]:
@@ -304,6 +339,141 @@ def run_on_tree(
         raise
 
 
+def _load_resume_rows(
+    args: argparse.Namespace, checkpoint_path: Path | None
+) -> tuple[list[dict], set[str], int]:
+    """Load checkpoint rows and completed OG ids for resume mode."""
+
+    if not args.resume or checkpoint_path is None:
+        return [], set(), 0
+
+    resume_path = _find_resume_checkpoint(args, checkpoint_path)
+    if resume_path is None:
+        return [], set(), 0
+
+    resume_df = pd.read_csv(resume_path)
+    rows = resume_df.to_dict("records")
+    done_ogs = set(resume_df["orthogroup_id"].astype(str).unique())
+    print(
+        f"[solver] Resume: loaded {len(rows)} rows ({len(done_ogs)} OGs) from {resume_path}"
+    )
+    return rows, done_ogs, len(rows)
+
+
+def _maybe_write_checkpoint(
+    *,
+    rows: list[dict],
+    checkpoint_path: Path | None,
+    checkpoint_every: int,
+    checkpoint_written: int,
+    progress_logger: AsyncProgressLogger,
+) -> int:
+    """Write a checkpoint when enough new rows have accumulated."""
+
+    if checkpoint_path is None:
+        return checkpoint_written
+    if len(rows) - checkpoint_written < checkpoint_every:
+        return checkpoint_written
+    write_checkpoint(rows, checkpoint_path)
+    progress_logger.put(f"[solver] checkpoint -> {checkpoint_path} ({len(rows)} rows)")
+    return len(rows)
+
+
+def _solve_count_matrix_rows(
+    *,
+    family_ids: list[str],
+    counts: np.ndarray,
+    prep: dict,
+    args: argparse.Namespace,
+    rho: float,
+    checkpoint_path: Path | None,
+    solve_func=_solve_for_predictors,
+    progress_logger: AsyncProgressLogger | None = None,
+    clock=time.time,
+) -> list[dict]:
+    """Solve all count-matrix rows, handling resume, progress, and checkpoints."""
+
+    all_rows, done_ogs, checkpoint_written = _load_resume_rows(args, checkpoint_path)
+    logger = progress_logger or AsyncProgressLogger().start()
+    owns_logger = progress_logger is None
+    loop_start = clock()
+    try:
+        n_families = len(family_ids)
+        for og_index, (fam_id, row) in enumerate(zip(family_ids, counts)):
+            if fam_id in done_ogs:
+                continue
+            og_start = clock()
+            predictors = matrix_to_predictors(row)
+            all_rows.extend(
+                solve_func(
+                    orthogroup_id=fam_id,
+                    predictors=predictors,
+                    prep=prep,
+                    ridge_lambda=args.ridge_lambda,
+                    neff_threshold=args.neff_threshold,
+                    rho=rho,
+                    pad_length=args.pad_length,
+                    predictor_source="matrix",
+                )
+            )
+            elapsed = clock() - og_start
+            total = clock() - loop_start
+            logger.put(
+                f"[solver] OG {og_index + 1}/{n_families} {fam_id}: "
+                f"{elapsed:.2f}s (total {total:.1f}s)"
+            )
+            checkpoint_written = _maybe_write_checkpoint(
+                rows=all_rows,
+                checkpoint_path=checkpoint_path,
+                checkpoint_every=args.checkpoint_every,
+                checkpoint_written=checkpoint_written,
+                progress_logger=logger,
+            )
+    finally:
+        if owns_logger:
+            logger.close(timeout=10)
+    return all_rows
+
+
+def run_count_matrix(
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    *,
+    solve_func=_solve_for_predictors,
+    progress_logger: AsyncProgressLogger | None = None,
+) -> tuple[list[dict], int]:
+    """Run solver on a count matrix and return rows plus matrix family count."""
+
+    family_ids, counts = load_count_matrix(
+        args.count_matrix, prep["species_list"], sep=args.count_matrix_sep
+    )
+    n_families = len(family_ids)
+    if args.n_chunks > 1:
+        family_ids, counts, start, end = slice_family_chunk(
+            family_ids, counts, args.chunk_index, args.n_chunks
+        )
+        print(
+            f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
+            f"OGs {start}-{end - 1} ({len(family_ids)} total)",
+            flush=False,
+        )
+    checkpoint_path = (
+        _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
+    )
+    rows = _solve_count_matrix_rows(
+        family_ids=family_ids,
+        counts=counts,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=checkpoint_path,
+        solve_func=solve_func,
+        progress_logger=progress_logger,
+    )
+    return rows, n_families
+
+
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     prep = load_prep_bundle(args.prep_npz)
@@ -320,99 +490,7 @@ def main(args: argparse.Namespace) -> None:
     tree_paths: list[Path] = []
     n_families = 0
     if getattr(args, "count_matrix", None):
-        family_ids, counts = load_count_matrix(
-            args.count_matrix, prep["species_list"], sep=args.count_matrix_sep
-        )
-        n_families = len(family_ids)
-        # Chunking for parallel SLURM array jobs
-        if args.n_chunks > 1:
-            family_ids, counts, start, end = slice_family_chunk(
-                family_ids, counts, args.chunk_index, args.n_chunks
-            )
-            print(
-                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: OGs {start}–{end-1} ({len(family_ids)} total)",
-                flush=False,
-            )
-        # Background printer: all progress I/O goes through a queue so WekaFS stalls
-        # never block the solver loop. The daemon thread may lag or block on I/O;
-        # the main thread is unaffected.
-        _log_q: queue.Queue = queue.Queue(maxsize=512)
-
-        def _log_writer():
-            while True:
-                msg = _log_q.get()
-                if msg is None:
-                    break
-                try:
-                    print(msg)
-                except Exception:
-                    pass
-
-        _log_thread = threading.Thread(target=_log_writer, daemon=True)
-        _log_thread.start()
-
-        _t_loop_start = time.time()
-        _ckpt_path = (
-            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-        )
-        _ckpt_written = 0
-        # Resume from checkpoint: load previously-completed OG rows and skip them.
-        _done_ogs: set[str] = set()
-        if args.resume and _ckpt_path is not None:
-            import pandas as _pd
-
-            _resume_path = _find_resume_checkpoint(args, _ckpt_path)
-            if _resume_path is not None:
-                _resume_df = _pd.read_csv(_resume_path)
-            else:
-                _resume_df = None
-            if _resume_df is not None:
-                all_rows.extend(_resume_df.to_dict("records"))
-                _done_ogs = set(_resume_df["orthogroup_id"].astype(str).unique())
-                _ckpt_written = len(all_rows)
-                print(
-                    f"[solver] Resume: loaded {len(all_rows)} rows ({len(_done_ogs)} OGs) from {_resume_path}"
-                )
-        for _og_i, (fam_id, row) in enumerate(zip(family_ids, counts)):
-            if fam_id in _done_ogs:
-                continue
-            _t_og = time.time()
-            predictors = matrix_to_predictors(row)
-            all_rows.extend(
-                _solve_for_predictors(
-                    orthogroup_id=fam_id,
-                    predictors=predictors,
-                    prep=prep,
-                    ridge_lambda=args.ridge_lambda,
-                    neff_threshold=args.neff_threshold,
-                    rho=rho,
-                    pad_length=args.pad_length,
-                    predictor_source="matrix",
-                )
-            )
-            _elapsed = time.time() - _t_og
-            _total = time.time() - _t_loop_start
-            try:
-                _log_q.put_nowait(
-                    f"[solver] OG {_og_i+1}/{n_families} {fam_id}: {_elapsed:.2f}s (total {_total:.1f}s)"
-                )
-            except queue.Full:
-                pass
-            if (
-                _ckpt_path is not None
-                and len(all_rows) - _ckpt_written >= args.checkpoint_every
-            ):
-                write_checkpoint(all_rows, _ckpt_path)
-                _ckpt_written = len(all_rows)
-                try:
-                    _log_q.put_nowait(
-                        f"[solver] checkpoint -> {_ckpt_path} ({_ckpt_written} rows)"
-                    )
-                except queue.Full:
-                    pass
-
-        _log_q.put(None)
-        _log_thread.join(timeout=10)
+        all_rows, n_families = run_count_matrix(args, prep, rho)
     else:
         tree_paths = tree_paths_from_args(args)
         for p in tree_paths:
