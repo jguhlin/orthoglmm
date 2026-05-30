@@ -815,31 +815,121 @@ def _create_relatedness_matrix(
     create_relatedness_matrix(tree_path, output_matrix, output_species)
 
 
-def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
+def _load_script_module(name: str, path: Path):
     import importlib.util
 
-    def _load_module(name: str, path: Path):
-        spec = importlib.util.spec_from_file_location(name, path)
-        if spec is None or spec.loader is None:
-            raise SystemExit(f"Unable to load module from {path}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"Unable to load module from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-    repo_root = Path(__file__).resolve().parents[1]
-    prep_mod = _load_module("prepare_data", repo_root / "scripts" / "prepare_data.py")
-    ridge_mod = _load_module(
-        "run_ridge_solver", repo_root / "scripts" / "run_ridge_solver.py"
-    )
-    calibrate_mod = _load_module("calibrate", repo_root / "scripts" / "calibrate.py")
 
-    out_root = Path(args.out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-
+def _validate_tree_sweep_run_args(args: argparse.Namespace) -> None:
     if args.run_calibrate and args.out_format == "parquet":
         raise SystemExit(
             "Calibration requires CSV output; use --out-format csv or both."
         )
+
+
+def _tree_sweep_paths(run_dir: Path) -> dict[str, Path]:
+    return {
+        "covariance": run_dir / "covariance_matrix.txt",
+        "species": run_dir / "species_names.txt",
+        "prep_prefix": run_dir / "prep",
+        "stats": run_dir / "genome_wide_stats.csv",
+        "meta": run_dir / "genome_wide_meta.json",
+        "calibrated_prefix": run_dir / "calibrated",
+    }
+
+
+def _tree_sweep_prep_args(
+    args: argparse.Namespace,
+    *,
+    species_path: Path,
+    cov_path: Path,
+    prep_prefix: Path,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        species_list=str(species_path),
+        cov_matrix=str(cov_path),
+        phenotype_file=args.phenotype_file,
+        phenotype_column=args.phenotype_column,
+        covariate_columns=args.covariate_columns,
+        busco_column=args.busco_column,
+        keep_missing=args.keep_missing,
+        bridge_scale=args.bridge_scale,
+        bridge_r2_disable=args.bridge_r2_disable,
+        pc_k=args.pc_k,
+        out_prefix=str(prep_prefix),
+    )
+
+
+def _tree_sweep_solver_args(
+    args: argparse.Namespace,
+    *,
+    prep_prefix: Path,
+    stats_csv: Path,
+    meta_json: Path,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        prep_npz=str(prep_prefix) + ".npz",
+        gene_tree_glob=args.gene_tree_glob,
+        gene_tree_list=args.gene_tree_list,
+        count_matrix=args.count_matrix,
+        count_matrix_sep=args.count_matrix_sep,
+        ridge_lambda=args.ridge_lambda,
+        neff_threshold=args.neff_threshold,
+        rho_blend=args.rho_blend,
+        pad_length=args.pad_length,
+        out_csv=str(stats_csv),
+        out_format=args.out_format,
+        out_meta=str(meta_json),
+    )
+
+
+def _tree_sweep_calibration_args(
+    args: argparse.Namespace,
+    *,
+    prep_prefix: Path,
+    stats_csv: Path,
+    tree_path: str,
+    calibrated_prefix: Path,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        genome_wide=str(stats_csv),
+        prep_npz=str(prep_prefix) + ".npz",
+        n_null=args.n_null,
+        top_n=args.top_n,
+        null_batch_size=args.null_batch_size,
+        skip_null_parquet=args.skip_null_parquet,
+        null_mode=args.null_mode,
+        null_mix=args.null_mix,
+        species_tree=tree_path,
+        clade_blocks=args.clade_blocks,
+        clade_noise=args.clade_noise,
+        seed=args.seed,
+        out_prefix=str(calibrated_prefix),
+    )
+
+
+def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    prep_mod = _load_script_module(
+        "prepare_data", repo_root / "scripts" / "prepare_data.py"
+    )
+    ridge_mod = _load_script_module(
+        "run_ridge_solver", repo_root / "scripts" / "run_ridge_solver.py"
+    )
+    calibrate_mod = _load_script_module(
+        "calibrate", repo_root / "scripts" / "calibrate.py"
+    )
+
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    _validate_tree_sweep_run_args(args)
 
     for tree_path, label in _iter_tree_inputs(args):
         run_dir = out_root / label
@@ -847,59 +937,36 @@ def cmd_tree_sweep_run(args: argparse.Namespace) -> None:
             raise SystemExit(f"{run_dir} exists; use --overwrite to reuse.")
         run_dir.mkdir(parents=True, exist_ok=True)
 
-        cov_path = run_dir / "covariance_matrix.txt"
-        species_path = run_dir / "species_names.txt"
-        _create_relatedness_matrix(tree_path, str(cov_path), str(species_path))
+        paths = _tree_sweep_paths(run_dir)
+        _create_relatedness_matrix(
+            tree_path,
+            str(paths["covariance"]),
+            str(paths["species"]),
+        )
 
-        prep_prefix = run_dir / "prep"
-        prep_args = argparse.Namespace(
-            species_list=str(species_path),
-            cov_matrix=str(cov_path),
-            phenotype_file=args.phenotype_file,
-            phenotype_column=args.phenotype_column,
-            covariate_columns=args.covariate_columns,
-            busco_column=args.busco_column,
-            keep_missing=args.keep_missing,
-            bridge_scale=args.bridge_scale,
-            bridge_r2_disable=args.bridge_r2_disable,
-            pc_k=args.pc_k,
-            out_prefix=str(prep_prefix),
+        prep_args = _tree_sweep_prep_args(
+            args,
+            species_path=paths["species"],
+            cov_path=paths["covariance"],
+            prep_prefix=paths["prep_prefix"],
         )
         prep_mod.main(prep_args)
 
-        stats_csv = run_dir / "genome_wide_stats.csv"
-        meta_json = run_dir / "genome_wide_meta.json"
-        solver_args = argparse.Namespace(
-            prep_npz=str(prep_prefix) + ".npz",
-            gene_tree_glob=args.gene_tree_glob,
-            gene_tree_list=args.gene_tree_list,
-            count_matrix=args.count_matrix,
-            count_matrix_sep=args.count_matrix_sep,
-            ridge_lambda=args.ridge_lambda,
-            neff_threshold=args.neff_threshold,
-            rho_blend=args.rho_blend,
-            pad_length=args.pad_length,
-            out_csv=str(stats_csv),
-            out_format=args.out_format,
-            out_meta=str(meta_json),
+        solver_args = _tree_sweep_solver_args(
+            args,
+            prep_prefix=paths["prep_prefix"],
+            stats_csv=paths["stats"],
+            meta_json=paths["meta"],
         )
         ridge_mod.main(solver_args)
 
         if args.run_calibrate:
-            cal_args = argparse.Namespace(
-                genome_wide=str(stats_csv),
-                prep_npz=str(prep_prefix) + ".npz",
-                n_null=args.n_null,
-                top_n=args.top_n,
-                null_batch_size=args.null_batch_size,
-                skip_null_parquet=args.skip_null_parquet,
-                null_mode=args.null_mode,
-                null_mix=args.null_mix,
-                species_tree=tree_path,
-                clade_blocks=args.clade_blocks,
-                clade_noise=args.clade_noise,
-                seed=args.seed,
-                out_prefix=str(run_dir / "calibrated"),
+            cal_args = _tree_sweep_calibration_args(
+                args,
+                prep_prefix=paths["prep_prefix"],
+                stats_csv=paths["stats"],
+                tree_path=tree_path,
+                calibrated_prefix=paths["calibrated_prefix"],
             )
             calibrate_mod.main(cal_args)
 

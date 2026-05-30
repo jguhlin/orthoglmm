@@ -12,6 +12,45 @@ import pytest
 from orthoglmm import tools
 
 
+def _tree_sweep_args(**overrides):
+    values = {
+        "out_dir": "tree_sweep",
+        "overwrite": False,
+        "trees": ["species.nwk"],
+        "tree_list": None,
+        "labels": ["run1"],
+        "phenotype_file": "phenotypes.csv",
+        "phenotype_column": "trait",
+        "covariate_columns": ["mass"],
+        "busco_column": "busco",
+        "keep_missing": True,
+        "bridge_scale": 5.0,
+        "bridge_r2_disable": 0.95,
+        "pc_k": 5,
+        "gene_tree_glob": "*.nwk",
+        "gene_tree_list": None,
+        "count_matrix": None,
+        "count_matrix_sep": None,
+        "ridge_lambda": 0.05,
+        "rho_blend": 0.9,
+        "neff_threshold": 15.0,
+        "pad_length": 128,
+        "out_format": "csv",
+        "run_calibrate": True,
+        "n_null": 200000,
+        "top_n": 2000,
+        "null_batch_size": 10000,
+        "skip_null_parquet": False,
+        "null_mode": "pagel",
+        "null_mix": None,
+        "clade_blocks": 16,
+        "clade_noise": 0.1,
+        "seed": 0,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
 def test_node_calibrator_extracts_values_with_explicit_warnings(tmp_path: Path) -> None:
     valid = tmp_path / "valid.json"
     valid.write_text(
@@ -175,6 +214,70 @@ def test_tree_and_sweep_table_helper_edges(tmp_path: Path) -> None:
         0.0,
         1.0,
     }
+
+
+def test_tree_sweep_run_argument_builders(tmp_path: Path) -> None:
+    args = _tree_sweep_args()
+    run_dir = tmp_path / "run1"
+    paths = tools._tree_sweep_paths(run_dir)
+
+    assert paths == {
+        "covariance": run_dir / "covariance_matrix.txt",
+        "species": run_dir / "species_names.txt",
+        "prep_prefix": run_dir / "prep",
+        "stats": run_dir / "genome_wide_stats.csv",
+        "meta": run_dir / "genome_wide_meta.json",
+        "calibrated_prefix": run_dir / "calibrated",
+    }
+
+    prep_args = tools._tree_sweep_prep_args(
+        args,
+        species_path=paths["species"],
+        cov_path=paths["covariance"],
+        prep_prefix=paths["prep_prefix"],
+    )
+    assert prep_args.species_list == str(paths["species"])
+    assert prep_args.cov_matrix == str(paths["covariance"])
+    assert prep_args.phenotype_file == "phenotypes.csv"
+    assert prep_args.covariate_columns == ["mass"]
+    assert prep_args.out_prefix == str(paths["prep_prefix"])
+
+    solver_args = tools._tree_sweep_solver_args(
+        args,
+        prep_prefix=paths["prep_prefix"],
+        stats_csv=paths["stats"],
+        meta_json=paths["meta"],
+    )
+    assert solver_args.prep_npz == str(paths["prep_prefix"]) + ".npz"
+    assert solver_args.gene_tree_glob == "*.nwk"
+    assert solver_args.ridge_lambda == 0.05
+    assert solver_args.out_csv == str(paths["stats"])
+    assert solver_args.out_meta == str(paths["meta"])
+
+    cal_args = tools._tree_sweep_calibration_args(
+        args,
+        prep_prefix=paths["prep_prefix"],
+        stats_csv=paths["stats"],
+        tree_path="species.nwk",
+        calibrated_prefix=paths["calibrated_prefix"],
+    )
+    assert cal_args.genome_wide == str(paths["stats"])
+    assert cal_args.prep_npz == str(paths["prep_prefix"]) + ".npz"
+    assert cal_args.species_tree == "species.nwk"
+    assert cal_args.out_prefix == str(paths["calibrated_prefix"])
+
+
+def test_tree_sweep_run_validation_and_module_loader(tmp_path: Path) -> None:
+    tools._validate_tree_sweep_run_args(_tree_sweep_args(run_calibrate=True))
+    with pytest.raises(SystemExit, match="Calibration requires CSV output"):
+        tools._validate_tree_sweep_run_args(
+            _tree_sweep_args(run_calibrate=True, out_format="parquet")
+        )
+
+    module_path = tmp_path / "tiny_module.py"
+    module_path.write_text("VALUE = 42\n", encoding="utf-8")
+    mod = tools._load_script_module("tiny_module_for_test", module_path)
+    assert mod.VALUE == 42
 
 
 def test_residualization_helpers_cover_ols_sma_and_validation() -> None:
