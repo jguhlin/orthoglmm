@@ -1,8 +1,10 @@
 import numpy as np
+import pytest
 from hypothesis import given, settings, strategies as st
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
+from orthoglmm import statistics as stat_helpers
 from orthoglmm.statistics import (
     _average_ranks,
     bh_fdr,
@@ -51,7 +53,9 @@ def test_rank_inverse_normal_matches_independent_blom_formula(data):
     values = data.draw(
         st.lists(
             st.one_of(
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-100, max_value=100),
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-100, max_value=100
+                ),
                 st.just(float("nan")),
             ),
             min_size=n,
@@ -59,7 +63,9 @@ def test_rank_inverse_normal_matches_independent_blom_formula(data):
         )
     )
     mask = data.draw(st.lists(st.booleans(), min_size=n, max_size=n))
-    offset = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=0.49))
+    offset = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=0.49)
+    )
 
     arr = np.array(values, dtype=float)
     mask_arr = np.array(mask, dtype=float)
@@ -77,7 +83,14 @@ def test_rank_inverse_normal_matches_independent_blom_formula(data):
 
 
 @settings(max_examples=150, deadline=None)
-@given(st.lists(st.integers(min_value=-10000, max_value=10000), min_size=2, max_size=150, unique=True))
+@given(
+    st.lists(
+        st.integers(min_value=-10000, max_value=10000),
+        min_size=2,
+        max_size=150,
+        unique=True,
+    )
+)
 def test_rank_inverse_normal_is_antisymmetric_under_order_reversal(values):
     arr = np.array(values, dtype=float)
 
@@ -89,12 +102,16 @@ def test_rank_inverse_normal_is_antisymmetric_under_order_reversal(values):
 
 @settings(max_examples=120, deadline=None)
 @given(st.data())
-def test_covariance_to_correlation_matches_matrix_standardization_for_psd_covariances(data):
+def test_covariance_to_correlation_matches_matrix_standardization_for_psd_covariances(
+    data,
+):
     n = data.draw(st.integers(min_value=1, max_value=12))
     k = data.draw(st.integers(min_value=1, max_value=16))
     entries = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-10, max_value=10
+            ),
             min_size=n * k,
             max_size=n * k,
         )
@@ -181,8 +198,15 @@ def test_lambda_and_uniform_ks_match_explicit_formulas():
     valid_p_for_tail = np.array([0.001, 0.05, 0.2, 0.5], dtype=float)
     chi_tail = stats.chi2.isf(valid_p_for_tail, 1)
     expected_tail = np.quantile(chi_tail, 0.9) / stats.chi2.ppf(0.9, 1)
-    np.testing.assert_allclose(lambda_tail_from_p(p, 0.10), expected_tail, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(lambda_tail_from_chi2([0.1, 0.2, "bad", -1.0, 4.0], 0.10), np.quantile([0.1, 0.2, 4.0], 0.9) / stats.chi2.ppf(0.9, 1), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        lambda_tail_from_p(p, 0.10), expected_tail, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        lambda_tail_from_chi2([0.1, 0.2, "bad", -1.0, 4.0], 0.10),
+        np.quantile([0.1, 0.2, 4.0], 0.9) / stats.chi2.ppf(0.9, 1),
+        rtol=0,
+        atol=1e-12,
+    )
 
     ks = uniform_ks(p)
     expected_ks = stats.kstest(valid_p_for_gc, "uniform")
@@ -195,7 +219,9 @@ def test_mid_p_from_abs_matches_manual_count_and_invalid_behavior():
     pool = np.array([-2.0, -1.0, 1.0, 3.0, np.nan, np.inf], dtype=float)
     obs = -1.0
     abs_pool = np.array([2.0, 1.0, 1.0, 3.0], dtype=float)
-    expected = (1.0 + np.sum(abs_pool > abs(obs)) + 0.5 * np.sum(abs_pool == abs(obs))) / (1.0 + abs_pool.size)
+    expected = (
+        1.0 + np.sum(abs_pool > abs(obs)) + 0.5 * np.sum(abs_pool == abs(obs))
+    ) / (1.0 + abs_pool.size)
 
     np.testing.assert_allclose(mid_p_from_abs(obs, pool), expected, rtol=0, atol=1e-12)
     assert np.isnan(mid_p_from_abs(np.nan, pool))
@@ -208,10 +234,14 @@ def test_mid_p_upper_matches_manual_formula_and_vectorized_helper():
     pool = np.array([0.5, 1.0, 1.0, 2.0, np.nan, np.inf], dtype=float)
     obs = 1.0
     finite_pool = np.array([0.5, 1.0, 1.0, 2.0], dtype=float)
-    expected = (1.0 + np.sum(finite_pool > obs) + 0.5 * np.sum(finite_pool == obs)) / (1.0 + finite_pool.size)
+    expected = (1.0 + np.sum(finite_pool > obs) + 0.5 * np.sum(finite_pool == obs)) / (
+        1.0 + finite_pool.size
+    )
 
     np.testing.assert_allclose(mid_p_upper(obs, pool), expected, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(mid_p_upper_array([obs, 2.0], pool)[0], expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        mid_p_upper_array([obs, 2.0], pool)[0], expected, rtol=0, atol=1e-12
+    )
     assert np.isnan(mid_p_upper(np.nan, pool))
     assert np.isnan(mid_p_upper("bad", pool))
     assert np.isnan(mid_p_upper(1.0, [np.nan, np.inf]))
@@ -250,7 +280,9 @@ def test_max_stat_empirical_p_matches_plus_one_formula():
     obs = 2.0
     expected = (1.0 + 2.0) / (1.0 + 3.0)
 
-    np.testing.assert_allclose(max_stat_empirical_p(obs, pool), expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        max_stat_empirical_p(obs, pool), expected, rtol=0, atol=1e-12
+    )
     assert np.isnan(max_stat_empirical_p(np.nan, pool))
     assert np.isnan(max_stat_empirical_p(1.0, [np.nan, np.inf]))
     assert np.isnan(max_stat_empirical_p("bad", pool))
@@ -260,7 +292,9 @@ def test_max_stat_empirical_p_matches_plus_one_formula():
 def test_mannwhitneyu_greater_matches_scipy_and_drops_invalid_values():
     x = np.array([5.0, 4.0, np.nan, np.inf, "bad"], dtype=object)
     y = np.array([1.0, 2.0, -np.inf, np.nan], dtype=float)
-    expected = stats.mannwhitneyu(np.array([5.0, 4.0]), np.array([1.0, 2.0]), alternative="greater")
+    expected = stats.mannwhitneyu(
+        np.array([5.0, 4.0]), np.array([1.0, 2.0]), alternative="greater"
+    )
 
     got = mannwhitneyu_greater(x, y)
 
@@ -300,7 +334,12 @@ def test_max_stat_empirical_p_property_matches_explicit_count_and_monotonicity(d
     pool_values = data.draw(
         st.lists(
             st.one_of(
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0),
+                st.floats(
+                    allow_nan=False,
+                    allow_infinity=False,
+                    min_value=-100.0,
+                    max_value=100.0,
+                ),
                 st.just(float("nan")),
                 st.just(float("inf")),
                 st.just(float("-inf")),
@@ -309,8 +348,14 @@ def test_max_stat_empirical_p_property_matches_explicit_count_and_monotonicity(d
             max_size=100,
         )
     )
-    obs_low = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0))
-    delta = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=20.0))
+    obs_low = data.draw(
+        st.floats(
+            allow_nan=False, allow_infinity=False, min_value=-100.0, max_value=100.0
+        )
+    )
+    delta = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=20.0)
+    )
     obs_high = obs_low + delta
 
     pool = np.array(pool_values, dtype=float)
@@ -332,12 +377,57 @@ def test_max_stat_empirical_p_property_matches_explicit_count_and_monotonicity(d
 
 
 def test_pvalue_primitives_define_edge_case_behavior():
-    p = np.array([np.nan, np.inf, -0.1, 0.0, 1.0, 1.1, "0.5", "not-a-p-value"], dtype=object)
+    p = np.array(
+        [np.nan, np.inf, -0.1, 0.0, 1.0, 1.1, "0.5", "not-a-p-value"], dtype=object
+    )
 
     mask = valid_p_mask(p)
-    np.testing.assert_array_equal(mask, np.array([False, False, False, True, True, False, True, False]))
+    np.testing.assert_array_equal(
+        mask, np.array([False, False, False, True, True, False, True, False])
+    )
     out = bh_fdr(p)
-    assert np.isnan(out[0]) and np.isnan(out[1]) and np.isnan(out[2]) and np.isnan(out[5]) and np.isnan(out[7])
+    assert (
+        np.isnan(out[0])
+        and np.isnan(out[1])
+        and np.isnan(out[2])
+        and np.isnan(out[5])
+        and np.isnan(out[7])
+    )
     assert np.isfinite(out[3]) and np.isfinite(out[4]) and np.isfinite(out[6])
     assert lambda_gc_from_p([0.0, np.nan]) != lambda_gc_from_p([0.0, np.nan])
     assert lambda_gc_from_p([1.0]) == 0.0
+
+
+def test_statistics_helpers_define_empty_and_invalid_edge_behavior(monkeypatch):
+    with pytest.raises(ValueError, match="lam must be in"):
+        storey_qvalues([0.1, 0.2], lam=1.0)
+
+    assert np.all(np.isnan(bh_fdr([np.nan, np.inf, -0.1, 1.1])))
+    assert np.all(np.isnan(storey_qvalues([np.nan, np.inf, -0.1, 1.1])))
+    assert np.isnan(lambda_gc_from_z([np.nan, "bad"]))
+    assert np.isnan(lambda_gc_from_p([0.0, np.nan]))
+    assert np.isnan(lambda_tail_from_p([0.1, 0.2], 0.0))
+    assert np.isnan(lambda_tail_from_p([0.0, 1.0, np.nan]))
+    assert np.isnan(lambda_tail_from_chi2([], 0.1))
+    assert np.isnan(lambda_tail_from_chi2([1.0], 0.0))
+
+    ks = uniform_ks([np.nan, -0.1, 1.1])
+    assert ks["ks_n"] == 0
+    assert np.isnan(ks["ks_d"])
+    assert np.isnan(ks["ks_p"])
+
+    assert np.all(np.isnan(mid_p_from_abs_array([1.0, np.nan], [])))
+    assert np.all(np.isnan(mid_p_upper_array([1.0, np.nan], [])))
+    assert np.all(np.isnan(mid_p_lower_array([1.0, np.nan], [])))
+    assert np.isnan(mid_p_lower(np.nan, [1.0, 2.0]))
+    assert np.isnan(mid_p_lower("bad", [1.0, 2.0]))
+    assert np.isnan(mid_p_lower(1.0, [np.nan, np.inf]))
+    assert np.all(np.isnan(two_sided_p_from_z([np.nan, np.inf])))
+
+    monkeypatch.setattr(
+        stat_helpers.stats.chi2,
+        "isf",
+        lambda p, df: np.full_like(np.asarray(p, dtype=float), np.inf),
+    )
+    assert np.isnan(lambda_gc_from_p([0.1, 0.2]))
+    assert np.isnan(lambda_tail_from_p([0.1, 0.2]))
