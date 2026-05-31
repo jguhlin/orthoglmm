@@ -29,6 +29,19 @@ def _result() -> DatingResult:
     )
 
 
+def _minimal_result() -> DatingResult:
+    return DatingResult(
+        origin_node="root",
+        origin_age=0.0,
+        origin_age_unit="relative",
+        species_in_clade=set(),
+        n_species_with_trait=0,
+        n_species_total=2,
+        ancestral_states={"root": {"state": 0}},
+        calibration_info={},
+    )
+
+
 def test_load_trait_mapping_uses_second_column_by_default(tmp_path: Path) -> None:
     trait_path = tmp_path / "traits.tsv"
     trait_path.write_text("species\ttrait\tignored\nsp_a\t1\tx\nsp_b\t0\ty\n")
@@ -136,6 +149,14 @@ def test_write_dating_outputs_writes_json_and_optional_ancestral_csv(
         {"node": "sp_a", "state": "1", "certainty": 0.8},
     ]
 
+    minimal = dto.write_dating_outputs(
+        _minimal_result(),
+        tmp_path / "minimal.json",
+        save_ancestral=False,
+    )
+    assert set(minimal) == {"json"}
+    assert not (tmp_path / "minimal_ancestral.csv").exists()
+
 
 def test_main_orchestrates_load_analyze_and_write(
     tmp_path: Path,
@@ -182,3 +203,60 @@ def test_main_orchestrates_load_analyze_and_write(
     assert "Species with trait: 1/2" in captured
     assert "Scaling: age = N/A * distance + N/A" in captured
     assert "node_A: [0,1]" in captured
+
+
+def test_main_minimal_relative_run_omits_optional_sections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    trait_path = tmp_path / "traits.tsv"
+    trait_path.write_text("species\ttrait\nsp_a\t0\nsp_b\t0\n")
+    output_path = tmp_path / "minimal.json"
+    calls = []
+
+    def fake_date_trait_origin(**kwargs: object) -> DatingResult:
+        calls.append(kwargs)
+        return _minimal_result()
+
+    monkeypatch.setattr(dto, "date_trait_origin", fake_date_trait_origin)
+
+    dto.main(
+        argparse.Namespace(
+            tree="tree.nwk",
+            trait_file=str(trait_path),
+            trait_column="trait",
+            calibrations=None,
+            method="ml",
+            output=str(output_path),
+            save_ancestral=False,
+            show_ancestral=False,
+        )
+    )
+
+    assert calls == [
+        {
+            "tree_newick": "tree.nwk",
+            "trait_map": {"sp_a": 0, "sp_b": 0},
+            "calibration_dict": None,
+            "method": "ml",
+        }
+    ]
+    assert json.loads(output_path.read_text())["origin_age_unit"] == "relative"
+    assert not (tmp_path / "minimal_ancestral.csv").exists()
+    out = capsys.readouterr().out
+    assert "Age unit: relative" in out
+    assert "Species in clade:" not in out
+    assert "Calibration Information:" not in out
+    assert "Ancestral States" not in out
+
+
+def test_build_parser_accepts_minimal_required_arguments() -> None:
+    args = dto.build_parser().parse_args(
+        ["--tree", "tree.nwk", "--trait-file", "traits.tsv"]
+    )
+
+    assert args.tree == "tree.nwk"
+    assert args.trait_file == "traits.tsv"
+    assert args.method == "fitch"
+    assert not args.save_ancestral
