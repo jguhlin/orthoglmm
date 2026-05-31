@@ -6,6 +6,8 @@ Separated from the monolithic pipeline.py to make testing and reuse easier.
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -99,6 +101,59 @@ def load_busco_vector(
     if normalize:
         arr = normalize_completeness_vector(arr)
     return arr
+
+
+def _optional_empty_array_to_none(value):
+    if value is not None and getattr(value, "size", None) == 0:
+        return None
+    return value
+
+
+def _coerce_optional_float(value) -> float:
+    if isinstance(value, np.ndarray):
+        arr = np.asarray(value).reshape(-1)
+        return float(arr[0]) if arr.size else float("nan")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return out if np.isfinite(out) else float("nan")
+
+
+def load_prep_bundle(prep_npz_path: str | Path) -> dict:
+    """Load and normalize a prepare_data NPZ bundle for downstream tools."""
+
+    prep_npz = np.load(prep_npz_path, allow_pickle=True)
+    prep = {k: prep_npz[k] for k in prep_npz.files}
+    if "species_list" in prep:
+        prep["species_list"] = [
+            str(x) for x in np.atleast_1d(prep["species_list"]).tolist()
+        ]
+    for key in ("covariates", "busco", "pc_covariates", "bridge_weights"):
+        if key in prep:
+            prep[key] = _optional_empty_array_to_none(prep[key])
+    prep["n_eff"] = _coerce_optional_float(prep.get("n_eff", np.nan))
+    return prep
+
+
+def validate_prep_bundle(prep: dict) -> None:
+    """Validate species, phenotype, and covariance alignment in a prep bundle."""
+
+    n_species = len(prep["species_list"])
+    phy = prep.get("phylo_cov")
+    pheno = prep.get("phenotype")
+    if phy is None or pheno is None:
+        raise ValueError(
+            "prep_npz is missing required keys 'phylo_cov' or 'phenotype'."
+        )
+    if phy.shape[0] != n_species or phy.shape[1] != n_species:
+        raise ValueError(
+            f"Mismatch between phylo_cov shape {phy.shape} and species_list length {n_species}."
+        )
+    if len(pheno) != n_species:
+        raise ValueError(
+            f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
+        )
 
 
 def load_data(

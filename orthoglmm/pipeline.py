@@ -13,8 +13,10 @@ from orthoglmm.pipeline_io import (
     load_busco_vector,
     load_count_matrix,
     load_data,
+    load_prep_bundle,
     matrix_to_predictors,
     prepare_trait_inputs,
+    validate_prep_bundle,
 )
 from orthoglmm.predictors import (
     generate_predictors_from_tree,
@@ -39,10 +41,12 @@ __all__ = [
     "load_busco_vector",
     "load_count_matrix",
     "load_data",
+    "load_prep_bundle",
     "main",
     "matrix_to_predictors",
     "prepare_trait_inputs",
     "run_pipeline",
+    "validate_prep_bundle",
 ]
 
 

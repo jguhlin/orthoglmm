@@ -43,6 +43,7 @@ from orthoglmm.permutation import derive_clade_blocks
 from orthoglmm.pipeline_io import (
     compute_bridge_weights,
     load_count_matrix,
+    load_prep_bundle as _pipeline_load_prep_bundle,
     matrix_to_predictors,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
@@ -237,19 +238,7 @@ def _compute_null_stats(plan: list[dict], ctx: dict) -> dict:
 
 
 def _load_prep_bundle(prep_path: str) -> dict:
-    prep_npz = np.load(prep_path, allow_pickle=True)
-    prep = {k: prep_npz[k] for k in prep_npz.files}
-    if "species_list" in prep:
-        prep["species_list"] = [str(x) for x in prep["species_list"].tolist()]
-    for key in ("covariates", "busco", "pc_covariates"):
-        if key in prep and getattr(prep[key], "size", 0) == 0:
-            prep[key] = None
-    n_eff_val = prep.get("n_eff", np.nan)
-    if isinstance(n_eff_val, np.ndarray):
-        prep["n_eff"] = float(np.asarray(n_eff_val).reshape(-1)[0])
-    else:
-        prep["n_eff"] = float(n_eff_val) if np.isfinite(n_eff_val) else np.nan
-    return prep
+    return _pipeline_load_prep_bundle(prep_path)
 
 
 def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:

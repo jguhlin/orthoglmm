@@ -19,7 +19,12 @@ import numpy as np
 import dendropy
 import pandas as pd
 
-from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
+from orthoglmm.pipeline_io import (
+    load_count_matrix,
+    load_prep_bundle,
+    matrix_to_predictors,
+    validate_prep_bundle,
+)
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix, find_optimal_rho
@@ -32,52 +37,6 @@ def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
     return bool(
         pcs is not None and pcs.size > 0 and prep.get("n_eff", np.nan) < neff_threshold
     )
-
-
-def load_prep_bundle(prep_npz_path: str | Path) -> dict:
-    """Load and normalize a prepare_data NPZ bundle for solver use."""
-
-    prep_npz = np.load(prep_npz_path, allow_pickle=True)
-    prep = {k: prep_npz[k] for k in prep_npz.files}
-    prep["species_list"] = prep["species_list"].tolist()
-    prep["covariates"] = prep.get("covariates", None)
-    if prep["covariates"] is not None and prep["covariates"].size == 0:
-        prep["covariates"] = None
-    prep["busco"] = prep.get("busco", None)
-    if prep["busco"] is not None and prep["busco"].size == 0:
-        prep["busco"] = None
-    prep["pc_covariates"] = prep.get("pc_covariates", None)
-    if prep["pc_covariates"] is not None and prep["pc_covariates"].size == 0:
-        prep["pc_covariates"] = None
-    n_eff_val = prep.get("n_eff", np.nan)
-    if isinstance(n_eff_val, np.ndarray):
-        if n_eff_val.ndim == 0:
-            prep["n_eff"] = float(n_eff_val.item())
-        else:
-            prep["n_eff"] = float(n_eff_val[0]) if len(n_eff_val) > 0 else np.nan
-    else:
-        prep["n_eff"] = float(n_eff_val) if not np.isnan(n_eff_val) else np.nan
-    return prep
-
-
-def validate_prep_bundle(prep: dict) -> None:
-    """Validate species, phenotype, and covariance alignment."""
-
-    n_species = len(prep["species_list"])
-    phy = prep.get("phylo_cov")
-    pheno = prep.get("phenotype")
-    if phy is None or pheno is None:
-        raise ValueError(
-            "prep_npz is missing required keys 'phylo_cov' or 'phenotype'."
-        )
-    if phy.shape[0] != n_species or phy.shape[1] != n_species:
-        raise ValueError(
-            f"Mismatch between phylo_cov shape {phy.shape} and species_list length {n_species}."
-        )
-    if len(pheno) != n_species:
-        raise ValueError(
-            f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
-        )
 
 
 def write_checkpoint(rows: list[dict], checkpoint_path: Path) -> None:

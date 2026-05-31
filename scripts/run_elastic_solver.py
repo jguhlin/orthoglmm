@@ -17,7 +17,11 @@ import json
 import numpy as np
 import dendropy
 
-from orthoglmm.pipeline_io import load_count_matrix, matrix_to_predictors
+from orthoglmm.pipeline_io import (
+    load_count_matrix,
+    load_prep_bundle,
+    matrix_to_predictors,
+)
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.solver import assemble_design_matrix
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
@@ -159,16 +163,7 @@ def run_on_tree(
 
 def main(args: argparse.Namespace) -> None:
     """Main entry point for elastic solver."""
-    # Load prep data
-    prep_npz = np.load(args.prep_npz, allow_pickle=True)
-    prep = {k: prep_npz[k] for k in prep_npz.files}
-    prep["species_list"] = prep["species_list"].tolist()
-    prep["covariates"] = prep.get("covariates", None)
-    if prep["covariates"] is not None and prep["covariates"].size == 0:
-        prep["covariates"] = None
-    prep["busco"] = prep.get("busco", None)
-    if prep["busco"] is not None and prep["busco"].size == 0:
-        prep["busco"] = None
+    prep = load_prep_bundle(args.prep_npz)
 
     # Create elastic kernel from species tree
     print(f"Creating elastic kernel from species tree: {args.species_tree}")

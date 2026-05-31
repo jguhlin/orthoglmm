@@ -17,6 +17,7 @@ import dendropy
 import numpy as np
 import pandas as pd
 
+from orthoglmm.pipeline_io import load_prep_bundle
 from orthoglmm.statistics import bh_fdr, max_stat_empirical_p
 
 
@@ -74,23 +75,22 @@ def normalize_species_label(label: str) -> str:
     return re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
 
 
-def iter_gene_tree_paths(*, glob_expr: str | None = None, list_file: str | None = None) -> list[Path]:
+def iter_gene_tree_paths(
+    *, glob_expr: str | None = None, list_file: str | None = None
+) -> list[Path]:
     if list_file:
-        return [Path(line.strip()) for line in Path(list_file).read_text().splitlines() if line.strip()]
+        return [
+            Path(line.strip())
+            for line in Path(list_file).read_text().splitlines()
+            if line.strip()
+        ]
     if glob_expr:
         return [Path(p) for p in sorted(glob.glob(glob_expr))]
     raise ValueError("Provide gene_tree_glob or gene_tree_list")
 
 
 def load_prep_npz(path: str | Path) -> dict:
-    npz = np.load(path, allow_pickle=True)
-    prep = {k: npz[k] for k in npz.files}
-    if "species_list" in prep:
-        prep["species_list"] = [str(x) for x in prep["species_list"].tolist()]
-    for key in ("covariates", "busco", "pc_covariates", "bridge_weights"):
-        if key in prep and getattr(prep[key], "size", 0) == 0:
-            prep[key] = None
-    return prep
+    return load_prep_bundle(path)
 
 
 def load_gene_tree(path: str | Path) -> dendropy.Tree:
@@ -136,7 +136,9 @@ def build_node_candidates(
     for node in gene_tree.postorder_node_iter():
         if node.is_leaf():
             sp = normalize_species_label(_leaf_label(node))
-            node_species[node] = frozenset([sp]) if sp in species_to_idx else frozenset()
+            node_species[node] = (
+                frozenset([sp]) if sp in species_to_idx else frozenset()
+            )
             continue
         species_set: set[str] = set()
         for child in node.child_node_iter():
@@ -158,7 +160,15 @@ def build_node_candidates(
             continue
         if (q_in + q_out) < 1:
             continue
-        candidates.append(NodeCandidate(node_id=node_id, species=tuple(species), mask=mask, n_in=n_in, n_out=n_out))
+        candidates.append(
+            NodeCandidate(
+                node_id=node_id,
+                species=tuple(species),
+                mask=mask,
+                n_in=n_in,
+                n_out=n_out,
+            )
+        )
     return candidates
 
 
@@ -186,7 +196,11 @@ def prune_redundant_candidates(
     similarity = float(similarity)
     if similarity <= 0.0 or similarity > 1.0 or len(candidates) <= 1:
         return candidates
-    order = sorted(range(len(candidates)), key=lambda i: _raw_abs_score(y_subset, candidates[i].mask), reverse=True)
+    order = sorted(
+        range(len(candidates)),
+        key=lambda i: _raw_abs_score(y_subset, candidates[i].mask),
+        reverse=True,
+    )
     kept: list[int] = []
     for idx in order:
         mask = candidates[idx].mask
@@ -237,6 +251,7 @@ def _get_jax_screen_fn():
         return _JAX_SCREEN_FN
 
     import jax
+
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
 
@@ -294,16 +309,24 @@ def jax_ridge_screen_nodes(
         raise ValueError("z_matrix must be 2-D")
     n_nodes = int(z_matrix.shape[1])
     if n_nodes == 0:
-        return np.array([], dtype=float), np.array([], dtype=float), np.array([], dtype=float)
+        return (
+            np.array([], dtype=float),
+            np.array([], dtype=float),
+            np.array([], dtype=float),
+        )
     pad_nodes = int(config.node_screen_pad_nodes or 0)
     if pad_nodes <= 0:
         pad_nodes = _next_power_of_two(n_nodes)
     if pad_nodes < n_nodes:
-        raise ValueError("node_screen_pad_nodes cannot be smaller than the number of screened nodes")
+        raise ValueError(
+            "node_screen_pad_nodes cannot be smaller than the number of screened nodes"
+        )
 
     z = np.asarray(z_matrix, dtype=float)
     if pad_nodes > n_nodes:
-        z = np.pad(z, ((0, 0), (0, pad_nodes - n_nodes)), mode="constant", constant_values=0.0)
+        z = np.pad(
+            z, ((0, 0), (0, pad_nodes - n_nodes)), mode="constant", constant_values=0.0
+        )
     active = np.zeros((pad_nodes,), dtype=bool)
     active[:n_nodes] = True
 
@@ -317,7 +340,11 @@ def jax_ridge_screen_nodes(
         float(config.node_screen_ridge_lambda),
         int(config.node_screen_irls_steps),
     )
-    return np.asarray(beta[:n_nodes]), np.asarray(se[:n_nodes]), np.asarray(z_score[:n_nodes])
+    return (
+        np.asarray(beta[:n_nodes]),
+        np.asarray(se[:n_nodes]),
+        np.asarray(z_score[:n_nodes]),
+    )
 
 
 def select_candidates_with_screen(
@@ -354,21 +381,39 @@ def select_candidates_with_screen(
         for rank, idx in enumerate(order, start=1):
             cand = raw_selected[int(idx)]
             screen_meta[cand.node_id] = {
-                "screen_beta": float(beta[int(idx)]) if np.isfinite(beta[int(idx)]) else float("nan"),
-                "screen_se": float(se[int(idx)]) if np.isfinite(se[int(idx)]) else float("nan"),
-                "screen_z": float(z_score[int(idx)]) if np.isfinite(z_score[int(idx)]) else float("nan"),
+                "screen_beta": (
+                    float(beta[int(idx)])
+                    if np.isfinite(beta[int(idx)])
+                    else float("nan")
+                ),
+                "screen_se": (
+                    float(se[int(idx)]) if np.isfinite(se[int(idx)]) else float("nan")
+                ),
+                "screen_z": (
+                    float(z_score[int(idx)])
+                    if np.isfinite(z_score[int(idx)])
+                    else float("nan")
+                ),
                 "screen_rank": rank,
                 "screen_selected": int(idx) in selected_indices,
             }
-        selected = [raw_selected[i] for i in range(len(raw_selected)) if i in selected_indices]
+        selected = [
+            raw_selected[i] for i in range(len(raw_selected)) if i in selected_indices
+        ]
     else:
-        raise ValueError(f"Unsupported node_screen_backend: {config.node_screen_backend}")
+        raise ValueError(
+            f"Unsupported node_screen_backend: {config.node_screen_backend}"
+        )
 
-    return prune_redundant_candidates(
-        selected,
-        y_subset,
-        similarity=float(config.node_prune_similarity),
-    ), screen_meta, len(raw_selected)
+    return (
+        prune_redundant_candidates(
+            selected,
+            y_subset,
+            similarity=float(config.node_prune_similarity),
+        ),
+        screen_meta,
+        len(raw_selected),
+    )
 
 
 def select_candidate_subset(
@@ -378,11 +423,15 @@ def select_candidate_subset(
 ) -> list[NodeCandidate]:
     """Apply the calibrated candidate-selection rule used by observed/null scans."""
 
-    selected, _meta, _n_screened = select_candidates_with_screen(candidates, y_subset, config)
+    selected, _meta, _n_screened = select_candidates_with_screen(
+        candidates, y_subset, config
+    )
     return selected
 
 
-def _subset_covariates(prep: dict, indices: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+def _subset_covariates(
+    prep: dict, indices: np.ndarray
+) -> tuple[np.ndarray | None, np.ndarray | None]:
     cols: list[np.ndarray] = []
     busco = prep.get("busco")
     if busco is not None:
@@ -395,7 +444,11 @@ def _subset_covariates(prep: dict, indices: np.ndarray) -> tuple[np.ndarray | No
         cols.append(cov_arr[indices])
     out_cov = np.column_stack(cols) if cols else None
     weights = prep.get("bridge_weights")
-    out_weights = None if weights is None else np.asarray(weights, dtype=float).reshape(-1)[indices]
+    out_weights = (
+        None
+        if weights is None
+        else np.asarray(weights, dtype=float).reshape(-1)[indices]
+    )
     return out_cov, out_weights
 
 
@@ -421,7 +474,11 @@ def fit_node_membership(
 ) -> dict:
     from orthoglmm.solver import solve_glmm_robust
 
-    pad_target = config.pad_length if config.pad_length and config.pad_length > 0 else len(y_subset)
+    pad_target = (
+        config.pad_length
+        if config.pad_length and config.pad_length > 0
+        else len(y_subset)
+    )
     return solve_glmm_robust(
         np.asarray(z, dtype=float),
         np.asarray(y_subset, dtype=float),
@@ -455,7 +512,9 @@ def _scan_candidate_matrix(
         focal = z_matrix[:, j]
         cov = covariates
         if locked_matrix is not None and locked_matrix.size:
-            cov = locked_matrix if cov is None else np.column_stack([cov, locked_matrix])
+            cov = (
+                locked_matrix if cov is None else np.column_stack([cov, locked_matrix])
+            )
         res = fit_node_membership(
             focal,
             y_subset,
@@ -471,29 +530,31 @@ def _scan_candidate_matrix(
             beta_float = float(beta_val)
         except (TypeError, ValueError):
             beta_float = float("nan")
-        odds_ratio = float(np.exp(beta_float)) if np.isfinite(beta_float) else float("nan")
+        odds_ratio = (
+            float(np.exp(beta_float)) if np.isfinite(beta_float) else float("nan")
+        )
         if np.isfinite(stat):
             best = max(best, stat)
         p_in, p_out, q_in, q_out = _candidate_counts(y_subset, focal.astype(bool))
         row = {
-                "node_id": cand.node_id,
-                "n_in": cand.n_in,
-                "n_out": cand.n_out,
-                "p_in": p_in,
-                "p_out": p_out,
-                "q_in": q_in,
-                "q_out": q_out,
-                "beta": beta_val,
-                "se": res.get("se_beta"),
-                "z_score": z_beta,
-                "wald_p": res.get("wald_p"),
-                "odds_ratio": odds_ratio,
-                "converged": res.get("converged"),
-                "solver_method": res.get("solver_method"),
-                "solver_condition": res.get("solver_condition"),
-                "n_eff": res.get("n_eff"),
-                "node_species": ";".join(cand.species),
-            }
+            "node_id": cand.node_id,
+            "n_in": cand.n_in,
+            "n_out": cand.n_out,
+            "p_in": p_in,
+            "p_out": p_out,
+            "q_in": q_in,
+            "q_out": q_out,
+            "beta": beta_val,
+            "se": res.get("se_beta"),
+            "z_score": z_beta,
+            "wald_p": res.get("wald_p"),
+            "odds_ratio": odds_ratio,
+            "converged": res.get("converged"),
+            "solver_method": res.get("solver_method"),
+            "solver_condition": res.get("solver_condition"),
+            "n_eff": res.get("n_eff"),
+            "node_species": ";".join(cand.species),
+        }
         if screen_meta is not None:
             meta = screen_meta.get(cand.node_id, {})
             row.update(
@@ -509,7 +570,9 @@ def _scan_candidate_matrix(
     return rows, best
 
 
-def _permute_candidate_matrix(z_matrix: np.ndarray, blocks: list[Sequence[int]], rng: np.random.Generator) -> np.ndarray:
+def _permute_candidate_matrix(
+    z_matrix: np.ndarray, blocks: list[Sequence[int]], rng: np.random.Generator
+) -> np.ndarray:
     perm_idx = np.arange(z_matrix.shape[0], dtype=int)
     for block in blocks:
         idx = np.asarray(block, dtype=int)
@@ -519,7 +582,9 @@ def _permute_candidate_matrix(z_matrix: np.ndarray, blocks: list[Sequence[int]],
 
 
 def _stable_seed(label: str, seed: int) -> int:
-    label_seed = int.from_bytes(hashlib.blake2b(label.encode("utf-8"), digest_size=4).digest(), "little")
+    label_seed = int.from_bytes(
+        hashlib.blake2b(label.encode("utf-8"), digest_size=4).digest(), "little"
+    )
     return int(seed) ^ label_seed
 
 
@@ -546,7 +611,13 @@ def _null_max_stats(
         rng = np.random.default_rng(int(base_seed) ^ (int(b) * 0x9E3779B1))
         z_perm = _permute_candidate_matrix(z_matrix, blocks, rng)
         perm_candidates = [
-            NodeCandidate(c.node_id, c.species, z_perm[:, j].astype(bool), int(np.sum(z_perm[:, j])), int(z_perm.shape[0] - np.sum(z_perm[:, j])))
+            NodeCandidate(
+                c.node_id,
+                c.species,
+                z_perm[:, j].astype(bool),
+                int(np.sum(z_perm[:, j])),
+                int(z_perm.shape[0] - np.sum(z_perm[:, j])),
+            )
             for j, c in enumerate(candidates)
         ]
         perm_candidates = select_candidate_subset(perm_candidates, y_subset, config)
@@ -555,7 +626,9 @@ def _null_max_stats(
             continue
         keep_ids = [c.node_id for c in perm_candidates]
         id_to_col = {c.node_id: j for j, c in enumerate(candidates)}
-        z_keep = np.column_stack([z_perm[:, id_to_col[node_id]] for node_id in keep_ids])
+        z_keep = np.column_stack(
+            [z_perm[:, id_to_col[node_id]] for node_id in keep_ids]
+        )
         _, out[out_i] = _scan_candidate_matrix(
             candidates=perm_candidates,
             z_matrix=z_keep,
@@ -569,7 +642,9 @@ def _null_max_stats(
     return out, perm_idx_arr
 
 
-def _disjoint_candidates(candidates: list[NodeCandidate], locked_masks: list[np.ndarray]) -> list[NodeCandidate]:
+def _disjoint_candidates(
+    candidates: list[NodeCandidate], locked_masks: list[np.ndarray]
+) -> list[NodeCandidate]:
     if not locked_masks:
         return candidates
     out: list[NodeCandidate] = []
@@ -588,12 +663,17 @@ def scan_gene_tree(
     *,
     null_perm_indices: Sequence[int] | None = None,
     include_null_rows: bool = False,
-) -> tuple[dict, list[dict], list[dict]] | tuple[dict, list[dict], list[dict], list[dict]]:
+) -> (
+    tuple[dict, list[dict], list[dict]]
+    | tuple[dict, list[dict], list[dict], list[dict]]
+):
     tree_path = Path(tree_path)
     gene_tree = load_gene_tree(tree_path)
     species_list = list(prep["species_list"])
     counts = _species_counts(gene_tree)
-    carrier_indices = np.array([i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int)
+    carrier_indices = np.array(
+        [i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int
+    )
     og_id = tree_path.name.replace("_tree.txt", "").replace(".tree", "")
     if carrier_indices.size < (config.min_clade_size + config.min_out_size):
         summary = {
@@ -608,10 +688,16 @@ def scan_gene_tree(
 
     carrier_species = [species_list[i] for i in carrier_indices]
     y_subset = np.asarray(prep["phenotype"], dtype=float).reshape(-1)[carrier_indices]
-    phylo_subset = np.asarray(prep["phylo_cov"], dtype=float)[np.ix_(carrier_indices, carrier_indices)]
+    phylo_subset = np.asarray(prep["phylo_cov"], dtype=float)[
+        np.ix_(carrier_indices, carrier_indices)
+    ]
     covariates, weights = _subset_covariates(prep, carrier_indices)
-    eligible_candidates = build_node_candidates(gene_tree, carrier_species, y_subset, config)
-    candidates, screen_meta, n_nodes_screened = select_candidates_with_screen(eligible_candidates, y_subset, config)
+    eligible_candidates = build_node_candidates(
+        gene_tree, carrier_species, y_subset, config
+    )
+    candidates, screen_meta, n_nodes_screened = select_candidates_with_screen(
+        eligible_candidates, y_subset, config
+    )
     if not eligible_candidates or not candidates:
         summary = {
             "orthogroup_id": og_id,
@@ -624,9 +710,13 @@ def scan_gene_tree(
             return summary, [], [], []
         return summary, [], []
 
-    z_eligible = np.column_stack([cand.mask.astype(float) for cand in eligible_candidates])
+    z_eligible = np.column_stack(
+        [cand.mask.astype(float) for cand in eligible_candidates]
+    )
     selected_ids = {cand.node_id for cand in candidates}
-    selected_cols = [i for i, cand in enumerate(eligible_candidates) if cand.node_id in selected_ids]
+    selected_cols = [
+        i for i, cand in enumerate(eligible_candidates) if cand.node_id in selected_ids
+    ]
     z_matrix = z_eligible[:, selected_cols]
     node_rows, t_obs = _scan_candidate_matrix(
         candidates=candidates,
@@ -641,7 +731,9 @@ def scan_gene_tree(
 
     from orthoglmm.permutation import derive_clade_blocks
 
-    blocks = derive_clade_blocks(str(species_tree), carrier_species, target_blocks=int(config.clade_blocks))
+    blocks = derive_clade_blocks(
+        str(species_tree), carrier_species, target_blocks=int(config.clade_blocks)
+    )
     base_seed = _stable_seed(og_id, config.seed)
     null_stats, null_indices = _null_max_stats(
         candidates=eligible_candidates,
@@ -667,7 +759,12 @@ def scan_gene_tree(
         }
         for perm_index, t_null in zip(null_indices, null_stats)
     ]
-    best_row = max(node_rows, key=lambda r: abs(float(r["z_score"])) if np.isfinite(float(r["z_score"])) else -1.0)
+    best_row = max(
+        node_rows,
+        key=lambda r: (
+            abs(float(r["z_score"])) if np.isfinite(float(r["z_score"])) else -1.0
+        ),
+    )
     summary = {
         "orthogroup_id": og_id,
         "status": "ok",
@@ -694,18 +791,28 @@ def scan_gene_tree(
         row["p_scan"] = float(p_scan)
 
     step_rows: list[dict] = []
-    if config.run_stepwise and np.isfinite(p_scan) and p_scan <= float(config.stepwise_alpha):
+    if (
+        config.run_stepwise
+        and np.isfinite(p_scan)
+        and p_scan <= float(config.stepwise_alpha)
+    ):
         candidate_by_id = {cand.node_id: cand for cand in eligible_candidates}
-        locked_masks: list[np.ndarray] = [np.asarray(candidate_by_id[int(best_row["node_id"])].mask, dtype=float)]
+        locked_masks: list[np.ndarray] = [
+            np.asarray(candidate_by_id[int(best_row["node_id"])].mask, dtype=float)
+        ]
         locked_ids: list[int] = [int(best_row["node_id"])]
         for step in range(2, int(config.max_origins) + 1):
             remaining_eligible = _disjoint_candidates(eligible_candidates, locked_masks)
-            remaining_eligible = [c for c in remaining_eligible if c.node_id not in locked_ids]
+            remaining_eligible = [
+                c for c in remaining_eligible if c.node_id not in locked_ids
+            ]
             remaining = select_candidate_subset(remaining_eligible, y_subset, config)
             if not remaining:
                 break
             z_remaining = np.column_stack([c.mask.astype(float) for c in remaining])
-            z_remaining_eligible = np.column_stack([c.mask.astype(float) for c in remaining_eligible])
+            z_remaining_eligible = np.column_stack(
+                [c.mask.astype(float) for c in remaining_eligible]
+            )
             locked_matrix = np.column_stack(locked_masks)
             rows_step, t_step = _scan_candidate_matrix(
                 candidates=remaining,
@@ -730,7 +837,14 @@ def scan_gene_tree(
                 locked_matrix=locked_matrix,
             )
             p_step = max_stat_empirical_p(t_step, null_step)
-            best_step = max(rows_step, key=lambda r: abs(float(r["z_score"])) if np.isfinite(float(r["z_score"])) else -1.0)
+            best_step = max(
+                rows_step,
+                key=lambda r: (
+                    abs(float(r["z_score"]))
+                    if np.isfinite(float(r["z_score"]))
+                    else -1.0
+                ),
+            )
             step_rows.append(
                 {
                     "orthogroup_id": og_id,
@@ -742,7 +856,9 @@ def scan_gene_tree(
                     "beta": best_step.get("beta"),
                     "locked_node_ids": ";".join(map(str, locked_ids)),
                     "n_remaining_nodes": int(len(remaining)),
-                    "accepted": bool(np.isfinite(p_step) and p_step <= float(config.stepwise_alpha)),
+                    "accepted": bool(
+                        np.isfinite(p_step) and p_step <= float(config.stepwise_alpha)
+                    ),
                 }
             )
             if not (np.isfinite(p_step) and p_step <= float(config.stepwise_alpha)):
@@ -771,9 +887,13 @@ def _node_scan_worker_init(
     os.environ.setdefault("OMP_NUM_THREADS", str(threads))
     os.environ.setdefault("JAX_NUM_THREADS", str(threads))
     prev_xla = os.environ.get("XLA_FLAGS", "").strip()
-    eigen_flag = f"--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads={threads}"
+    eigen_flag = (
+        f"--xla_cpu_multi_thread_eigen=true intra_op_parallelism_threads={threads}"
+    )
     if "intra_op_parallelism_threads" not in prev_xla:
-        os.environ["XLA_FLAGS"] = (prev_xla + (" " if prev_xla else "") + eigen_flag).strip()
+        os.environ["XLA_FLAGS"] = (
+            prev_xla + (" " if prev_xla else "") + eigen_flag
+        ).strip()
     global _NODE_SCAN_WORKER_CTX
     _NODE_SCAN_WORKER_CTX = {
         "prep": prep,
@@ -843,9 +963,18 @@ def _run_scan_paths(
         max_workers=workers,
         mp_context=mp.get_context("spawn"),
         initializer=_node_scan_worker_init,
-        initargs=(prep, str(species_tree), config, null_perm_indices, include_null_rows, int(worker_threads)),
+        initargs=(
+            prep,
+            str(species_tree),
+            config,
+            null_perm_indices,
+            include_null_rows,
+            int(worker_threads),
+        ),
     ) as pool:
-        for summary, nodes, steps, nulls in pool.map(_node_scan_worker, [str(p) for p in paths]):
+        for summary, nodes, steps, nulls in pool.map(
+            _node_scan_worker, [str(p) for p in paths]
+        ):
             summary_rows.append(summary)
             node_rows.extend(nodes)
             step_rows.extend(steps)
@@ -938,7 +1067,9 @@ def run_node_scan_fit_shard(
 
     config = config or NodeScanConfig()
     if config.run_stepwise:
-        raise ValueError("Sharded node-scan fit/apply currently supports the primary scan only; pass --no-run-stepwise")
+        raise ValueError(
+            "Sharded node-scan fit/apply currently supports the primary scan only; pass --no-run-stepwise"
+        )
     prep = load_prep_npz(prep_npz)
     paths = iter_gene_tree_paths(glob_expr=gene_tree_glob, list_file=gene_tree_list)
     perm_indices = _shard_perm_indices(config.node_null_perms, shard_index, n_shards)
@@ -1020,13 +1151,19 @@ def run_node_scan_apply_shards(
     for _, row in summary_df.iterrows():
         og_id = row.get("orthogroup_id")
         t_obs = row.get("t_obs")
-        pool = null_df.loc[null_df["orthogroup_id"] == og_id, "t_null"].to_numpy(dtype=float)
+        pool = null_df.loc[null_df["orthogroup_id"] == og_id, "t_null"].to_numpy(
+            dtype=float
+        )
         p_values.append(max_stat_empirical_p(float(t_obs), pool))
         null_counts.append(int(np.sum(np.isfinite(pool))))
     summary_df["p_scan"] = p_values
-    summary_df["q_scan_bh"] = bh_fdr(summary_df["p_scan"].to_numpy(dtype=float, na_value=np.nan))
+    summary_df["q_scan_bh"] = bh_fdr(
+        summary_df["p_scan"].to_numpy(dtype=float, na_value=np.nan)
+    )
     summary_df["null_perms"] = null_counts
-    summary_df["min_p_resolution"] = [float(1.0 / (1.0 + n)) if n > 0 else float("nan") for n in null_counts]
+    summary_df["min_p_resolution"] = [
+        float(1.0 / (1.0 + n)) if n > 0 else float("nan") for n in null_counts
+    ]
     summary_df["node_null_task"] = "apply"
 
     out_prefix = Path(out_prefix)

@@ -9,28 +9,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
+from orthoglmm.pipeline_io import load_prep_bundle
 from scripts import run_ridge_solver as rrs  # type: ignore
 
 
 def load_prep(npz_path: Path) -> dict:
-    npz = np.load(npz_path, allow_pickle=True)
-    prep = {k: npz[k] for k in npz.files}
-    prep["species_list"] = prep["species_list"].tolist()
-    for key in ("covariates", "busco", "pc_covariates"):
-        if key in prep and prep[key].size == 0:
-            prep[key] = None
-    prep["n_eff"] = (
-        float(prep.get("n_eff", [math.nan])[0]) if "n_eff" in prep else math.nan
-    )
-    return prep
+    return load_prep_bundle(npz_path)
 
 
 def iter_chunks(paths: list[Path], chunk_size: int, start_chunk: int = 0):
