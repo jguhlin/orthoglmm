@@ -23,6 +23,7 @@ nav:
   - Home: index.md
   - Getting Started: getting-started.md
   - Inputs: inputs.md
+  - Recommended Research Workflow: research-workflow.md
   - Workflows:
       - Deterministic: workflows/deterministic.md
       - Bayesian: workflows/bayesian.md

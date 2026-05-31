@@ -80,6 +80,27 @@ def test_generate_predictors_multiple_copies_accumulate_counts():
     np.testing.assert_array_equal(np.asarray(x_presence), (expected > 0).astype(int))
 
 
+def test_generate_predictors_matches_species_prefixed_prokaryote_leaf_labels():
+    tree = _make_tree(
+        "(Acetobacterium_bakii_NZ_UHJK01000001.1_2371:1,"
+        "Acetobacterium_bakii_NZ_UHJK01000002.1_99:1,"
+        "Propionispira_raffinosivorans_DSM_20765_NZ_KB905847.1_74:1);"
+    )
+    species_list = [
+        "Acetobacterium_bakii",
+        "Propionispira_raffinosivorans_DSM_20765",
+        "Missing_species",
+    ]
+
+    counts = species_counts_from_tree(tree, species_list)
+    x_presence, x_copynumber = generate_predictors_from_tree(tree, species_list)
+
+    assert counts["Acetobacterium_bakii"] == 2
+    assert counts["Propionispira_raffinosivorans_DSM_20765"] == 1
+    np.testing.assert_array_equal(np.asarray(x_copynumber), [2, 1, 0])
+    np.testing.assert_array_equal(np.asarray(x_presence), [1, 1, 0])
+
+
 def test_predictor_helper_normalization_counts_and_reconciliation(monkeypatch):
     assert normalize_species_name(" A_a|gene_g1.t1 ") == "A_a"
     assert normalize_species_name("B_b_extra|gene") == "B_b"

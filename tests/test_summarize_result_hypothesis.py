@@ -42,14 +42,24 @@ def test_fmt_numeric_roundtrip(x):
 @settings(max_examples=150, deadline=None)
 @given(st.data())
 def test_significance_from_ci_basic(data):
-    lo = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10))
-    hi = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10))
+    lo = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10)
+    )
+    hi = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10)
+    )
     if lo > hi:
         lo, hi = hi, lo
-    ref = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10))
+    ref = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10)
+    )
 
     sig = _significance_from_ci(lo, hi, ref)
-    assert sig in {"+ (CI entirely above reference)", "- (CI entirely below reference)", "ns (CI overlaps reference)"}
+    assert sig in {
+        "+ (CI entirely above reference)",
+        "- (CI entirely below reference)",
+        "ns (CI overlaps reference)",
+    }
 
 
 def test_significance_from_ci_handles_nan():

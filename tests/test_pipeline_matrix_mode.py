@@ -32,4 +32,7 @@ def test_pipeline_matrix_mode_is_retired(tmp_path: Path):
     )
 
     assert proc.returncode != 0
-    assert "legacy Bayesian/SVI orthoglmm.pipeline workflow has been retired" in proc.stderr
+    assert (
+        "legacy Bayesian/SVI orthoglmm.pipeline workflow has been retired"
+        in proc.stderr
+    )

@@ -47,6 +47,8 @@ docs-serve = "env PIXI_CACHE_DIR=.pixi/rattler-cache mkdocs serve --dev-addr 127
 docs-build = "env PIXI_CACHE_DIR=.pixi/rattler-cache mkdocs build"
 bench-sim-demo = "python benchmarks/simulate_traits.py --species-list species_names.txt --cov-matrix covariance_matrix_new_regularized.txt --n-replicates 2 --lambda 0.8 --trait-prevalence 0.3 --effect-size 0.0 --mode both --output-csv benchmarks/results/demo_sim.csv --summary-csv benchmarks/results/demo_sim_summary.csv"
 pipeline = "python scripts/run_pipeline.py"
+sequence-triage = "python -m orthoglmm.tools flag-sequence-targets"
+node-scan = "python -m orthoglmm.tools node-scan"
 
 [tool.pixi.dependencies]
 jupyter = ">=1.1.1,<2"

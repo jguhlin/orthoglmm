@@ -44,6 +44,13 @@ def test_species_gene_from_leaf_matches_orthofinder_suffix_to_known_species():
         "Ectemnius_lituratus",
         "g3825",
     )
+    assert species_gene_from_leaf_for_species(
+        "Acetobacterium_bakii_NZ_UHJK01000001.1_2371",
+        ["Acetobacterium_bakii"],
+    ) == (
+        "Acetobacterium_bakii",
+        "Acetobacterium_bakii_NZ_UHJK01000001.1_2371",
+    )
 
 
 def test_gene_copy_counts_collapse_transcript_isoforms():
@@ -84,6 +91,19 @@ def test_sequence_length_for_label_matches_orthofinder_short_code_headers():
         sequence_length_for_label("Ectemnius_lituratus_Ectlit|g3825.t1", lengths) == 123
     )
     assert sequence_length_for_label("A_a|missing", lengths) is None
+
+
+def test_sequence_length_for_label_matches_species_prefixed_short_fasta_headers():
+    lengths = {"NZ_UHJK01000001.1_2371": 432}
+
+    assert (
+        sequence_length_for_label(
+            "Acetobacterium_bakii_NZ_UHJK01000001.1_2371",
+            lengths,
+            ["Acetobacterium_bakii"],
+        )
+        == 432
+    )
 
 
 def test_iter_gene_tree_paths_accepts_list_or_glob_and_requires_one_source(tmp_path):
@@ -367,6 +387,41 @@ def test_sequence_triage_gate1_allows_missing_single_copy_species(tmp_path):
     assert row["length_sd_pass"] is True
 
 
+def test_sequence_triage_matches_prokaryote_tree_labels_to_short_fasta_headers(
+    tmp_path,
+):
+    tree_path = tmp_path / "OGprok.tree"
+    tree_path.write_text(
+        "(A_a_NZ001.1_1:10,B_b_NZ002.1_1:8,C_c_NZ003.1_1:1,D_d_NZ004.1_1:1);",
+        encoding="utf-8",
+    )
+    seq_dir = tmp_path / "seq"
+    seq_dir.mkdir()
+    (seq_dir / "OGprok.fa").write_text(
+        ">NZ001.1_1\nMMMM\n>NZ002.1_1\nMMMM\n>NZ003.1_1\nMMMM\n>NZ004.1_1\nMMMM\n",
+        encoding="utf-8",
+    )
+    species_tree = _tree("(A_a:1,B_b:1,C_c:1,D_d:1);")
+    prep = {
+        "species_list": ["A_a", "B_b", "C_c", "D_d"],
+        "phenotype": np.array([1, 1, 0, 0], dtype=float),
+        "phylo_cov": np.eye(4, dtype=float),
+    }
+
+    row = triage_gene_tree(
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        rer_epsilon=0.0,
+    )
+
+    assert row["orthology_filter_pass"] is True
+    assert row["length_sd_pass"] is True
+    assert row["n_lengths"] == 4
+    assert np.isfinite(row["rer_mannwhitney_p"])
+
+
 def test_sequence_triage_gate1_rejects_paralogs_after_isoform_collapse(tmp_path):
     tree_path = tmp_path / "OGmulti_tree.txt"
     tree_path.write_text(
@@ -378,11 +433,20 @@ def test_sequence_triage_gate1_rejects_paralogs_after_isoform_collapse(tmp_path)
         "phylo_cov": np.eye(2, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, min_prevalence=0.5)
+    row = triage_gene_tree(
+        tree_path,
+        prep,
+        min_prevalence=0.5,
+        relaxed_max_copy=1,
+        relaxed_max_multicopy_species=0,
+    )
+    default_row = triage_gene_tree(tree_path, prep, min_prevalence=0.5)
 
     assert row["orthology_filter_pass"] is False
     assert row["max_gene_copy"] == 2
     assert row["recommendation"] == "ORTHOLOGY_FAIL"
+    assert default_row["orthology_filter_pass"] is True
+    assert default_row["relaxed_orthology_flag"] is True
 
 
 def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
@@ -405,15 +469,26 @@ def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
     }
 
     strict = triage_gene_tree(
-        tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        relaxed_max_copy=1,
+        relaxed_max_multicopy_species=0,
     )
     relaxed = triage_gene_tree(
         tree_path,
         prep,
         species_tree=species_tree,
         orthogroup_sequences_dir=seq_dir,
-        relaxed_max_copy=2,
         relaxed_max_multicopy_species=1,
+        rer_epsilon=0.0,
+    )
+    default_relaxed = triage_gene_tree(
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
         rer_epsilon=0.0,
     )
     expected = stats.mannwhitneyu(
@@ -425,6 +500,8 @@ def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
     assert relaxed["strict_orthology_filter_pass"] is False
     assert relaxed["relaxed_orthology_filter_pass"] is True
     assert relaxed["relaxed_orthology_flag"] is True
+    assert default_relaxed["orthology_filter_pass"] is True
+    assert default_relaxed["relaxed_orthology_flag"] is True
     assert relaxed["n_multicopy_species"] == 1
     assert relaxed["multicopy_species"] == "A_a"
     assert "relaxed_orthology_used:n_multicopy_species=1" in relaxed["diagnostics"]
@@ -929,6 +1006,9 @@ def test_run_sequence_triage_count_matrix_prefilter_skips_failed_tree_parse(tmp_
         species_tree=species_tree,
         orthogroup_sequences_dir=seq_dir,
         count_matrix=count_matrix,
+        relaxed_max_copy=1,
+        relaxed_max_multicopy_species=0,
+        disable_count_copy_prefilter=False,
         out_csv=tmp_path / "audit.csv",
         targets_csv=tmp_path / "targets.csv",
     )

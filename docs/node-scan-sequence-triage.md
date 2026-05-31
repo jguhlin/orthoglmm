@@ -37,7 +37,7 @@ triage is therefore confirmatory routing, not a new content-discovery claim.
 Run a primary node scan on per-orthogroup gene trees:
 
 ```bash
-orthoglmm-tools node-scan \
+pixi run node-scan \
   --prep-npz prep.npz \
   --gene-tree-glob 'Gene_Trees/*_tree.txt' \
   --species-tree SpeciesTree.tre \
@@ -49,6 +49,48 @@ orthoglmm-tools node-scan \
 Tree mode is required because node membership comes from internal clades in the
 orthogroup gene tree. Matrix-only content runs do not contain the topology
 needed for this follow-up.
+
+For reproducibility, use a TOML config for real node scans:
+
+```bash
+pixi run node-scan --write-config-template node_scan.toml
+pixi run node-scan --config node_scan.toml --dry-run
+pixi run node-scan --config node_scan.toml
+```
+
+Minimal TOML example:
+
+```toml
+[inputs]
+prep_npz = "runs/trait/prep.npz"
+orthofinder_results = "Results_May11"
+species_tree = "inputs/species_tree.nwk"
+
+[outputs]
+outdir = "node_scan"
+
+[scan]
+node_null_task = "full"
+node_null_perms = 200
+min_clade_size = 3
+min_out_size = 10
+min_total_positives = 2
+run_stepwise = true
+
+[performance]
+workers = 8
+worker_threads = 1
+pad_length = 89
+node_prefilter_topk = 128
+node_screen_topk = 16
+node_screen_pad_nodes = 128
+```
+
+When `orthofinder_results` is provided, the CLI discovers standard per-OG
+`Resolved_Gene_Trees` or `Gene_Trees` paths. When `outdir` is provided, it
+fills a standard `out_prefix` for the selected `node_null_task`, such as
+`node_scan/node_scan`, `node_scan/node_observed`, or
+`node_scan/node_null_0`. CLI flags override TOML values when both are provided.
 
 ### Statistical Model
 
@@ -179,7 +221,69 @@ orthogroup result.
 
 ### Sharded Primary Nulls
 
-Large primary-node null scans can be split into fit/apply jobs:
+For large trees, use the observed/nulls/apply workflow. It runs the observed
+scan once, then fits null-only shards that do not repeat observed node models in
+every shard:
+
+```bash
+# Observed scan only. Keep candidate-screening options identical to the null
+# shards except for --node-null-perms.
+orthoglmm-tools node-scan \
+  --prep-npz prep.npz \
+  --gene-tree-list top_trees.txt \
+  --species-tree SpeciesTree.tre \
+  --out-prefix results/node_observed \
+  --node-null-perms 0 \
+  --node-prefilter-topk 128 \
+  --node-screen-topk 8 \
+  --node-screen-pad-nodes 128 \
+  --workers 8 \
+  --worker-threads 1 \
+  --no-run-stepwise
+
+# Run this command once per shard, changing --node-null-shard-index.
+orthoglmm-tools node-scan \
+  --node-null-task fit-nulls \
+  --prep-npz prep.npz \
+  --gene-tree-list top_trees.txt \
+  --species-tree SpeciesTree.tre \
+  --out-prefix results/node_null_0 \
+  --node-null-shard-index 0 \
+  --node-null-n-shards 20 \
+  --node-null-perms 200 \
+  --node-prefilter-topk 128 \
+  --node-screen-topk 8 \
+  --node-screen-pad-nodes 128 \
+  --workers 8 \
+  --worker-threads 1 \
+  --no-run-stepwise
+
+orthoglmm-tools node-scan \
+  --node-null-task apply \
+  --observed-summary results/node_observed.node_scan_summary.csv \
+  --node-null-input 'results/node_null_*.node_scan_nulls.csv' \
+  --out-prefix results/node_scan_applied
+```
+
+`fit-nulls` uses the same fixed-trait clade row-shuffle null as the full scan,
+but it only writes `.node_scan_nulls.csv` and metadata. The final `apply` step
+combines those null rows with the observed `t_obs` values and recomputes
+`p_scan`, `q_scan_bh`, `null_perms`, and `min_p_resolution`.
+
+Candidate-screening options are part of the hypothesis test. Keep
+`--node-prefilter-*`, `--node-screen-*`, node gates, species/covariate inputs,
+and `--seed` identical between the observed and null-only shard commands. The
+only intended differences are `--node-null-task`, `--node-null-shard-index`,
+and the observed command's `--node-null-perms 0`.
+
+The fast profile above is appropriate for exploratory bacteria-scale follow-up.
+For a more exhaustive primary scan, increase `--node-screen-topk`, increase or
+disable `--node-prefilter-topk`, or use `--node-screen-backend none`; expect a
+substantial runtime increase because every retained node is fitted by the full
+solver in every null permutation.
+
+The older `fit/apply` path remains available and writes observed rows from each
+fit shard:
 
 ```bash
 orthoglmm-tools node-scan \
@@ -193,15 +297,9 @@ orthoglmm-tools node-scan \
   --workers 8 \
   --worker-threads 1 \
   --no-run-stepwise
-
-orthoglmm-tools node-scan \
-  --node-null-task apply \
-  --observed-summary results/node_null_0.node_scan_observed.csv \
-  --node-null-input 'results/node_null_*.node_scan_nulls.csv' \
-  --out-prefix results/node_scan_applied
 ```
 
-The fit/apply path currently applies to the primary single-node scan. Stepwise
+The sharded paths currently apply to the primary single-node scan. Stepwise
 secondary scans remain available in `--node-null-task full`; sharding secondary
 scans needs additional coordination because each step is conditional on the
 accepted primary node.
@@ -234,7 +332,7 @@ Run sequence triage after the main content scan when you want a small,
 supplemental handoff list for external sequence-evolution models:
 
 ```bash
-orthoglmm-tools flag-sequence-targets \
+pixi run sequence-triage \
   --prep-npz prep.npz \
   --gene-tree-glob 'Gene_Trees/*_tree.txt' \
   --species-tree SpeciesTree.tre \
@@ -247,11 +345,53 @@ orthoglmm-tools flag-sequence-targets \
 The command is pure Python/SciPy/Pandas/DendroPy. It does not import JAX or run
 the GLMM solver.
 
+For reproducibility, use a checked-in TOML config file for real runs:
+
+```bash
+pixi run sequence-triage --write-config-template sequence_followup.toml
+pixi run sequence-triage --config sequence_followup.toml --dry-run
+pixi run sequence-triage --config sequence_followup.toml
+```
+
+Minimal TOML example:
+
+```toml
+[inputs]
+prep_npz = "runs/trait/prep.npz"
+orthofinder_results = "Results_May11"
+species_tree = "inputs/species_tree.nwk"
+count_matrix = "inputs/gene_counts.tsv"
+
+[outputs]
+outdir = "sequence_followup"
+
+[orthology]
+strict_single_copy = false
+relaxed_max_copy = 2
+relaxed_max_multicopy_species = 2
+disable_count_copy_prefilter = true
+```
+
+When `orthofinder_results` is provided, the CLI discovers standard
+`Resolved_Gene_Trees`/`Gene_Trees` and `Orthogroup_Sequences` paths. When
+`outdir` is provided, it writes the standard audit, target, and stem-clade CSVs
+inside that directory. CLI flags override TOML values when both are provided.
+
 ### Three-Gate Funnel
 
 Gate 1: orthology.
 
-Gene-tree tips are collapsed to species-level gene counts. Strict mode requires:
+Gene-tree tips are collapsed to species-level gene counts. The default mode is
+near-single-copy: it permits a small number of species with two collapsed gene
+copies, which catches useful candidates in datasets where alternate
+transcripts, unresolved alleles, or minor annotation artifacts are represented
+as duplicate tips. By default:
+
+- `--relaxed-max-copy 2`
+- `--relaxed-max-multicopy-species 2`
+- the raw count matrix is used for metadata, not as a hard copy-number prefilter
+
+Strict mode is available with `--strict-single-copy`. It requires:
 
 \[
 \max_i(\text{copy}_{ig}) \le 1
@@ -266,7 +406,8 @@ and:
 \]
 
 The default minimum prevalence is `0.80`. This keeps sequence targets close to
-single-copy orthology while allowing modest missingness.
+single-copy orthology while allowing modest missingness and minor annotation
+noise.
 
 Gate 2: alignment safety.
 
@@ -325,23 +466,25 @@ The target CSV is sorted by `best_sequence_signal_fdr` and is meant to seed
 manual review or external sequence-model runs. The full audit CSV should be
 kept for denominators and failure-mode accounting.
 
-### Relaxed Near-Single-Copy Mode
+### Strict Single-Copy Mode
 
-Some real datasets encode alternate transcripts, unresolved alleles, or small
-annotation artifacts as two copies in a few species. Keep strict mode as the
-default, and opt into relaxed mode explicitly:
+The default is intentionally rewarding for discovery and validation: it allows
+near-single-copy genes while marking rows that needed relaxed orthology. For a
+pure 1:1-only funnel, opt into strict mode explicitly:
 
 ```bash
 orthoglmm-tools flag-sequence-targets ... \
-  --relaxed-max-copy 2 \
-  --relaxed-max-multicopy-species 2 \
-  --disable-count-copy-prefilter
+  --strict-single-copy
 ```
 
-Relaxed mode still collapses transcript suffixes before counting genes. Species
-with more than one collapsed gene are allowed only up to the configured count
-or fraction threshold, and one representative copy per species is chosen by
-sequence-length consistency. Relaxed rows are marked with:
+Strict mode sets `--relaxed-max-copy 1`, disallows multi-copy species, and uses
+the raw count matrix as a hard copy-number prefilter when a count matrix is
+provided.
+
+The default near-single-copy mode still collapses transcript suffixes before
+counting genes. Species with more than one collapsed gene are allowed only up
+to the configured count or fraction threshold, and one representative copy per
+species is chosen by sequence-length consistency. Relaxed rows are marked with:
 
 - `relaxed_orthology_flag`
 - `n_multicopy_species`
@@ -349,8 +492,9 @@ sequence-length consistency. Relaxed rows are marked with:
 - `multicopy_species`
 - `relaxed_orthology_used` in `diagnostics`
 
-This mode is what allows near-single-copy genes such as *Prestin/SLC26A5* to be
-prioritized despite a small number of two-copy annotation cases.
+This default behavior is what allows near-single-copy genes such as
+*Prestin/SLC26A5* to be prioritized despite a small number of two-copy
+annotation cases.
 
 ### Internal/Stem RER Diagnostics
 

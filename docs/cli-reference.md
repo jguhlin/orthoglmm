@@ -17,11 +17,12 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--phenotype-file` | Trait CSV/TSV. |
 | `--phenotype-columns` | One or more phenotype column names (space-separated). |
 | `--gene-tree-glob` / `--gene-tree-list` / `--count-matrix` | Gene data source (pick one). |
-| `--config` | Optional JSON/YAML config file. Keys match CLI option names; CLI flags override config values. |
-| `--write-config-template` | Write a starter YAML config and exit. Does not require the normal pipeline inputs. |
+| `--config` | Optional TOML/JSON/YAML config file. Keys match CLI option names; CLI flags override config values. |
+| `--write-config-template` | Write a starter TOML/YAML config and exit. Does not require the normal pipeline inputs. |
 | `--preset` | Calibration budget preset: `smoke`, `standard`, or `deep`. |
 | `--dry-run` | Print the exact step commands without executing them. |
 | `--outdir` | Output directory (default: `runs/`). |
+| `--out-format` | Solver output format: `csv`, `parquet`, or `both` (default `both`). |
 | `--covariate-columns` | Extra covariates from phenotype file. |
 | `--busco-column` | BUSCO completeness column. |
 | `--species-tree` | Species tree (Newick) for clade-block calibration. |
@@ -43,33 +44,38 @@ Preset budgets:
 | `standard` | Routine exploratory runs | 400 | 200 | 3 | 10 |
 | `deep` | Production validation depth | 400 | 1000 | 10 | 1000 |
 
-Config files can be flat or grouped by section; leaf keys are normal CLI option names:
+Config files can be flat or grouped by section; leaf keys are normal CLI option names. TOML is recommended for reproducible runs:
 
-```yaml
-inputs:
-  species_list: species.txt
-  cov_matrix: cov.txt
-  phenotype_file: traits.tsv
-  phenotype_columns: [TraitA, TraitB]
-gene_data:
-  count_matrix: gene_counts.tsv
-calibration:
-  preset: deep
-  solver_null_scheme: auto
-output:
-  outdir: runs/mammals
+```toml
+[inputs]
+species_list = "species.txt"
+cov_matrix = "cov.txt"
+phenotype_file = "traits.tsv"
+phenotype_columns = ["TraitA", "TraitB"]
+species_tree = "species_tree.nwk"
+
+[gene_data]
+count_matrix = "gene_counts.tsv"
+
+[calibration]
+preset = "deep"
+solver_null_scheme = "auto"
+
+[output]
+outdir = "runs/mammals"
+out_format = "both"
 ```
 
 Generate a template with:
 
 ```bash
-pixi run pipeline --write-config-template run.yaml
+pixi run pipeline --write-config-template run.toml
 ```
 
 Preview the planned commands with:
 
 ```bash
-pixi run pipeline --config run.yaml --dry-run
+pixi run pipeline --config run.toml --dry-run
 ```
 
 ## `scripts/prepare_data.py`
@@ -127,16 +133,20 @@ The `orthoglmm-pipeline` console script, wrapper shims, and runnable `python -m 
 Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.
 
 ## Utility commands
+- `orthoglmm-tools doctor ...` – check the local environment and validate TOML/YAML/JSON configs before launching runs.
 - `orthoglmm-tools evaluate-null ...` – summarize null suite uniformity.
 - `orthoglmm-tools summarize-og ...` – pretty-print per-OG JSON.
 - `orthoglmm-tools build-node-calibrator ...` – pool node-level null z-scores and build isotonic calibrators.
+- `orthoglmm-tools node-scan ...` – run internal-node max-stat scans. Use `--node-null-task fit-nulls` plus a separate observed-only run and `--node-null-task apply` for large sharded primary-node nulls.
 - `orthoglmm-tools prep-tree ...` – alias/prune/graft species trees to match a species list.
 - `orthoglmm-tools tree-batch-rename ...` – batch rename/prune tips across gene/species trees.
 - `orthoglmm-tools tree-sweep-run ...` – run deterministic sweeps across alternative species trees.
 - `orthoglmm-tools tree-sweep-summary ...` – summarize concordance across tree/covariance runs.
 - `orthoglmm-tools trait-evolution ...` – fit continuous trait evolution models (BM/OU/EB/etc) via R.
 - `orthoglmm-tools residualize-trait ...` – regress or SMA-residualize phenotypes against covariates.
-- `orthoglmm-tools flag-sequence-targets ...` – route single-copy, alignment-safe OGs to sequence-model follow-up using terminal/path RER tests and optional stem-clade RER scans. Use the opt-in relaxed flags for near-single-copy genes with a small number of duplicated annotation artifacts.
+- `orthoglmm-tools flag-sequence-targets ...` – route near-single-copy, alignment-safe OGs to sequence-model follow-up using terminal/path RER tests and optional stem-clade RER scans. The default allows minor duplicate annotation artifacts; use `--strict-single-copy` for a pure 1:1-only funnel.
+- `pixi run sequence-triage --config sequence_followup.toml` – recommended sequence follow-up interface via a reproducible TOML file. Generate a starter with `pixi run sequence-triage --write-config-template sequence_followup.toml`; inspect it with `--dry-run`.
+- `pixi run node-scan --config node_scan.toml` – recommended internal-node scan interface via TOML. Generate a starter with `pixi run node-scan --write-config-template node_scan.toml`; inspect it with `--dry-run`.
 - `pixi run bench-laplace` – micro-benchmark deterministic solver speed.
 - `python -m orthoglmm.qq_plots --input ...` – generate QQ plots and λGC tables.
 - `python scripts/summarize_candidates.py` – render PDF/Markdown summaries per candidate list.

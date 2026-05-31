@@ -57,7 +57,9 @@ def test_qq_data_monotone_and_shape(pvals):
         min_size=0,
         max_size=200,
     ),
-    tail_fraction=st.floats(allow_nan=False, allow_infinity=False, min_value=0.001, max_value=0.999),
+    tail_fraction=st.floats(
+        allow_nan=False, allow_infinity=False, min_value=0.001, max_value=0.999
+    ),
 )
 def test_lambda_tail_from_p_permutation_invariant_and_finite(pvals, tail_fraction):
     arr = np.array(pvals, dtype=float)

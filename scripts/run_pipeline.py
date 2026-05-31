@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import textwrap
+import tomllib
 from pathlib import Path
 
 
@@ -157,7 +158,7 @@ def build_solver_command(
         "--out-csv",
         stats_csv,
         "--out-format",
-        "both",
+        args.out_format,
         "--out-meta",
         solver_meta,
     ]
@@ -243,7 +244,7 @@ def _flatten_config_mapping(
 
 
 def load_pipeline_config(path: str | Path) -> dict[str, object]:
-    """Load a flat pipeline config from JSON or YAML.
+    """Load a flat pipeline config from TOML, JSON, or YAML.
 
     Config keys use argparse destinations, so both `species_list` and
     `species-list` are accepted. Nested sections are only organizational; the
@@ -258,16 +259,23 @@ def load_pipeline_config(path: str | Path) -> dict[str, object]:
             f"Could not read pipeline config {config_path}: {exc}"
         ) from exc
 
-    if config_path.suffix.lower() == ".json":
+    suffix = config_path.suffix.lower()
+    if suffix == ".toml":
+        data = tomllib.loads(text)
+    elif suffix == ".json":
         data = json.loads(text)
-    else:
+    elif suffix in {".yaml", ".yml"}:
         try:
             import yaml
         except ImportError as exc:
             raise ValueError(
-                "YAML pipeline configs require PyYAML; use .json or install PyYAML"
+                "YAML pipeline configs require PyYAML; use .toml/.json or install PyYAML"
             ) from exc
         data = yaml.safe_load(text)
+    else:
+        raise ValueError(
+            f"Unsupported pipeline config extension for {config_path}; use .toml, .json, .yaml, or .yml"
+        )
 
     if data is None:
         return {}
@@ -345,8 +353,46 @@ def apply_pipeline_defaults(args: argparse.Namespace) -> argparse.Namespace:
     return args
 
 
-def pipeline_config_template() -> str:
-    """Return a YAML pipeline config template with production-safe defaults."""
+def pipeline_config_template(path: str | Path | None = None) -> str:
+    """Return a pipeline config template with production-safe defaults."""
+
+    suffix = Path(path).suffix.lower() if path is not None else ".toml"
+    if suffix == ".toml":
+        return textwrap.dedent(
+            """\
+            # OrthoGLMM one-command pipeline config.
+            # Run with:
+            # pixi run pipeline --config run.toml --dry-run
+            # pixi run pipeline --config run.toml
+
+            [inputs]
+            species_list = "species_list.txt"
+            cov_matrix = "covariance_matrix.txt"
+            phenotype_file = "phenotypes.tsv"
+            phenotype_columns = ["TraitA", "TraitB"]
+            species_tree = "SpeciesTree.tre"
+
+            [gene_data]
+            # Pick exactly one gene data source.
+            gene_tree_glob = "data/OG*_tree.txt"
+            # gene_tree_list = "gene_trees.txt"
+            # count_matrix = "Orthogroups.GeneCount.tsv"
+            # count_matrix_sep = "\\t"
+
+            [covariates]
+            # covariate_columns = ["GC"]
+            # busco_column = "BUSCO"
+
+            [calibration]
+            preset = "standard"
+            solver_null_scheme = "auto"
+            solver_null_binning = "auto"
+
+            [output]
+            outdir = "runs/orthoglmm"
+            out_format = "both"
+            """
+        )
 
     return textwrap.dedent(
         """\
@@ -379,16 +425,17 @@ def pipeline_config_template() -> str:
         solver_null_binning: auto
 
         outdir: runs/orthoglmm
+        out_format: both
         """
     )
 
 
 def write_pipeline_config_template(path: str | Path) -> Path:
-    """Write a YAML config template and return its path."""
+    """Write a config template and return its path."""
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(pipeline_config_template())
+    out_path.write_text(pipeline_config_template(out_path))
     return out_path
 
 
@@ -470,24 +517,24 @@ Examples:
     --covariate-columns GC --busco-column BUSCO \\
     --solver-null-scheme fixed_trait_clade --species-tree species.tre
 
-  # Config file with CLI override:
-  pixi run pipeline --config runs/marine.yaml --preset deep --outdir runs/marine_deep
+  # TOML config file with CLI override:
+  pixi run pipeline --config runs/marine.toml --preset deep --outdir runs/marine_deep
 
   # Generate a starter config:
-  pixi run pipeline --write-config-template run.yaml
+  pixi run pipeline --write-config-template run.toml
 """,
     )
 
     p.add_argument(
         "--write-config-template",
         default=None,
-        help="Write a starter YAML config and exit without running the pipeline",
+        help="Write a starter TOML/YAML config and exit without running the pipeline. TOML is recommended.",
     )
     p.add_argument(
         "--config",
         default=None,
         help=(
-            "Optional JSON/YAML config file. Keys match CLI option names; "
+            "Optional TOML/JSON/YAML config file. Keys match CLI option names; "
             "CLI flags override config values."
         ),
     )
@@ -652,6 +699,12 @@ Examples:
     out = p.add_argument_group("output")
     out.add_argument(
         "--outdir", default="runs", help="Output directory (default: runs/)"
+    )
+    out.add_argument(
+        "--out-format",
+        choices=["csv", "parquet", "both"],
+        default="both",
+        help="Genome-wide solver output format (default: both). Use csv for dependency-light smoke runs.",
     )
     out.add_argument(
         "--dry-run",

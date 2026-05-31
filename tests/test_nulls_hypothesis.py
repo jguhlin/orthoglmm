@@ -16,14 +16,18 @@ def test_mid_p_upper_monotone_in_obs(data):
     n = data.draw(st.integers(min_value=1, max_value=200))
     pool = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
             min_size=n,
             max_size=n,
         )
     )
     obs = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
             min_size=2,
             max_size=40,
         )
@@ -44,14 +48,18 @@ def test_lambda_null_quantile_monotone_in_obs(data):
     n = data.draw(st.integers(min_value=1, max_value=200))
     pool = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
             min_size=n,
             max_size=n,
         )
     )
     obs = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
             min_size=2,
             max_size=40,
         )
@@ -59,7 +67,9 @@ def test_lambda_null_quantile_monotone_in_obs(data):
 
     pool_arr = np.array(pool, dtype=float)
     obs_arr = np.sort(np.array(obs, dtype=float))
-    pvals = np.array([lambda_null_quantile(float(z), pool_arr) for z in obs_arr], dtype=float)
+    pvals = np.array(
+        [lambda_null_quantile(float(z), pool_arr) for z in obs_arr], dtype=float
+    )
 
     assert np.all(np.isfinite(pvals))
     assert np.all((pvals > 0) & (pvals <= 1))
@@ -72,14 +82,18 @@ def test_mid_p_vector_bounds_and_equivalence(data):
     n = data.draw(st.integers(min_value=1, max_value=200))
     pool = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-10, max_value=10
+            ),
             min_size=n,
             max_size=n,
         )
     )
     obs = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-10, max_value=10
+            ),
             min_size=1,
             max_size=50,
         )
@@ -92,7 +106,9 @@ def test_mid_p_vector_bounds_and_equivalence(data):
     assert np.all(np.isfinite(vec))
     assert np.all((vec > 0) & (vec <= 1))
     for z, v in zip(obs_arr, vec):
-        np.testing.assert_allclose(v, lambda_null_quantile(float(z), pool_arr), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            v, lambda_null_quantile(float(z), pool_arr), rtol=0, atol=1e-12
+        )
 
 
 @settings(max_examples=200, deadline=None)
@@ -101,14 +117,18 @@ def test_isotonic_decreasing_fit_monotone_and_bounds(data):
     n = data.draw(st.integers(min_value=1, max_value=80))
     x = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
             min_size=n,
             max_size=n,
         )
     )
     y = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
             min_size=n,
             max_size=n,
         )
@@ -132,14 +152,18 @@ def test_isotonic_decreasing_fit_idempotent_on_monotone(data):
     n = data.draw(st.integers(min_value=1, max_value=80))
     x = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
             min_size=n,
             max_size=n,
         )
     )
     y = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
             min_size=n,
             max_size=n,
         )
@@ -167,7 +191,9 @@ def test_apply_isotonic_calibrator_bounds_and_endpoints(data):
     n = data.draw(st.integers(min_value=1, max_value=60))
     z_grid = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-10, max_value=10
+            ),
             min_size=n,
             max_size=n,
         )
@@ -181,7 +207,9 @@ def test_apply_isotonic_calibrator_bounds_and_endpoints(data):
     )
     z_scores = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
             min_size=1,
             max_size=80,
         )
@@ -198,7 +226,9 @@ def test_apply_isotonic_calibrator_bounds_and_endpoints(data):
 
     z_min = float(np.min(z_grid_arr))
     z_max = float(np.max(z_grid_arr))
-    edge = apply_isotonic_calibrator(np.array([z_min - 1000, z_max + 1000], dtype=float), calib)
+    edge = apply_isotonic_calibrator(
+        np.array([z_min - 1000, z_max + 1000], dtype=float), calib
+    )
     np.testing.assert_allclose(edge[0], p_grid_arr[0], rtol=0, atol=1e-12)
     np.testing.assert_allclose(edge[1], p_grid_arr[-1], rtol=0, atol=1e-12)
 

@@ -5,7 +5,9 @@ from orthoglmm import solver
 
 
 def _basic_options():
-    return solver.SolverOptions(maxiter=200, pql_iterations=1, use_newton=True, use_firth=False)
+    return solver.SolverOptions(
+        maxiter=200, pql_iterations=1, use_newton=True, use_firth=False
+    )
 
 
 @settings(max_examples=40, deadline=None)
@@ -14,7 +16,13 @@ def test_fit_glmm_laplace_bernoulli_returns_finite(data):
     n = data.draw(st.integers(min_value=8, max_value=20))
     x = np.array(
         data.draw(
-            st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
         ),
         dtype=float,
     )
@@ -38,7 +46,13 @@ def test_fit_glmm_laplace_poisson_returns_finite(data):
     n = data.draw(st.integers(min_value=8, max_value=20))
     x = np.array(
         data.draw(
-            st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1.5, max_value=1.5), min_size=n, max_size=n)
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-1.5, max_value=1.5
+                ),
+                min_size=n,
+                max_size=n,
+            )
         ),
         dtype=float,
     )
@@ -63,7 +77,9 @@ def test_solve_ridge_fallback_with_covariates_and_weights_gaussian():
     y = 0.5 * x + 0.2 * cov[:, 0] - 0.1 * cov[:, 1] + rng.normal(scale=0.1, size=n)
     weights = rng.uniform(0.5, 2.0, size=n)
 
-    out = solver.solve_ridge_fallback(x, y, family="gaussian", ridge_lambda=0.3, covariates=cov, sample_weight=weights)
+    out = solver.solve_ridge_fallback(
+        x, y, family="gaussian", ridge_lambda=0.3, covariates=cov, sample_weight=weights
+    )
     if out.get("error"):
         # sklearn not installed in some environments
         return

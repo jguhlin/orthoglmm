@@ -10,15 +10,29 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
-import re
 from typing import Sequence
+import warnings
 
 import dendropy
 import numpy as np
 import pandas as pd
 
 from orthoglmm.pipeline_io import load_prep_bundle
+from orthoglmm.species_labels import match_species_from_label, normalize_species_label
 from orthoglmm.statistics import bh_fdr, max_stat_empirical_p
+
+
+NODE_NULL_COLUMNS = [
+    "orthogroup_id",
+    "phase",
+    "step",
+    "perm_index",
+    "t_null",
+    "t_obs",
+    "node_null_task",
+    "node_null_shard_index",
+    "node_null_n_shards",
+]
 
 
 @dataclass
@@ -62,19 +76,6 @@ def _leaf_label(leaf) -> str:
     return getattr(leaf, "label", None) or ""
 
 
-def normalize_species_label(label: str) -> str:
-    """Normalize a gene-tree leaf to the species label convention used elsewhere."""
-
-    base = (label or "").strip()
-    if "|" in base:
-        base = base.split("|", 1)[0].strip()
-        parts = [p for p in base.split("_") if p]
-        if len(parts) >= 2:
-            return f"{parts[0]}_{parts[1]}"
-        return base
-    return re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
-
-
 def iter_gene_tree_paths(
     *, glob_expr: str | None = None, list_file: str | None = None
 ) -> list[Path]:
@@ -104,11 +105,14 @@ def load_gene_tree(path: str | Path) -> dendropy.Tree:
     )
 
 
-def _species_counts(gene_tree: dendropy.Tree) -> dict[str, int]:
+def _species_counts(
+    gene_tree: dendropy.Tree, species_list: Sequence[str]
+) -> dict[str, int]:
     counts: dict[str, int] = {}
     for leaf in gene_tree.leaf_node_iter():
-        sp = normalize_species_label(_leaf_label(leaf))
-        counts[sp] = counts.get(sp, 0) + 1
+        sp = match_species_from_label(_leaf_label(leaf), species_list)
+        if sp is not None:
+            counts[sp] = counts.get(sp, 0) + 1
     return counts
 
 
@@ -135,7 +139,7 @@ def build_node_candidates(
     node_id = 0
     for node in gene_tree.postorder_node_iter():
         if node.is_leaf():
-            sp = normalize_species_label(_leaf_label(node))
+            sp = match_species_from_label(_leaf_label(node), carrier_species)
             node_species[node] = (
                 frozenset([sp]) if sp in species_to_idx else frozenset()
             )
@@ -318,9 +322,7 @@ def jax_ridge_screen_nodes(
     if pad_nodes <= 0:
         pad_nodes = _next_power_of_two(n_nodes)
     if pad_nodes < n_nodes:
-        raise ValueError(
-            "node_screen_pad_nodes cannot be smaller than the number of screened nodes"
-        )
+        pad_nodes = _next_power_of_two(n_nodes)
 
     z = np.asarray(z_matrix, dtype=float)
     if pad_nodes > n_nodes:
@@ -642,6 +644,72 @@ def _null_max_stats(
     return out, perm_idx_arr
 
 
+def scan_gene_tree_nulls_only(
+    tree_path: str | Path,
+    prep: dict,
+    species_tree: str | Path,
+    config: NodeScanConfig,
+    *,
+    null_perm_indices: Sequence[int] | None = None,
+) -> list[dict]:
+    """Generate primary max-stat null rows without refitting observed nodes."""
+
+    tree_path = Path(tree_path)
+    gene_tree = load_gene_tree(tree_path)
+    species_list = list(prep["species_list"])
+    counts = _species_counts(gene_tree, species_list)
+    carrier_indices = np.array(
+        [i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int
+    )
+    og_id = tree_path.name.replace("_tree.txt", "").replace(".tree", "")
+    if carrier_indices.size < (config.min_clade_size + config.min_out_size):
+        return []
+
+    carrier_species = [species_list[i] for i in carrier_indices]
+    y_subset = np.asarray(prep["phenotype"], dtype=float).reshape(-1)[carrier_indices]
+    phylo_subset = np.asarray(prep["phylo_cov"], dtype=float)[
+        np.ix_(carrier_indices, carrier_indices)
+    ]
+    covariates, weights = _subset_covariates(prep, carrier_indices)
+    eligible_candidates = build_node_candidates(
+        gene_tree, carrier_species, y_subset, config
+    )
+    if not eligible_candidates:
+        return []
+
+    z_eligible = np.column_stack(
+        [cand.mask.astype(float) for cand in eligible_candidates]
+    )
+
+    from orthoglmm.permutation import derive_clade_blocks
+
+    blocks = derive_clade_blocks(
+        str(species_tree), carrier_species, target_blocks=int(config.clade_blocks)
+    )
+    null_stats, null_indices = _null_max_stats(
+        candidates=eligible_candidates,
+        z_matrix=z_eligible,
+        y_subset=y_subset,
+        phylo_subset=phylo_subset,
+        covariates=covariates,
+        weights=weights,
+        config=config,
+        blocks=blocks,
+        base_seed=_stable_seed(og_id, config.seed),
+        perm_indices=null_perm_indices,
+    )
+    return [
+        {
+            "orthogroup_id": og_id,
+            "phase": "primary",
+            "step": 1,
+            "perm_index": int(perm_index),
+            "t_null": float(t_null),
+        }
+        for perm_index, t_null in zip(null_indices, null_stats)
+    ]
+
+
 def _disjoint_candidates(
     candidates: list[NodeCandidate], locked_masks: list[np.ndarray]
 ) -> list[NodeCandidate]:
@@ -670,7 +738,7 @@ def scan_gene_tree(
     tree_path = Path(tree_path)
     gene_tree = load_gene_tree(tree_path)
     species_list = list(prep["species_list"])
-    counts = _species_counts(gene_tree)
+    counts = _species_counts(gene_tree, species_list)
     carrier_indices = np.array(
         [i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int
     )
@@ -881,6 +949,7 @@ def _node_scan_worker_init(
     config: NodeScanConfig,
     null_perm_indices: np.ndarray | None,
     include_null_rows: bool,
+    nulls_only: bool,
     worker_threads: int,
 ) -> None:
     threads = max(1, int(worker_threads))
@@ -901,12 +970,22 @@ def _node_scan_worker_init(
         "config": config,
         "null_perm_indices": null_perm_indices,
         "include_null_rows": include_null_rows,
+        "nulls_only": nulls_only,
     }
 
 
 def _node_scan_worker(path: str) -> tuple[dict, list[dict], list[dict], list[dict]]:
     if _NODE_SCAN_WORKER_CTX is None:
         raise RuntimeError("node scan worker was not initialized")
+    if _NODE_SCAN_WORKER_CTX["nulls_only"]:
+        nulls = scan_gene_tree_nulls_only(
+            path,
+            _NODE_SCAN_WORKER_CTX["prep"],
+            _NODE_SCAN_WORKER_CTX["species_tree"],
+            _NODE_SCAN_WORKER_CTX["config"],
+            null_perm_indices=_NODE_SCAN_WORKER_CTX["null_perm_indices"],
+        )
+        return {}, [], [], nulls
     result = scan_gene_tree(
         path,
         _NODE_SCAN_WORKER_CTX["prep"],
@@ -932,6 +1011,7 @@ def _run_scan_paths(
     null_perm_indices: np.ndarray | None = None,
     include_null_rows: bool = False,
     worker_threads: int = 1,
+    nulls_only: bool = False,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     summary_rows: list[dict] = []
     node_rows: list[dict] = []
@@ -940,6 +1020,17 @@ def _run_scan_paths(
     workers = max(1, int(workers))
     if workers == 1 or len(paths) <= 1:
         for path in paths:
+            if nulls_only:
+                null_rows.extend(
+                    scan_gene_tree_nulls_only(
+                        path,
+                        prep,
+                        species_tree,
+                        config,
+                        null_perm_indices=null_perm_indices,
+                    )
+                )
+                continue
             result = scan_gene_tree(
                 path,
                 prep,
@@ -969,13 +1060,15 @@ def _run_scan_paths(
             config,
             null_perm_indices,
             include_null_rows,
+            bool(nulls_only),
             int(worker_threads),
         ),
     ) as pool:
         for summary, nodes, steps, nulls in pool.map(
             _node_scan_worker, [str(p) for p in paths]
         ):
-            summary_rows.append(summary)
+            if summary:
+                summary_rows.append(summary)
             node_rows.extend(nodes)
             step_rows.extend(steps)
             null_rows.extend(nulls)
@@ -1010,6 +1103,7 @@ def run_node_scan(
         ok = summary_df["p_scan"].to_numpy(dtype=float, na_value=np.nan)
         summary_df["q_scan_bh"] = bh_fdr(ok)
     out_prefix = Path(out_prefix)
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
     outputs = {
         "summary": out_prefix.with_suffix(".node_scan_summary.csv"),
         "nodes": out_prefix.with_suffix(".node_scan_nodes.csv"),
@@ -1089,6 +1183,7 @@ def run_node_scan_fit_shard(
         summary["node_null_n_shards"] = int(n_shards)
 
     out_prefix = Path(out_prefix)
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
     outputs = {
         "summary": out_prefix.with_suffix(".node_scan_observed.csv"),
         "nodes": out_prefix.with_suffix(".node_scan_nodes.csv"),
@@ -1097,7 +1192,9 @@ def run_node_scan_fit_shard(
     }
     pd.DataFrame(summary_rows).to_csv(outputs["summary"], index=False)
     pd.DataFrame(node_rows).to_csv(outputs["nodes"], index=False)
-    pd.DataFrame(null_rows).to_csv(outputs["nulls"], index=False)
+    pd.DataFrame(null_rows, columns=NODE_NULL_COLUMNS).to_csv(
+        outputs["nulls"], index=False
+    )
     outputs["meta"].write_text(
         json.dumps(
             {
@@ -1107,6 +1204,74 @@ def run_node_scan_fit_shard(
                 "species_tree": str(species_tree),
                 "prep_npz": str(prep_npz),
                 "node_null_task": "fit",
+                "node_null_shard_index": int(shard_index),
+                "node_null_n_shards": int(n_shards),
+                "perm_indices": [int(x) for x in perm_indices],
+                "null_scheme": "fixed_trait_clade_node_matrix_row_shuffle",
+            },
+            indent=2,
+        )
+    )
+    return outputs
+
+
+def run_node_scan_null_shard(
+    *,
+    prep_npz: str | Path,
+    species_tree: str | Path,
+    out_prefix: str | Path,
+    shard_index: int,
+    n_shards: int,
+    gene_tree_glob: str | None = None,
+    gene_tree_list: str | None = None,
+    config: NodeScanConfig | None = None,
+    workers: int = 1,
+    worker_threads: int = 1,
+) -> dict[str, Path]:
+    """Fit one primary-node null shard without recomputing observed node scans."""
+
+    config = config or NodeScanConfig()
+    if config.run_stepwise:
+        raise ValueError(
+            "Null-only node-scan shards support the primary scan only; pass --no-run-stepwise"
+        )
+    prep = load_prep_npz(prep_npz)
+    paths = iter_gene_tree_paths(glob_expr=gene_tree_glob, list_file=gene_tree_list)
+    perm_indices = _shard_perm_indices(config.node_null_perms, shard_index, n_shards)
+    _summary_rows, _node_rows, _step_rows, null_rows = _run_scan_paths(
+        paths=paths,
+        prep=prep,
+        species_tree=species_tree,
+        config=config,
+        workers=workers,
+        worker_threads=worker_threads,
+        null_perm_indices=perm_indices,
+        include_null_rows=True,
+        nulls_only=True,
+    )
+    for row in null_rows:
+        row["node_null_task"] = "fit-nulls"
+        row["node_null_shard_index"] = int(shard_index)
+        row["node_null_n_shards"] = int(n_shards)
+
+    out_prefix = Path(out_prefix)
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
+    outputs = {
+        "nulls": out_prefix.with_suffix(".node_scan_nulls.csv"),
+        "meta": out_prefix.with_suffix(".node_scan_nulls_meta.json"),
+    }
+    pd.DataFrame(null_rows, columns=NODE_NULL_COLUMNS).to_csv(
+        outputs["nulls"], index=False
+    )
+    outputs["meta"].write_text(
+        json.dumps(
+            {
+                "config": config.__dict__,
+                "n_gene_trees": len(paths),
+                "workers": int(workers),
+                "species_tree": str(species_tree),
+                "prep_npz": str(prep_npz),
+                "node_null_task": "fit-nulls",
                 "node_null_shard_index": int(shard_index),
                 "node_null_n_shards": int(n_shards),
                 "perm_indices": [int(x) for x in perm_indices],
@@ -1139,9 +1304,32 @@ def run_node_scan_apply_shards(
 
     summary_df = pd.read_csv(observed_summary)
     null_paths = _expand_input_paths(node_null_inputs)
-    null_frames = [pd.read_csv(path) for path in null_paths]
-    if not null_frames:
+    if not null_paths:
         raise ValueError("No node null input files were provided")
+    null_frames: list[pd.DataFrame] = []
+    empty_null_paths: list[Path] = []
+    for path in null_paths:
+        try:
+            frame = pd.read_csv(path)
+        except pd.errors.EmptyDataError:
+            empty_null_paths.append(path)
+            continue
+        if frame.empty:
+            empty_null_paths.append(path)
+            continue
+        null_frames.append(frame)
+    if empty_null_paths:
+        warnings.warn(
+            "Ignoring empty node null input files: "
+            + ", ".join(str(path) for path in empty_null_paths),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if not null_frames:
+        raise ValueError(
+            "No node null rows were found in input files: "
+            + ", ".join(str(path) for path in null_paths)
+        )
     null_df = pd.concat(null_frames, ignore_index=True)
     if "phase" in null_df.columns:
         null_df = null_df[null_df["phase"] == "primary"].copy()
@@ -1167,6 +1355,7 @@ def run_node_scan_apply_shards(
     summary_df["node_null_task"] = "apply"
 
     out_prefix = Path(out_prefix)
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
     outputs = {
         "summary": out_prefix.with_suffix(".node_scan_summary.csv"),
         "meta": out_prefix.with_suffix(".node_scan_apply_meta.json"),

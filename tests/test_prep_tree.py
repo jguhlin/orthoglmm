@@ -13,7 +13,9 @@ def test_prep_tree_alias_prune_graft(tmp_path: Path) -> None:
     species_list.write_text("GenusA_sp1\nGenusA_sp2\nGenusB_sp1\n", encoding="utf-8")
 
     tree_path = tmp_path / "tree.tre"
-    tree_path.write_text("(GenusA_old:0.1,GenusB_sp1:0.1,GenusC_sp9:0.1);\n", encoding="utf-8")
+    tree_path.write_text(
+        "(GenusA_old:0.1,GenusB_sp1:0.1,GenusC_sp9:0.1);\n", encoding="utf-8"
+    )
 
     alias_map = tmp_path / "alias.csv"
     alias_map.write_text("alias,canonical\nGenusA_old,GenusA_sp1\n", encoding="utf-8")
@@ -48,7 +50,9 @@ def test_prep_tree_alias_prune_graft(tmp_path: Path) -> None:
     out_names = out_species.read_text(encoding="utf-8").strip().splitlines()
     assert out_names == ["GenusA_sp1", "GenusA_sp2", "GenusB_sp1"]
 
-    tree = dendropy.Tree.get(path=str(out_tree), schema="newick", preserve_underscores=True)
+    tree = dendropy.Tree.get(
+        path=str(out_tree), schema="newick", preserve_underscores=True
+    )
     labels = sorted(leaf.taxon.label for leaf in tree.leaf_node_iter())
     assert labels == ["GenusA_sp1", "GenusA_sp2", "GenusB_sp1"]
 

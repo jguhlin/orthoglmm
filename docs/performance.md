@@ -14,6 +14,9 @@
 - For node scans, set `--node-screen-pad-nodes` to a fixed value near the expected upper node count, or let the default round to powers of two. This reduces JAX screen recompilation while keeping memory bounded.
 - Use `--worker-threads 1` when running process-level parallel node scans or calibration shards. Multiple processes each starting multi-threaded JAX workers can oversubscribe CPU cores and inflate memory.
 - Keep solver-permutation calibration in fit/apply shards for final runs. The fit step is embarrassingly parallel, while the apply step loads null z shards once and avoids refitting the observed scan.
+- For expensive node scans, use `--node-null-task fit-nulls` with a separate observed-only run (`--node-null-perms 0`) and a final `--node-null-task apply`. This avoids recomputing observed node fits in every null shard.
+- Treat `--node-prefilter-topk`, `--node-screen-topk`, and `--node-screen-backend` as statistical settings, not just speed knobs. The observed scan and all null-only shards must use the same values because the null is calibrated to the searched candidate set.
+- On the 400-species bacteria/diazotrophy stress run, a top-5 observed node scan with `--node-prefilter-topk 128 --node-screen-topk 8 --no-run-stepwise` completed in about 12 seconds on one worker, and two null-only shards with two permutations each completed in about 16 seconds per shard. The exact top-20, top-64-screened null run was intentionally stopped after several minutes, so large bacteria node-null scans should be treated as batch jobs.
 
 ## v1 mammal scale reference
 The May 30, 2026 mammal v1 count-matrix run processed 52,155 orthogroups in two modes. The one-command shallow run completed in about 38.6 minutes with peak RSS below 1 GB; a deeper fixed-trait/clade calibration used eight fit shards and an apply step, with the apply step peaking near 630 MB. Use these figures as rough CPU-node expectations, not hard guarantees.

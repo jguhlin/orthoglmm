@@ -36,9 +36,7 @@ def test_solver_matrix_mode_runs_and_emits_rows(tmp_path: Path):
     # Simple count matrix: two families with different patterns
     counts_path = tmp_path / "counts.tsv"
     counts_path.write_text(
-        "OG\tA_a\tB_b\tC_c\n"
-        "OG1\t1\t0\t1\n"
-        "OG2\t0\t2\t0\n",
+        "OG\tA_a\tB_b\tC_c\n" "OG1\t1\t0\t1\n" "OG2\t0\t2\t0\n",
         encoding="utf-8",
     )
 
@@ -69,7 +67,9 @@ def test_solver_matrix_mode_runs_and_emits_rows(tmp_path: Path):
     ]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    proc = subprocess.run(cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr
 
     assert out_csv.exists()

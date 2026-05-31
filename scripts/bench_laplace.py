@@ -4,6 +4,7 @@ Generates synthetic phylogenetic covariance and responses, then times repeated
 calls to `solve_glmm_robust`. Intended as a quick sanity/perf check; results are
 informational, not scientific.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -66,7 +67,9 @@ def run_once(cfg: BenchConfig):
 def benchmark(cfg: BenchConfig):
     if solve_glmm_robust is None:
         raise RuntimeError(
-            "JAX solver unavailable: " f"{_IMPORT_ERROR!r}" if _IMPORT_ERROR else "Unknown import error"
+            "JAX solver unavailable: " f"{_IMPORT_ERROR!r}"
+            if _IMPORT_ERROR
+            else "Unknown import error"
         )
 
     # Warmup

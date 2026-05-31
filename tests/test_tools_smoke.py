@@ -140,6 +140,81 @@ def test_tools_main_dispatches_evaluate_null(tmp_path: Path, capsys) -> None:
     assert "- presence_empirical: n=2" in capsys.readouterr().out
 
 
+def test_doctor_reports_configs_and_optional_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pipeline_config = tmp_path / "run.toml"
+    pipeline_config.write_text(
+        """
+[inputs]
+species_list = "species.txt"
+cov_matrix = "cov.txt"
+phenotype_file = "traits.tsv"
+phenotype_columns = ["TraitA"]
+
+[gene_data]
+count_matrix = "counts.tsv"
+""",
+        encoding="utf-8",
+    )
+    sequence_config = tmp_path / "sequence.toml"
+    sequence_config.write_text(
+        """
+[inputs]
+prep_npz = "prep.npz"
+gene_tree_glob = "trees/*.txt"
+species_tree = "species.nwk"
+orthogroup_sequences_dir = "seqs"
+
+[outputs]
+outdir = "sequence"
+""",
+        encoding="utf-8",
+    )
+    node_config = tmp_path / "node.toml"
+    node_config.write_text(
+        """
+[inputs]
+prep_npz = "prep.npz"
+gene_tree_glob = "trees/*.txt"
+species_tree = "species.nwk"
+
+[outputs]
+outdir = "nodes"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tools.shutil, "which", lambda name: f"/bin/{name}")
+
+    tools.cmd_doctor(
+        argparse.Namespace(
+            pipeline_config=str(pipeline_config),
+            sequence_config=str(sequence_config),
+            node_config=str(node_config),
+            strict=False,
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert "[OK] python module numpy" in out
+    assert "[OK] pipeline config" in out
+    assert "[OK] sequence config" in out
+    assert "[OK] node config" in out
+
+    bad_sequence_config = tmp_path / "bad_sequence.toml"
+    bad_sequence_config.write_text("bad_key = true\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        tools.cmd_doctor(
+            argparse.Namespace(
+                pipeline_config=None,
+                sequence_config=str(bad_sequence_config),
+                node_config=None,
+                strict=False,
+            )
+        )
+    assert exc.value.code == 1
+
+
 def test_build_node_calibrator_payload_and_command(tmp_path: Path, capsys) -> None:
     first = tmp_path / "a.json"
     second = tmp_path / "b.json"
@@ -629,6 +704,11 @@ def _node_scan_args(**overrides):
         "worker_threads": 1,
         "node_null_shard_index": 0,
         "node_null_n_shards": 1,
+        "config": None,
+        "write_config_template": None,
+        "orthofinder_results": None,
+        "outdir": None,
+        "dry_run": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -636,6 +716,7 @@ def _node_scan_args(**overrides):
 
 def test_node_scan_config_validation_and_routing(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     args = _node_scan_args()
     config = tools._node_scan_config_from_args(args)
@@ -673,6 +754,10 @@ def test_node_scan_config_validation_and_routing(
         calls.append(("fit", kwargs))
         return {"null": "fit.csv"}
 
+    def fake_fit_nulls(**kwargs):
+        calls.append(("fit-nulls", kwargs))
+        return {"null": "fit-nulls.csv"}
+
     def fake_full(**kwargs):
         calls.append(("full", kwargs))
         return {"summary": "full.csv"}
@@ -686,6 +771,7 @@ def test_node_scan_config_validation_and_routing(
 
     monkeypatch.setattr(node_scan, "run_node_scan_apply_shards", fake_apply)
     monkeypatch.setattr(node_scan, "run_node_scan_fit_shard", fake_fit)
+    monkeypatch.setattr(node_scan, "run_node_scan_null_shard", fake_fit_nulls)
     monkeypatch.setattr(node_scan, "run_node_scan", fake_full)
 
     assert tools._run_node_scan_for_task(
@@ -700,9 +786,97 @@ def test_node_scan_config_validation_and_routing(
         _node_scan_args(node_null_task="fit"), config
     ) == {"null": "fit.csv"}
     assert tools._run_node_scan_for_task(
+        _node_scan_args(node_null_task="fit-nulls"), config
+    ) == {"null": "fit-nulls.csv"}
+    assert tools._run_node_scan_for_task(
         _node_scan_args(node_null_task="full"), config
     ) == {"summary": "full.csv"}
-    assert [name for name, _ in calls] == ["apply", "fit", "full"]
+    assert [name for name, _ in calls] == ["apply", "fit", "fit-nulls", "full"]
+
+    calls.clear()
+    of_root = tmp_path / "Results_Test"
+    (of_root / "Resolved_Gene_Trees").mkdir(parents=True)
+    (of_root / "Resolved_Gene_Trees" / "OG0001_tree.txt").write_text(
+        "(A_a|g1:1,B_b|g2:1);", encoding="utf-8"
+    )
+    config_path = of_root / "node_scan.toml"
+    config_path.write_text(
+        f"""
+[inputs]
+prep_npz = "prep_from_config.npz"
+orthofinder_results = "{of_root}"
+species_tree = "species.nwk"
+
+[outputs]
+outdir = "{of_root / "node_out"}"
+
+[scan]
+node_null_task = "fit-nulls"
+node_null_perms = 80
+run_stepwise = false
+
+[performance]
+workers = 3
+worker_threads = 1
+node_screen_topk = 12
+""",
+        encoding="utf-8",
+    )
+    tools.cmd_node_scan(
+        _node_scan_args(
+            prep_npz=None,
+            gene_tree_glob=None,
+            species_tree=None,
+            out_prefix=None,
+            config=str(config_path),
+            run_stepwise=None,
+            node_null_task=None,
+            node_null_perms=None,
+            workers=None,
+            worker_threads=None,
+            node_screen_topk=None,
+        )
+    )
+    assert calls[-1][0] == "fit-nulls"
+    assert calls[-1][1]["prep_npz"] == "prep_from_config.npz"
+    assert calls[-1][1]["gene_tree_glob"].endswith("Resolved_Gene_Trees/OG*_tree.txt")
+    assert calls[-1][1]["out_prefix"].endswith("node_out/node_null_0")
+    assert calls[-1][1]["workers"] == 3
+    assert calls[-1][1]["config"].node_screen_topk == 12
+    assert calls[-1][1]["config"].run_stepwise is False
+
+    calls.clear()
+    tools.cmd_node_scan(
+        _node_scan_args(
+            prep_npz=None,
+            gene_tree_glob=None,
+            species_tree=None,
+            out_prefix=None,
+            config=str(config_path),
+            dry_run=True,
+            run_stepwise=None,
+            node_null_task=None,
+            node_null_perms=None,
+            workers=None,
+            worker_threads=None,
+            node_screen_topk=None,
+        )
+    )
+    assert calls == []
+
+    template_path = of_root / "node_template.toml"
+    with pytest.raises(SystemExit) as exc:
+        tools.cmd_node_scan(
+            _node_scan_args(
+                prep_npz=None,
+                gene_tree_glob=None,
+                species_tree=None,
+                out_prefix=None,
+                write_config_template=str(template_path),
+            )
+        )
+    assert exc.value.code == 0
+    assert 'node_null_task = "full"' in template_path.read_text(encoding="utf-8")
 
 
 def _sequence_triage_args(**overrides):
@@ -724,6 +898,7 @@ def _sequence_triage_args(**overrides):
         "relaxed_max_multicopy_species": 1,
         "relaxed_max_multicopy_fraction": 0.05,
         "disable_count_copy_prefilter": True,
+        "strict_single_copy": False,
         "stem_min_clade_size": 3,
         "stem_min_out_size": 10,
         "stem_min_positive_count": 2,
@@ -732,6 +907,11 @@ def _sequence_triage_args(**overrides):
         "stem_seed": 7,
         "prime_fdr_alpha": 0.05,
         "weak_fdr_alpha": 0.1,
+        "config": None,
+        "write_config_template": None,
+        "orthofinder_results": None,
+        "outdir": None,
+        "dry_run": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -798,6 +978,136 @@ def test_trait_evolution_and_sequence_triage_argument_plumbing(
     out = capsys.readouterr().out
     assert "Wrote sequence triage targets to sequence.csv" in out
     assert "Wrote sequence triage summary to summary.json" in out
+
+    calls.clear()
+    strict_args = _sequence_triage_args(
+        strict_single_copy=True,
+        relaxed_max_copy=2,
+        relaxed_max_multicopy_species=2,
+        relaxed_max_multicopy_fraction=0.25,
+        disable_count_copy_prefilter=True,
+    )
+    tools.cmd_flag_sequence_targets(strict_args)
+    strict_kwargs = tools._sequence_triage_kwargs(strict_args)
+    assert calls == [strict_kwargs]
+    assert strict_kwargs["relaxed_max_copy"] == 1
+    assert strict_kwargs["relaxed_max_multicopy_species"] == 0
+    assert strict_kwargs["relaxed_max_multicopy_fraction"] == 0.0
+    assert strict_kwargs["disable_count_copy_prefilter"] is False
+
+    calls.clear()
+    config_path = tmp_path / "sequence_followup.toml"
+    config_path.write_text(
+        """
+[inputs]
+prep_npz = "prep_from_config.npz"
+gene_tree_glob = "trees/*.txt"
+species_tree = "species.nwk"
+orthogroup_sequences_dir = "seqs"
+
+[outputs]
+out_csv = "audit.csv"
+
+[orthology]
+strict_single_copy = true
+relaxed_max_copy = 2
+relaxed_max_multicopy_species = 2
+disable_count_copy_prefilter = true
+""",
+        encoding="utf-8",
+    )
+    config_args = _sequence_triage_args(
+        prep_npz=None,
+        out_csv=None,
+        gene_tree_glob=None,
+        species_tree=None,
+        orthogroup_sequences_dir=None,
+        relaxed_max_copy=None,
+        relaxed_max_multicopy_species=None,
+        relaxed_max_multicopy_fraction=None,
+        disable_count_copy_prefilter=None,
+        config=str(config_path),
+    )
+    tools.cmd_flag_sequence_targets(config_args)
+    assert calls[0]["prep_npz"] == "prep_from_config.npz"
+    assert calls[0]["gene_tree_glob"] == "trees/*.txt"
+    assert calls[0]["out_csv"] == "audit.csv"
+    assert calls[0]["relaxed_max_copy"] == 1
+    assert calls[0]["relaxed_max_multicopy_species"] == 0
+    assert calls[0]["disable_count_copy_prefilter"] is False
+
+    calls.clear()
+    of_root = tmp_path / "Results_Test"
+    (of_root / "Resolved_Gene_Trees").mkdir(parents=True)
+    (of_root / "Orthogroup_Sequences").mkdir()
+    (of_root / "Resolved_Gene_Trees" / "OG0001_tree.txt").write_text(
+        "(A_a|g1:1,B_b|g2:1);", encoding="utf-8"
+    )
+    discovery_config = tmp_path / "sequence_discovery.toml"
+    discovery_config.write_text(
+        f"""
+[inputs]
+prep_npz = "prep_from_config.npz"
+orthofinder_results = "{of_root}"
+species_tree = "species.nwk"
+
+[outputs]
+outdir = "{tmp_path / "sequence_out"}"
+""",
+        encoding="utf-8",
+    )
+    tools.cmd_flag_sequence_targets(
+        _sequence_triage_args(
+            prep_npz=None,
+            out_csv=None,
+            gene_tree_glob=None,
+            species_tree=None,
+            orthogroup_sequences_dir=None,
+            targets_csv=None,
+            stem_clades_csv=None,
+            config=str(discovery_config),
+        )
+    )
+    assert calls[0]["gene_tree_glob"].endswith("Resolved_Gene_Trees/OG*_tree.txt")
+    assert calls[0]["orthogroup_sequences_dir"].endswith("Orthogroup_Sequences")
+    assert calls[0]["out_csv"].endswith("sequence_out/sequence_triage_audit.csv")
+    assert calls[0]["targets_csv"].endswith("sequence_out/sequence_triage_targets.csv")
+    assert calls[0]["stem_clades_csv"].endswith(
+        "sequence_out/sequence_triage_stem_clades.csv"
+    )
+
+    calls.clear()
+    dry_run_args = _sequence_triage_args(
+        prep_npz=None,
+        out_csv=None,
+        gene_tree_glob=None,
+        species_tree=None,
+        orthogroup_sequences_dir=None,
+        targets_csv=None,
+        stem_clades_csv=None,
+        config=str(discovery_config),
+        dry_run=True,
+    )
+    tools.cmd_flag_sequence_targets(dry_run_args)
+    assert calls == []
+    dry_run_out = capsys.readouterr().out
+    assert '"gene_tree_glob"' in dry_run_out
+    assert "sequence_triage_targets.csv" in dry_run_out
+
+    template_path = tmp_path / "sequence_template.toml"
+    with pytest.raises(SystemExit) as exc:
+        tools.cmd_flag_sequence_targets(
+            _sequence_triage_args(
+                prep_npz=None,
+                out_csv=None,
+                gene_tree_glob=None,
+                species_tree=None,
+                orthogroup_sequences_dir=None,
+                write_config_template=str(template_path),
+            )
+        )
+    assert exc.value.code == 0
+    assert "strict_single_copy = false" in template_path.read_text(encoding="utf-8")
 
     import shutil
     import subprocess

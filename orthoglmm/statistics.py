@@ -99,7 +99,9 @@ def lambda_gc_from_p(pvals, *, empty: float | None = float("nan")) -> float | No
     return float(np.median(chi2_vals) / CHI2_MEDIAN_1DF)
 
 
-def lambda_tail_from_p(pvals, tail_fraction: float = 0.10, *, empty: float | None = float("nan")) -> float | None:
+def lambda_tail_from_p(
+    pvals, tail_fraction: float = 0.10, *, empty: float | None = float("nan")
+) -> float | None:
     """Tail lambda from the chi-square quantile implied by p-values."""
 
     tail_fraction = float(np.clip(tail_fraction, 0.0, 1.0))
@@ -118,7 +120,9 @@ def lambda_tail_from_p(pvals, tail_fraction: float = 0.10, *, empty: float | Non
     return float(np.quantile(chi2_vals, quantile) / stats.chi2.ppf(quantile, 1))
 
 
-def lambda_tail_from_chi2(chi2_vals, tail_fraction: float = 0.10, *, empty: float | None = float("nan")) -> float | None:
+def lambda_tail_from_chi2(
+    chi2_vals, tail_fraction: float = 0.10, *, empty: float | None = float("nan")
+) -> float | None:
     """Tail lambda from already-computed one-degree chi-square statistics."""
 
     tail_fraction = float(np.clip(tail_fraction, 0.0, 1.0))
@@ -140,7 +144,11 @@ def uniform_ks(pvals) -> dict[str, float | int]:
     if p.size == 0:
         return {"ks_d": float("nan"), "ks_p": float("nan"), "ks_n": 0}
     res = stats.kstest(p, "uniform")
-    return {"ks_d": float(res.statistic), "ks_p": float(res.pvalue), "ks_n": int(p.size)}
+    return {
+        "ks_d": float(res.statistic),
+        "ks_p": float(res.pvalue),
+        "ks_n": int(p.size),
+    }
 
 
 def mid_p_from_abs(obs_z: float, null_z) -> float:
@@ -334,7 +342,9 @@ def _average_ranks(values: np.ndarray) -> np.ndarray:
     return ranks
 
 
-def rank_inverse_normal(values, mask: np.ndarray | None = None, offset: float = 0.375) -> np.ndarray:
+def rank_inverse_normal(
+    values, mask: np.ndarray | None = None, offset: float = 0.375
+) -> np.ndarray:
     """Apply a Blom-style rank inverse normal transform.
 
     Parameters

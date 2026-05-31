@@ -1501,9 +1501,7 @@ def _selected_solver_og_count_for_mode(state: dict, mode_name: str) -> int:
     return int(
         sum(
             len(v)
-            for v in state.get("selected_by_mode", {})
-            .get(str(mode_name), {})
-            .values()
+            for v in state.get("selected_by_mode", {}).get(str(mode_name), {}).values()
         )
     )
 

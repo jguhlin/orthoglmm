@@ -1,7 +1,11 @@
 import numpy as np
 import pytest
 
-from orthoglmm.statistics import _average_ranks, rank_inverse_normal, covariance_to_correlation
+from orthoglmm.statistics import (
+    _average_ranks,
+    rank_inverse_normal,
+    covariance_to_correlation,
+)
 
 
 def test_average_ranks_handles_ties_and_empty():

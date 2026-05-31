@@ -32,9 +32,13 @@ def test_laplace_matches_statsmodels_on_easy_case():
         firth_ridge_lambda=1e-6,
         firth_max_iter=60,
     )
-    res = fit_glmm_laplace(x, y, _identity_cholesky(n), family="bernoulli", options=opts)
+    res = fit_glmm_laplace(
+        x, y, _identity_cholesky(n), family="bernoulli", options=opts
+    )
 
-    np.testing.assert_allclose([res.alpha, res.beta], sm_result.params, rtol=5e-2, atol=5e-2)
+    np.testing.assert_allclose(
+        [res.alpha, res.beta], sm_result.params, rtol=5e-2, atol=5e-2
+    )
 
 
 def test_firth_matches_numpy_objective():
@@ -50,13 +54,17 @@ def test_firth_matches_numpy_objective():
     def numpy_firth_loss(beta: np.ndarray) -> float:
         logits_np = X @ beta
         probs = 1.0 / (1.0 + np.exp(-logits_np))
-        log_lik = np.sum(y * np.log(probs + 1e-12) + (1 - y) * np.log(1 - probs + 1e-12))
+        log_lik = np.sum(
+            y * np.log(probs + 1e-12) + (1 - y) * np.log(1 - probs + 1e-12)
+        )
         w = np.clip(probs * (1.0 - probs), 1e-9, None)
         fisher = X.T @ (w[:, None] * X) + 1e-6 * np.eye(X.shape[1])
         penalty = 0.5 * np.linalg.slogdet(fisher)[1]
         return -(log_lik + penalty)
 
-    scipy_res = scipy_opt.minimize(numpy_firth_loss, x0=np.zeros(2), method="BFGS", tol=1e-6)
+    scipy_res = scipy_opt.minimize(
+        numpy_firth_loss, x0=np.zeros(2), method="BFGS", tol=1e-6
+    )
     beta_scipy = scipy_res.x
 
     mask = np.ones(n)

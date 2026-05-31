@@ -116,7 +116,10 @@ def sanitize_id(name: str, seen: dict[str, int]) -> str:
 
 
 def load_common_samples(
-    tree_path: Path, phenotype_df: pd.DataFrame, sample_col: str, header_samples: list[str]
+    tree_path: Path,
+    phenotype_df: pd.DataFrame,
+    sample_col: str,
+    header_samples: list[str],
 ) -> tuple[dendropy.Tree, list[str]]:
     tree = dendropy.Tree.get(
         path=str(tree_path), schema="newick", preserve_underscores=True
@@ -129,7 +132,9 @@ def load_common_samples(
         raise ValueError(
             f"Only {len(common)} shared isolates across tree/matrix/phenotype."
         )
-    to_prune = [leaf.taxon for leaf in tree.leaf_node_iter() if leaf.taxon.label not in common]
+    to_prune = [
+        leaf.taxon for leaf in tree.leaf_node_iter() if leaf.taxon.label not in common
+    ]
     if to_prune:
         tree.prune_taxa(to_prune)
     # Recompute order after pruning

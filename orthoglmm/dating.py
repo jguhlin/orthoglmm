@@ -19,6 +19,7 @@ import dendropy
 # Optional imports for ML ancestral reconstruction
 try:
     from scipy.optimize import minimize_scalar
+
     SCIPY_AVAILABLE = True
 except Exception:
     SCIPY_AVAILABLE = False
@@ -188,15 +189,17 @@ def _scale_by_calibrations(
         else:
             # Try to match by partial label or alternative identifiers
             for node_id, distance in raw_ages.items():
-                if cal_label.lower() in node_id.lower() or node_id.lower() in cal_label.lower():
+                if (
+                    cal_label.lower() in node_id.lower()
+                    or node_id.lower() in cal_label.lower()
+                ):
                     cal_distances.append(distance)
                     cal_ages.append(float(cal_age))
                     break
 
     if len(cal_distances) == 0:
         warnings.warn(
-            "No calibration points matched to tree nodes. "
-            "Returning unscaled ages.",
+            "No calibration points matched to tree nodes. " "Returning unscaled ages.",
             UserWarning,
         )
         return raw_ages
@@ -210,7 +213,7 @@ def _scale_by_calibrations(
             cal_distances, cal_ages
         )
 
-        if r_value ** 2 < 0.9:
+        if r_value**2 < 0.9:
             warnings.warn(
                 f"Poor fit to calibrations (R²={r_value**2:.2f}). "
                 "Calibration points may not lie on a single line.",
@@ -227,7 +230,7 @@ def _scale_by_calibrations(
         scaled_ages["_calibration"] = {
             "slope": float(slope),
             "intercept": float(intercept),
-            "r_squared": float(r_value ** 2),
+            "r_squared": float(r_value**2),
             "n_calibrations": len(cal_distances),
         }
 
@@ -239,8 +242,7 @@ def _scale_by_calibrations(
         offset = cal_age - cal_distance
 
         scaled_ages = {
-            node_id: float(distance + offset)
-            for node_id, distance in raw_ages.items()
+            node_id: float(distance + offset) for node_id, distance in raw_ages.items()
         }
 
         scaled_ages["_calibration"] = {
@@ -316,7 +318,9 @@ def find_trait_origin_node(
 
     # Compute node ages if not provided
     if node_ages is None:
-        node_ages = calculate_node_ages(tree_newick, calibration_dict=None, method="sum")
+        node_ages = calculate_node_ages(
+            tree_newick, calibration_dict=None, method="sum"
+        )
 
     # Identify species with trait
     species_with_trait = set()
@@ -384,9 +388,7 @@ def find_trait_origin_node(
 
     # Get species in the originating clade
     species_in_clade = {
-        n.taxon.label
-        for n in origin_node.leaf_nodes()
-        if n.taxon is not None
+        n.taxon.label for n in origin_node.leaf_nodes() if n.taxon is not None
     }
 
     # Verify all species with trait are in this clade
@@ -394,9 +396,7 @@ def find_trait_origin_node(
         # This can happen if trait arose multiple times
         # For now, just use the MRCA's clade
         species_in_clade = {
-            n.taxon.label
-            for n in mrca.leaf_nodes()
-            if n.taxon is not None
+            n.taxon.label for n in mrca.leaf_nodes() if n.taxon is not None
         }
 
     return origin_id, float(origin_age), species_in_clade
@@ -532,9 +532,7 @@ def reconstruct_ancestral_states(
                 UserWarning,
             )
             # Convert to binary
-            trait_map_binary = {
-                k: (float(v) > 0.5) for k, v in trait_map.items()
-            }
+            trait_map_binary = {k: (float(v) > 0.5) for k, v in trait_map.items()}
         else:
             trait_map_binary = trait_map
 
@@ -624,15 +622,23 @@ def calculate_elastic_node_ages(
     >>> scalars = kernel.init_scalars()
     >>> ages = calculate_elastic_node_ages(kernel, scalars)
     """
-    stretched_lengths = np.asarray(elastic_kernel.base_lengths, dtype=float) * np.exp(np.asarray(log_branch_scalars, dtype=float))
+    stretched_lengths = np.asarray(elastic_kernel.base_lengths, dtype=float) * np.exp(
+        np.asarray(log_branch_scalars, dtype=float)
+    )
 
     tree = dendropy.Tree.get(
-        path=str(elastic_kernel._tree_path) if hasattr(elastic_kernel, "_tree_path") else "",
+        path=(
+            str(elastic_kernel._tree_path)
+            if hasattr(elastic_kernel, "_tree_path")
+            else ""
+        ),
         schema="newick",
         preserve_underscores=True,
         rooting="force-rooted",
     )
-    branch_nodes = [node for node in tree.postorder_node_iter() if node.parent_node is not None]
+    branch_nodes = [
+        node for node in tree.postorder_node_iter() if node.parent_node is not None
+    ]
     n_branch_nodes = len(branch_nodes)
     if stretched_lengths.shape[0] == 2 * n_branch_nodes:
         per_edge_lengths = stretched_lengths[::2]
@@ -641,12 +647,18 @@ def calculate_elastic_node_ages(
     else:
         per_edge_lengths = np.array(
             [
-                float(node.edge.length if node.edge and node.edge.length is not None else 0.0)
+                float(
+                    node.edge.length
+                    if node.edge and node.edge.length is not None
+                    else 0.0
+                )
                 for node in branch_nodes
             ],
             dtype=float,
         )
-    branch_length_by_node = {id(node): float(length) for node, length in zip(branch_nodes, per_edge_lengths)}
+    branch_length_by_node = {
+        id(node): float(length) for node, length in zip(branch_nodes, per_edge_lengths)
+    }
 
     # Compute node ages using stretched branch lengths
     node_ages = {}
@@ -749,9 +761,7 @@ def date_trait_origin(
     """
     # Calculate node ages
     node_ages = calculate_node_ages(
-        tree_newick,
-        calibration_dict=calibration_dict,
-        method="sum"
+        tree_newick, calibration_dict=calibration_dict, method="sum"
     )
 
     # Determine age unit
@@ -759,18 +769,11 @@ def date_trait_origin(
 
     # Find trait origin
     origin_node, origin_age, species_in_clade = find_trait_origin_node(
-        tree_newick,
-        trait_map,
-        node_ages=node_ages,
-        method=method
+        tree_newick, trait_map, node_ages=node_ages, method=method
     )
 
     # Reconstruct ancestral states
-    ancestral = reconstruct_ancestral_states(
-        tree_newick,
-        trait_map,
-        method=method
-    )
+    ancestral = reconstruct_ancestral_states(tree_newick, trait_map, method=method)
 
     # Get calibration info
     calib_info = node_ages.get("_calibration") if calibration_dict else None

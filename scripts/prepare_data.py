@@ -53,9 +53,15 @@ def main(args: argparse.Namespace) -> None:
         phylo_cov=prep["phylo_cov"],
         phenotype=prep["phenotype"],
         busco=prep["busco"] if prep["busco"] is not None else np.array([]),
-        covariates=prep["covariates"] if prep["covariates"] is not None else np.empty((len(prep["phenotype"]), 0)),
+        covariates=(
+            prep["covariates"]
+            if prep["covariates"] is not None
+            else np.empty((len(prep["phenotype"]), 0))
+        ),
         bridge_weights=prep["bridge_weights"],
-        pc_covariates=pc_cov if pc_cov is not None else np.empty((len(prep["phenotype"]), 0)),
+        pc_covariates=(
+            pc_cov if pc_cov is not None else np.empty((len(prep["phenotype"]), 0))
+        ),
         n_eff=np.array([n_eff], dtype=float),
     )
 
@@ -89,12 +95,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cov-matrix", required=True)
     p.add_argument("--phenotype-file", required=True)
     p.add_argument("--phenotype-column", required=True)
-    p.add_argument("--covariate-columns", nargs="*", default=None, help="Additional covariate columns from phenotype file (e.g., GC BUSCO)")
-    p.add_argument("--busco-column", default=None, help="Column name for BUSCO completeness in phenotype table (optional)")
-    p.add_argument("--keep-missing", action="store_true", help="Do not drop taxa with missing phenotype annotations")
+    p.add_argument(
+        "--covariate-columns",
+        nargs="*",
+        default=None,
+        help="Additional covariate columns from phenotype file (e.g., GC BUSCO)",
+    )
+    p.add_argument(
+        "--busco-column",
+        default=None,
+        help="Column name for BUSCO completeness in phenotype table (optional)",
+    )
+    p.add_argument(
+        "--keep-missing",
+        action="store_true",
+        help="Do not drop taxa with missing phenotype annotations",
+    )
     p.add_argument("--bridge-scale", type=float, default=5.0)
     p.add_argument("--bridge-r2-disable", type=float, default=0.95)
-    p.add_argument("--pc-k", type=int, default=5, help="Number of phylogenetic PCs to precompute for PC ridge fallback")
+    p.add_argument(
+        "--pc-k",
+        type=int,
+        default=5,
+        help="Number of phylogenetic PCs to precompute for PC ridge fallback",
+    )
     p.add_argument("--out-prefix", default="prep")
     return p
 

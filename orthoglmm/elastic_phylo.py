@@ -186,8 +186,14 @@ def elastic_covariance_from_edges(
     # Number of nodes is static metadata from the tree, not a traced value.
     n_nodes = int(max(np.max(rows_np), np.max(cols_np))) + 1
 
-    if rows_j.shape[0] % 2 != 0 or cols_j.shape[0] % 2 != 0 or base_lengths_j.shape[0] % 2 != 0:
-        raise ValueError("Bidirectional edge representation must have an even number of rows")
+    if (
+        rows_j.shape[0] % 2 != 0
+        or cols_j.shape[0] % 2 != 0
+        or base_lengths_j.shape[0] % 2 != 0
+    ):
+        raise ValueError(
+            "Bidirectional edge representation must have an even number of rows"
+        )
 
     # tree_to_edge_list emits [parent->child, child->parent] for each branch.
     # Collapse each pair so the branch scaling stays symmetric even if the caller
@@ -372,7 +378,7 @@ class ElasticPhyloKernel:
             Scalar penalty value.
         """
         scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
-        return weight * jnp.sum(scalars ** 2)
+        return weight * jnp.sum(scalars**2)
 
     def get_branch_stretch_factors(
         self,

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import re
 import warnings
 from collections import Counter
 
 import jax.numpy as jnp
 
 from orthoglmm.reconciliation import reconcile_and_count_events
+from orthoglmm.species_labels import match_species_from_label, normalize_species_label
 
 
 def _leaf_label(leaf) -> str:
@@ -28,19 +28,21 @@ def _iter_leaves_under(node):
 def normalize_species_name(leaf_name: str) -> str:
     """Normalize common OrthoFinder/gene-tree leaf labels to species names."""
 
-    base = str(leaf_name).strip()
-    if "|" in base:
-        base = base.split("|")[0].strip()
-        parts = [p for p in base.split("_") if p]
-        if len(parts) >= 2:
-            return f"{parts[0]}_{parts[1]}"
-        return base
-    return re.sub(r"_g\d+(?:\.t\d+)?$", "", base)
+    return normalize_species_label(str(leaf_name))
 
 
-def species_counts_from_tree(gene_tree) -> Counter:
+def species_counts_from_tree(
+    gene_tree, species_list: list[str] | None = None
+) -> Counter:
     """Count normalized species labels across all leaves in a gene tree."""
 
+    if species_list is not None:
+        return Counter(
+            sp
+            for leaf in gene_tree.leaf_node_iter()
+            if (sp := match_species_from_label(_leaf_label(leaf), species_list))
+            is not None
+        )
     return Counter(
         normalize_species_name(_leaf_label(leaf)) for leaf in gene_tree.leaf_node_iter()
     )
@@ -71,7 +73,7 @@ def get_species_for_node(node):
 def generate_predictors_from_tree(gene_tree, species_list):
     """Generate presence/absence and copy-number vectors from a gene tree."""
 
-    species_counts = species_counts_from_tree(gene_tree)
+    species_counts = species_counts_from_tree(gene_tree, species_list)
     species_in_tree = list(species_counts.elements())
     n_mapped = sum(count for sp, count in species_counts.items() if sp in species_list)
     species_counts = Counter(species_in_tree)

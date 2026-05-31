@@ -8,9 +8,14 @@ This resolves both the Python packages (JAX, scikit-learn, pyarrow, etc.) and th
 
 ## 2. Validate the environment
 ```bash
-pixi run pytest -k "laplace"
+pixi run orthoglmm-tools doctor
 ```
-The quick test subset ensures the deterministic solver produces finite z-scores on a small synthetic OG. When changing solver, calibration, or FDR behavior, run the full suite (`pixi run pytest`) plus the focused statistical tests described in the developer guide.
+`doctor` checks core Python modules, optional external tools, and run config
+syntax when config paths are provided. For code changes, also run the full
+suite (`pixi run pytest`) plus the focused statistical tests described in the
+developer guide. For the recommended TOML-first analysis path, see
+[Recommended Research Workflow](research-workflow.md).
+
 For tree prep, sweeps, and residualization walkthroughs, see [Examples](examples.md).
 
 ## 3. Prepare data for the deterministic DAG

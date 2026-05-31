@@ -2,7 +2,11 @@ import numpy as np
 from hypothesis import given, settings, strategies as st
 from scipy import stats as sp_stats
 
-from orthoglmm.statistics import _average_ranks, rank_inverse_normal, covariance_to_correlation
+from orthoglmm.statistics import (
+    _average_ranks,
+    rank_inverse_normal,
+    covariance_to_correlation,
+)
 from orthoglmm.nulls import (
     isotonic_decreasing_fit,
     apply_isotonic_calibrator,
@@ -16,7 +20,13 @@ from orthoglmm.qq_plots import _qq_data, _lambda_gc_from_p
 
 
 @settings(max_examples=100, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6), min_size=0, max_size=50))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+        min_size=0,
+        max_size=50,
+    )
+)
 def test_average_ranks_matches_scipy(values):
     arr = np.array(values, dtype=float)
     got = _average_ranks(arr)
@@ -25,7 +35,14 @@ def test_average_ranks_matches_scipy(values):
 
 
 @settings(max_examples=100, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6), min_size=2, max_size=40, unique=True))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+        min_size=2,
+        max_size=40,
+        unique=True,
+    )
+)
 def test_rank_inverse_normal_monotone_for_unique(values):
     arr = np.array(values, dtype=float)
     out = rank_inverse_normal(arr)
@@ -42,7 +59,9 @@ def test_rank_inverse_normal_respects_mask_and_nan(data):
     values = data.draw(
         st.lists(
             st.one_of(
-                st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6
+                ),
                 st.just(float("nan")),
             ),
             min_size=n,
@@ -63,7 +82,14 @@ def test_rank_inverse_normal_respects_mask_and_nan(data):
 
 
 @settings(max_examples=100, deadline=None)
-@given(st.integers(min_value=1, max_value=12), st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-100, max_value=100), min_size=1, max_size=144))
+@given(
+    st.integers(min_value=1, max_value=12),
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-100, max_value=100),
+        min_size=1,
+        max_size=144,
+    ),
+)
 def test_covariance_to_correlation_basic_properties(n, entries):
     size = n * n
     vals = (entries * (size // max(len(entries), 1) + 1))[:size]
@@ -81,8 +107,24 @@ def test_covariance_to_correlation_basic_properties(n, entries):
 @given(st.data())
 def test_isotonic_decreasing_fit_is_monotone(data):
     n = data.draw(st.integers(min_value=1, max_value=40))
-    x = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3), min_size=n, max_size=n))
-    y = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3), min_size=n, max_size=n))
+    x = data.draw(
+        st.lists(
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    y = data.draw(
+        st.lists(
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e3, max_value=1e3
+            ),
+            min_size=n,
+            max_size=n,
+        )
+    )
 
     xb, pb = isotonic_decreasing_fit(np.array(x, dtype=float), np.array(y, dtype=float))
     assert xb.shape == pb.shape
@@ -95,9 +137,31 @@ def test_isotonic_decreasing_fit_is_monotone(data):
 @given(st.data())
 def test_apply_isotonic_calibrator_bounds(data):
     n = data.draw(st.integers(min_value=1, max_value=30))
-    z_grid = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10), min_size=n, max_size=n))
-    p_grid = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0, max_value=1), min_size=n, max_size=n))
-    z_scores = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-20, max_value=20), min_size=1, max_size=50))
+    z_grid = data.draw(
+        st.lists(
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-10, max_value=10
+            ),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    p_grid = data.draw(
+        st.lists(
+            st.floats(allow_nan=False, allow_infinity=False, min_value=0, max_value=1),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    z_scores = data.draw(
+        st.lists(
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-20, max_value=20
+            ),
+            min_size=1,
+            max_size=50,
+        )
+    )
 
     calib = {"z": z_grid, "p": p_grid}
     out = apply_isotonic_calibrator(np.array(z_scores, dtype=float), calib)
@@ -108,7 +172,11 @@ def test_apply_isotonic_calibrator_bounds(data):
 @settings(max_examples=100, deadline=None)
 @given(
     st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
-    st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10), min_size=1, max_size=200),
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+        min_size=1,
+        max_size=200,
+    ),
 )
 def test_mid_p_upper_matches_lambda_quantile(obs, pool):
     pool_arr = np.array(pool, dtype=float)
@@ -122,21 +190,45 @@ def test_mid_p_upper_matches_lambda_quantile(obs, pool):
 @given(st.data())
 def test_mid_p_vector_matches_scalar_quantile(data):
     n = data.draw(st.integers(min_value=1, max_value=50))
-    obs = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5), min_size=n, max_size=n))
-    pool = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5), min_size=1, max_size=200))
+    obs = data.draw(
+        st.lists(
+            st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    pool = data.draw(
+        st.lists(
+            st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5),
+            min_size=1,
+            max_size=200,
+        )
+    )
     obs_arr = np.array(obs, dtype=float)
     pool_arr = np.array(pool, dtype=float)
     vec = _mid_p(obs_arr, pool_arr)
     for z, v in zip(obs_arr, vec):
-        np.testing.assert_allclose(v, lambda_null_quantile(float(z), pool_arr), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            v, lambda_null_quantile(float(z), pool_arr), rtol=0, atol=1e-12
+        )
 
 
 @settings(max_examples=100, deadline=None)
 @given(st.data())
 def test_permute_within_blocks_preserves_block_multisets(data):
     n = data.draw(st.integers(min_value=1, max_value=40))
-    values = data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-100, max_value=100), min_size=n, max_size=n))
-    sizes = data.draw(st.lists(st.integers(min_value=1, max_value=max(1, n)), min_size=1, max_size=10))
+    values = data.draw(
+        st.lists(
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-100, max_value=100
+            ),
+            min_size=n,
+            max_size=n,
+        )
+    )
+    sizes = data.draw(
+        st.lists(st.integers(min_value=1, max_value=max(1, n)), min_size=1, max_size=10)
+    )
 
     y = np.array(values, dtype=float)
 
@@ -161,7 +253,13 @@ def test_permute_within_blocks_preserves_block_multisets(data):
 
 
 @settings(max_examples=100, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10), min_size=1, max_size=60))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-10, max_value=10),
+        min_size=1,
+        max_size=60,
+    )
+)
 def test_matrix_to_predictors_properties(values):
     row = np.array(values, dtype=float)
     presence, copynumber = matrix_to_predictors(row)

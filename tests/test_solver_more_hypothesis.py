@@ -13,9 +13,42 @@ from orthoglmm.elastic_phylo import ElasticPhyloKernel
 @given(st.data())
 def test_linear_predictor_mask_zero_zeros_random_effect(data):
     n = data.draw(st.integers(min_value=1, max_value=20))
-    x = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5), min_size=n, max_size=n)), dtype=float)
-    offset = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)), dtype=float)
-    cov = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-3, max_value=3), min_size=n, max_size=n)), dtype=float)
+    x = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-5, max_value=5
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
+    offset = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
+    cov = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-3, max_value=3
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
 
     covariates = cov.reshape(-1, 1)
     L = np.eye(n, dtype=float)
@@ -25,7 +58,18 @@ def test_linear_predictor_mask_zero_zeros_random_effect(data):
     beta = -1.25
     gamma = np.array([0.7], dtype=float)
     log_sigma = 0.1
-    u_raw = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)), dtype=float)
+    u_raw = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
 
     params = np.concatenate([[alpha, beta], gamma, [log_sigma], u_raw])
 
@@ -49,9 +93,42 @@ def test_linear_predictor_mask_zero_zeros_random_effect(data):
 @given(st.data())
 def test_pql_loss_independent_of_y_when_mask_zero(data):
     n = data.draw(st.integers(min_value=1, max_value=15))
-    x = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)), dtype=float)
-    y1 = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)), dtype=float)
-    y2 = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-2, max_value=2), min_size=n, max_size=n)), dtype=float)
+    x = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
+    y1 = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
+    y2 = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-2, max_value=2
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
 
     L = np.eye(n, dtype=float)
     mask = np.zeros(n, dtype=float)
@@ -61,7 +138,18 @@ def test_pql_loss_independent_of_y_when_mask_zero(data):
     alpha = 0.1
     beta = 0.2
     log_sigma = -0.3
-    u_raw = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-1, max_value=1), min_size=n, max_size=n)), dtype=float)
+    u_raw = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-1, max_value=1
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
     params = np.concatenate([[alpha, beta], [log_sigma], u_raw])
 
     loss1 = solver._pql_loss(
@@ -95,7 +183,9 @@ def test_pql_loss_independent_of_y_when_mask_zero(data):
         False,
     )
 
-    np.testing.assert_allclose(np.array(loss1, dtype=float), np.array(loss2, dtype=float), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        np.array(loss1, dtype=float), np.array(loss2, dtype=float), rtol=0, atol=1e-12
+    )
 
 
 @settings(max_examples=120, deadline=None)
@@ -109,7 +199,9 @@ def test_pql_loss_ridge_penalty_increases_with_beta(data):
     offset = np.zeros(n, dtype=float)
     weights = np.ones(n, dtype=float)
 
-    beta_small = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=-0.5, max_value=0.5))
+    beta_small = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=-0.5, max_value=0.5)
+    )
     beta_large = beta_small + np.sign(beta_small if beta_small != 0 else 1.0) * 1.0
 
     alpha = 0.0
@@ -158,7 +250,18 @@ def test_pql_loss_ridge_penalty_increases_with_beta(data):
 def test_solve_ridge_fallback_gaussian_zero_x_beta_zero(data):
     n = data.draw(st.integers(min_value=5, max_value=80))
     x = np.zeros(n, dtype=float)
-    y = np.array(data.draw(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=-5, max_value=5), min_size=n, max_size=n)), dtype=float)
+    y = np.array(
+        data.draw(
+            st.lists(
+                st.floats(
+                    allow_nan=False, allow_infinity=False, min_value=-5, max_value=5
+                ),
+                min_size=n,
+                max_size=n,
+            )
+        ),
+        dtype=float,
+    )
 
     out = solver.solve_ridge_fallback(x, y, family="gaussian", ridge_lambda=0.5)
     assert out.get("method") == "fallback_ridge"
@@ -210,7 +313,9 @@ def test_solve_glmm_robust_factor_cache_distinguishes_same_shape_covariances():
 
     blend1, n_eff1, key1 = solver._cached_blended_covariance(P1, 0.1, "gaussian")
     blend2, n_eff2, key2 = solver._cached_blended_covariance(P2, 0.1, "gaussian")
-    blend1_repeat, n_eff1_repeat, key1_repeat = solver._cached_blended_covariance(P1.copy(), 0.1, "gaussian")
+    blend1_repeat, n_eff1_repeat, key1_repeat = solver._cached_blended_covariance(
+        P1.copy(), 0.1, "gaussian"
+    )
 
     assert key1 != key2
     assert key1 == key1_repeat
@@ -283,7 +388,9 @@ def test_elastic_solver_returns_solver_result_fields_on_tiny_tree():
 
 
 def test_warm_start_handles_constant_bernoulli_response():
-    warm = solver._warm_start(np.arange(6, dtype=float), np.ones(6, dtype=float), "bernoulli")
+    warm = solver._warm_start(
+        np.arange(6, dtype=float), np.ones(6, dtype=float), "bernoulli"
+    )
     assert warm.shape == (2,)
     assert np.all(np.isfinite(warm))
     assert warm[0] > 0

@@ -30,7 +30,9 @@ def test_validate_count_matrix_basic(tmp_path: Path):
     ]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    proc = subprocess.run(cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr
     # Basic sanity: output mentions missing species (C_c) but still completes.
     assert "Species missing from matrix" in proc.stdout

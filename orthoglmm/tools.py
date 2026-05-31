@@ -10,7 +10,12 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import glob
+import importlib
+import importlib.util
 import json
+import shutil
+import tomllib
 import warnings
 from pathlib import Path
 from typing import Iterable
@@ -19,6 +24,104 @@ import numpy as np
 import pandas as pd
 
 from orthoglmm.statistics import mid_p_upper_array, uniform_ks, valid_p_mask
+
+
+# ---------------------------------- doctor ----------------------------------
+
+
+def _doctor_status(label: str, ok: bool, detail: str = "") -> str:
+    status = "OK" if ok else "FAIL"
+    return f"[{status}] {label}" + (f" - {detail}" if detail else "")
+
+
+def _doctor_warn(label: str, detail: str = "") -> str:
+    return f"[WARN] {label}" + (f" - {detail}" if detail else "")
+
+
+def _doctor_validate_sequence_config(path: str | Path) -> None:
+    config = _load_config_file(path)
+    allowed = set(_SEQUENCE_TRIAGE_ARG_NAMES) | _SEQUENCE_TRIAGE_CONTROL_ARGS
+    unknown = sorted(set(config) - allowed)
+    if unknown:
+        raise ValueError(f"unknown keys: {unknown}")
+
+
+def _doctor_validate_node_config(path: str | Path) -> None:
+    config = _load_config_file(path)
+    allowed = (
+        set(_NODE_SCAN_CONFIG_ARG_NAMES)
+        | set(_NODE_SCAN_RUN_ARG_NAMES)
+        | _NODE_SCAN_CONTROL_ARGS
+    )
+    unknown = sorted(set(config) - allowed)
+    if unknown:
+        raise ValueError(f"unknown keys: {unknown}")
+
+
+def _doctor_validate_pipeline_config(path: str | Path) -> None:
+    import importlib.util as importlib_util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_pipeline.py"
+    spec = importlib_util.spec_from_file_location(
+        "_orthoglmm_doctor_pipeline", script_path
+    )
+    if spec is None or spec.loader is None:
+        raise ValueError(f"could not load {script_path}")
+    module = importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.load_pipeline_config(path)
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    failures = 0
+    warnings_count = 0
+    print("OrthoGLMM doctor")
+
+    for module in ("numpy", "pandas", "scipy", "dendropy", "jax"):
+        try:
+            importlib.import_module(module)
+        except Exception as exc:
+            failures += 1
+            print(_doctor_status(f"python module {module}", False, str(exc)))
+        else:
+            print(_doctor_status(f"python module {module}", True))
+
+    try:
+        importlib.import_module("pyarrow")
+    except Exception as exc:
+        warnings_count += 1
+        print(_doctor_warn("optional python module pyarrow", str(exc)))
+    else:
+        print(_doctor_status("optional python module pyarrow", True))
+
+    for command in ("diamond", "mafft"):
+        path = shutil.which(command)
+        if path:
+            print(_doctor_status(f"optional command {command}", True, path))
+        else:
+            warnings_count += 1
+            print(_doctor_warn(f"optional command {command}", "not found in PATH"))
+
+    config_checks = [
+        ("pipeline config", args.pipeline_config, _doctor_validate_pipeline_config),
+        ("sequence config", args.sequence_config, _doctor_validate_sequence_config),
+        ("node config", args.node_config, _doctor_validate_node_config),
+    ]
+    for label, path, validator in config_checks:
+        if not path:
+            continue
+        try:
+            validator(path)
+        except Exception as exc:
+            failures += 1
+            print(_doctor_status(label, False, str(exc)))
+        else:
+            print(_doctor_status(label, True, str(path)))
+
+    if failures:
+        raise SystemExit(1)
+    if warnings_count and args.strict:
+        raise SystemExit(1)
 
 
 # ------------------------------ evaluate-null ------------------------------
@@ -1127,7 +1230,243 @@ def _node_scan_config_from_args(args: argparse.Namespace):
     )
 
 
+_NODE_SCAN_CONFIG_ARG_NAMES = (
+    "min_clade_size",
+    "min_out_size",
+    "min_total_positives",
+    "node_prefilter_topk",
+    "node_prefilter_min_abs_score",
+    "node_screen_backend",
+    "node_screen_topk",
+    "node_screen_ridge_lambda",
+    "node_screen_irls_steps",
+    "node_screen_pad_nodes",
+    "node_prune_similarity",
+    "node_null_perms",
+    "clade_blocks",
+    "ridge_lambda",
+    "focal_ridge_lambda",
+    "neff_threshold",
+    "rho_blend",
+    "pad_length",
+    "seed",
+    "run_stepwise",
+    "stepwise_alpha",
+    "max_origins",
+)
+
+_NODE_SCAN_RUN_ARG_NAMES = (
+    "prep_npz",
+    "gene_tree_glob",
+    "gene_tree_list",
+    "species_tree",
+    "out_prefix",
+    "workers",
+    "worker_threads",
+    "node_null_task",
+    "node_null_shard_index",
+    "node_null_n_shards",
+    "observed_summary",
+    "node_null_input",
+)
+
+_NODE_SCAN_CONTROL_ARGS = {
+    "config",
+    "write_config_template",
+    "orthofinder_results",
+    "outdir",
+    "dry_run",
+}
+
+_NODE_SCAN_DEFAULTS = {
+    "min_clade_size": 3,
+    "min_out_size": 10,
+    "min_total_positives": 2,
+    "node_prefilter_topk": 0,
+    "node_prefilter_min_abs_score": 0.0,
+    "node_screen_backend": "jax-ridge",
+    "node_screen_topk": 64,
+    "node_screen_ridge_lambda": 1.0,
+    "node_screen_irls_steps": 8,
+    "node_screen_pad_nodes": 0,
+    "node_prune_similarity": 0.95,
+    "node_null_perms": 200,
+    "clade_blocks": 16,
+    "ridge_lambda": 0.05,
+    "focal_ridge_lambda": 1e-4,
+    "neff_threshold": 15.0,
+    "rho_blend": 0.0,
+    "pad_length": None,
+    "seed": 0,
+    "run_stepwise": True,
+    "stepwise_alpha": 0.05,
+    "max_origins": 3,
+    "workers": 1,
+    "worker_threads": 1,
+    "node_null_task": "full",
+    "node_null_shard_index": 0,
+    "node_null_n_shards": 1,
+    "node_null_input": None,
+    "observed_summary": None,
+}
+
+
+def _node_scan_template(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".toml":
+        return """# OrthoGLMM internal-node scan config.
+# Run with:
+# pixi run node-scan --config node_scan.toml --dry-run
+# pixi run node-scan --config node_scan.toml
+
+[inputs]
+prep_npz = "runs/trait/prep.npz"
+orthofinder_results = "Results_May11"
+species_tree = "inputs/species_tree.nwk"
+
+[outputs]
+outdir = "node_scan"
+
+[scan]
+node_null_task = "full"
+node_null_perms = 200
+min_clade_size = 3
+min_out_size = 10
+min_total_positives = 2
+run_stepwise = true
+
+[performance]
+workers = 8
+worker_threads = 1
+pad_length = 89
+node_prefilter_topk = 128
+node_screen_topk = 16
+node_screen_pad_nodes = 128
+"""
+    return """# OrthoGLMM internal-node scan config.
+inputs:
+  prep_npz: runs/trait/prep.npz
+  orthofinder_results: Results_May11
+  species_tree: inputs/species_tree.nwk
+outputs:
+  outdir: node_scan
+scan:
+  node_null_task: full
+  node_null_perms: 200
+  min_clade_size: 3
+  min_out_size: 10
+  min_total_positives: 2
+  run_stepwise: true
+performance:
+  workers: 8
+  worker_threads: 1
+  pad_length: 89
+  node_prefilter_topk: 128
+  node_screen_topk: 16
+  node_screen_pad_nodes: 128
+"""
+
+
+def _discover_node_scan_orthofinder_paths(args: argparse.Namespace) -> None:
+    root_value = getattr(args, "orthofinder_results", None)
+    if not root_value:
+        return
+    if getattr(args, "gene_tree_glob", None) or getattr(args, "gene_tree_list", None):
+        return
+    root = Path(root_value)
+    tree_patterns = [
+        root / "Resolved_Gene_Trees" / "OG*_tree.txt",
+        root / "Resolved_Gene_Trees" / "*_tree.txt",
+        root / "Gene_Trees" / "OG*_tree.txt",
+        root / "Gene_Trees" / "*_tree.txt",
+    ]
+    for pattern in tree_patterns:
+        if glob.glob(str(pattern)):
+            args.gene_tree_glob = str(pattern)
+            return
+    monoliths = [
+        root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
+        root / "Gene_Trees" / "Gene_Trees.txt",
+    ]
+    found = [str(path) for path in monoliths if path.exists()]
+    extra = (
+        f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
+        if found
+        else ""
+    )
+    raise SystemExit(
+        f"Could not discover per-OG gene trees under --orthofinder-results {root}."
+        + extra
+    )
+
+
+def _apply_node_scan_outdir(args: argparse.Namespace) -> None:
+    outdir_value = getattr(args, "outdir", None)
+    if outdir_value is None or getattr(args, "out_prefix", None) is not None:
+        return
+    outdir = Path(outdir_value)
+    task = getattr(args, "node_null_task", None) or "full"
+    if task == "fit":
+        stem = f"node_fit_{int(getattr(args, 'node_null_shard_index', 0) or 0)}"
+    elif task == "fit-nulls":
+        stem = f"node_null_{int(getattr(args, 'node_null_shard_index', 0) or 0)}"
+    elif task == "apply":
+        stem = "node_scan_applied"
+    elif int(getattr(args, "node_null_perms", 200) or 0) == 0:
+        stem = "node_observed"
+    else:
+        stem = "node_scan"
+    args.out_prefix = str(outdir / stem)
+
+
+def _resolved_node_scan_config(args: argparse.Namespace) -> dict[str, object]:
+    keys = sorted(
+        set(_NODE_SCAN_CONFIG_ARG_NAMES)
+        | set(_NODE_SCAN_RUN_ARG_NAMES)
+        | _NODE_SCAN_CONTROL_ARGS
+    )
+    return {key: getattr(args, key, None) for key in keys}
+
+
+def _prepare_node_scan_args(args: argparse.Namespace) -> None:
+    if args.write_config_template:
+        path = Path(args.write_config_template)
+        path.write_text(_node_scan_template(path), encoding="utf-8")
+        raise SystemExit(0)
+
+    if args.config:
+        config = _load_config_file(args.config)
+        allowed = (
+            set(_NODE_SCAN_CONFIG_ARG_NAMES)
+            | set(_NODE_SCAN_RUN_ARG_NAMES)
+            | _NODE_SCAN_CONTROL_ARGS
+        )
+        unknown = sorted(set(config) - allowed)
+        if unknown:
+            raise SystemExit(f"Unknown node-scan config keys: {unknown}")
+        for name, value in config.items():
+            if getattr(args, name, None) is None:
+                setattr(args, name, value)
+            elif (
+                name in {"run_stepwise", "dry_run"}
+                and value
+                and not getattr(args, name)
+            ):
+                setattr(args, name, bool(value))
+
+    for name, value in _NODE_SCAN_DEFAULTS.items():
+        if getattr(args, name, None) is None:
+            setattr(args, name, value)
+
+    _discover_node_scan_orthofinder_paths(args)
+    _apply_node_scan_outdir(args)
+
+
 def _validate_node_scan_args(args: argparse.Namespace) -> None:
+    if not args.out_prefix:
+        raise SystemExit(
+            "--node-scan requires --out-prefix or --outdir via CLI or --config"
+        )
     if args.node_null_task == "apply":
         if not args.observed_summary or not args.node_null_input:
             raise SystemExit(
@@ -1149,6 +1488,7 @@ def _run_node_scan_for_task(args: argparse.Namespace, config) -> dict:
         run_node_scan,
         run_node_scan_apply_shards,
         run_node_scan_fit_shard,
+        run_node_scan_null_shard,
     )
 
     if args.node_null_task == "apply":
@@ -1159,6 +1499,19 @@ def _run_node_scan_for_task(args: argparse.Namespace, config) -> dict:
         )
     if args.node_null_task == "fit":
         return run_node_scan_fit_shard(
+            prep_npz=args.prep_npz,
+            species_tree=args.species_tree,
+            out_prefix=args.out_prefix,
+            gene_tree_glob=args.gene_tree_glob,
+            gene_tree_list=args.gene_tree_list,
+            config=config,
+            workers=args.workers,
+            worker_threads=args.worker_threads,
+            shard_index=args.node_null_shard_index,
+            n_shards=args.node_null_n_shards,
+        )
+    if args.node_null_task == "fit-nulls":
+        return run_node_scan_null_shard(
             prep_npz=args.prep_npz,
             species_tree=args.species_tree,
             out_prefix=args.out_prefix,
@@ -1183,6 +1536,10 @@ def _run_node_scan_for_task(args: argparse.Namespace, config) -> dict:
 
 
 def cmd_node_scan(args: argparse.Namespace) -> None:
+    _prepare_node_scan_args(args)
+    if getattr(args, "dry_run", False):
+        print(json.dumps(_resolved_node_scan_config(args), indent=2, sort_keys=True))
+        return
     config = _node_scan_config_from_args(args)
     _validate_node_scan_args(args)
     outputs = _run_node_scan_for_task(args, config)
@@ -1218,14 +1575,273 @@ _SEQUENCE_TRIAGE_ARG_NAMES = (
     "weak_fdr_alpha",
 )
 
+_SEQUENCE_TRIAGE_REQUIRED_ARGS = (
+    "prep_npz",
+    "out_csv",
+    "species_tree",
+    "orthogroup_sequences_dir",
+)
+
+_SEQUENCE_TRIAGE_CONTROL_ARGS = {
+    "config",
+    "write_config_template",
+    "strict_single_copy",
+    "orthofinder_results",
+    "outdir",
+    "dry_run",
+}
+
+_SEQUENCE_TRIAGE_DEFAULTS = {
+    "targets_csv": None,
+    "stem_clades_csv": None,
+    "count_matrix": None,
+    "count_matrix_sep": None,
+    "min_prevalence": 0.80,
+    "length_sd_frac": 0.15,
+    "rer_epsilon": 1e-6,
+    "relaxed_max_copy": 2,
+    "relaxed_max_multicopy_species": 2,
+    "relaxed_max_multicopy_fraction": 0.0,
+    "disable_count_copy_prefilter": True,
+    "stem_min_clade_size": 2,
+    "stem_min_out_size": 10,
+    "stem_min_positive_count": 2,
+    "stem_min_positive_fraction": 0.80,
+    "stem_null_perms": 0,
+    "stem_seed": 0,
+    "prime_fdr_alpha": 0.05,
+    "weak_fdr_alpha": 0.10,
+}
+
 
 def _sequence_triage_kwargs(args: argparse.Namespace) -> dict[str, object]:
     return {name: getattr(args, name) for name in _SEQUENCE_TRIAGE_ARG_NAMES}
 
 
+def _flatten_config(data: dict, *, prefix: str = "") -> dict[str, object]:
+    flat: dict[str, object] = {}
+    for key, value in data.items():
+        key_s = str(key).replace("-", "_")
+        if isinstance(value, dict):
+            flat.update(_flatten_config(value, prefix=f"{prefix}{key_s}."))
+        else:
+            flat[key_s] = value
+    return flat
+
+
+def _load_config_file(path: str | Path) -> dict[str, object]:
+    config_path = Path(path)
+    text = config_path.read_text(encoding="utf-8")
+    suffix = config_path.suffix.lower()
+    if suffix == ".toml":
+        data = tomllib.loads(text)
+    elif suffix in {".yaml", ".yml"}:
+        import yaml
+
+        data = yaml.safe_load(text)
+    elif suffix == ".json":
+        data = json.loads(text)
+    else:
+        raise SystemExit(
+            f"Unsupported config extension for {config_path}; use .toml, .yaml, .yml, or .json."
+        )
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise SystemExit(f"Config file must contain a mapping: {config_path}")
+    return _flatten_config(data)
+
+
+def _sequence_triage_template(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".toml":
+        return """# OrthoGLMM sequence follow-up config.
+# Run with:
+# pixi run sequence-triage --config sequence_followup.toml
+
+[inputs]
+prep_npz = "runs/trait/prep.npz"
+orthofinder_results = "Results_May11"
+species_tree = "inputs/species_tree.nwk"
+count_matrix = "inputs/gene_counts.tsv"
+
+[outputs]
+outdir = "sequence_followup"
+
+[orthology]
+# Default is near-single-copy and is intended to recover useful candidates
+# despite minor annotation or transcript noise. Use strict_single_copy = true
+# for a pure 1:1-only funnel.
+strict_single_copy = false
+relaxed_max_copy = 2
+relaxed_max_multicopy_species = 2
+disable_count_copy_prefilter = true
+
+[rer]
+min_prevalence = 0.80
+length_sd_frac = 0.15
+
+[stem]
+stem_null_perms = 0
+
+[thresholds]
+prime_fdr_alpha = 0.05
+weak_fdr_alpha = 0.10
+"""
+    return """# OrthoGLMM sequence follow-up config.
+# Run with:
+# pixi run sequence-triage --config sequence_followup.yaml
+
+inputs:
+  prep_npz: runs/trait/prep.npz
+  orthofinder_results: Results_May11
+  species_tree: inputs/species_tree.nwk
+  count_matrix: inputs/gene_counts.tsv
+outputs:
+  outdir: sequence_followup
+orthology:
+  strict_single_copy: false
+  relaxed_max_copy: 2
+  relaxed_max_multicopy_species: 2
+  disable_count_copy_prefilter: true
+rer:
+  min_prevalence: 0.80
+  length_sd_frac: 0.15
+stem:
+  stem_null_perms: 0
+thresholds:
+  prime_fdr_alpha: 0.05
+  weak_fdr_alpha: 0.10
+"""
+
+
+def _discover_sequence_triage_orthofinder_paths(args: argparse.Namespace) -> None:
+    root_value = getattr(args, "orthofinder_results", None)
+    if not root_value:
+        return
+    root = Path(root_value)
+    if (
+        getattr(args, "gene_tree_glob", None) is None
+        and getattr(args, "gene_tree_list", None) is None
+    ):
+        tree_patterns = [
+            root / "Resolved_Gene_Trees" / "OG*_tree.txt",
+            root / "Resolved_Gene_Trees" / "*_tree.txt",
+            root / "Gene_Trees" / "OG*_tree.txt",
+            root / "Gene_Trees" / "*_tree.txt",
+        ]
+        for pattern in tree_patterns:
+            if glob.glob(str(pattern)):
+                args.gene_tree_glob = str(pattern)
+                break
+        if args.gene_tree_glob is None:
+            monoliths = [
+                root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
+                root / "Gene_Trees" / "Gene_Trees.txt",
+            ]
+            found = [str(path) for path in monoliths if path.exists()]
+            extra = (
+                f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
+                if found
+                else ""
+            )
+            raise SystemExit(
+                f"Could not discover per-OG gene trees under --orthofinder-results {root}."
+                + extra
+            )
+    if getattr(args, "orthogroup_sequences_dir", None) is None:
+        sequence_dirs = [
+            root / "Orthogroup_Sequences",
+            root / "Sequences" / "Orthogroup_Sequences",
+        ]
+        for candidate in sequence_dirs:
+            if candidate.exists():
+                args.orthogroup_sequences_dir = str(candidate)
+                break
+        if args.orthogroup_sequences_dir is None:
+            raise SystemExit(
+                f"Could not discover Orthogroup_Sequences under --orthofinder-results {root}; pass --orthogroup-sequences-dir."
+            )
+
+
+def _apply_sequence_triage_outdir(args: argparse.Namespace) -> None:
+    outdir_value = getattr(args, "outdir", None)
+    if outdir_value is None:
+        return
+    outdir = Path(outdir_value)
+    if getattr(args, "out_csv", None) is None:
+        args.out_csv = str(outdir / "sequence_triage_audit.csv")
+    if getattr(args, "targets_csv", None) is None:
+        args.targets_csv = str(outdir / "sequence_triage_targets.csv")
+    if getattr(args, "stem_clades_csv", None) is None:
+        args.stem_clades_csv = str(outdir / "sequence_triage_stem_clades.csv")
+
+
+def _resolved_sequence_triage_config(args: argparse.Namespace) -> dict[str, object]:
+    keys = sorted(set(_SEQUENCE_TRIAGE_ARG_NAMES) | _SEQUENCE_TRIAGE_CONTROL_ARGS)
+    return {key: getattr(args, key, None) for key in keys}
+
+
+def _prepare_sequence_triage_args(args: argparse.Namespace) -> None:
+    if args.write_config_template:
+        path = Path(args.write_config_template)
+        path.write_text(_sequence_triage_template(path), encoding="utf-8")
+        raise SystemExit(0)
+
+    if args.config:
+        config = _load_config_file(args.config)
+        allowed = set(_SEQUENCE_TRIAGE_ARG_NAMES) | _SEQUENCE_TRIAGE_CONTROL_ARGS
+        unknown = sorted(set(config) - allowed)
+        if unknown:
+            raise SystemExit(f"Unknown sequence-triage config keys: {unknown}")
+        for name, value in config.items():
+            if getattr(args, name, None) is None:
+                setattr(args, name, value)
+            elif (
+                name in {"strict_single_copy", "dry_run"}
+                and value
+                and not getattr(args, name)
+            ):
+                setattr(args, name, bool(value))
+
+    _discover_sequence_triage_orthofinder_paths(args)
+    _apply_sequence_triage_outdir(args)
+
+    for name, value in _SEQUENCE_TRIAGE_DEFAULTS.items():
+        if getattr(args, name, None) is None:
+            setattr(args, name, value)
+
+    if args.strict_single_copy:
+        args.relaxed_max_copy = 1
+        args.relaxed_max_multicopy_species = 0
+        args.relaxed_max_multicopy_fraction = 0.0
+        args.disable_count_copy_prefilter = False
+
+    missing = [
+        name
+        for name in _SEQUENCE_TRIAGE_REQUIRED_ARGS
+        if getattr(args, name, None) is None
+    ]
+    if missing:
+        raise SystemExit(
+            "flag-sequence-targets requires these options via CLI or --config: "
+            + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+        )
+    if bool(args.gene_tree_glob) == bool(args.gene_tree_list):
+        raise SystemExit(
+            "flag-sequence-targets requires exactly one of --gene-tree-glob or --gene-tree-list via CLI or --config"
+        )
+
+
 def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
     from orthoglmm.sequence_triage import run_sequence_triage
 
+    _prepare_sequence_triage_args(args)
+    if getattr(args, "dry_run", False):
+        print(
+            json.dumps(_resolved_sequence_triage_config(args), indent=2, sort_keys=True)
+        )
+        return
     out = run_sequence_triage(**_sequence_triage_kwargs(args))
     for label, path in out.items():
         print(f"Wrote sequence triage {label} to {path}")
@@ -1234,6 +1850,19 @@ def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="orthoglmm.tools: consolidated utilities")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_doctor = sub.add_parser(
+        "doctor", help="Check local environment and TOML/YAML/JSON run configs."
+    )
+    p_doctor.add_argument("--pipeline-config", default=None)
+    p_doctor.add_argument("--sequence-config", default=None)
+    p_doctor.add_argument("--node-config", default=None)
+    p_doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Treat warnings such as missing optional external commands as failures.",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_eval = sub.add_parser(
         "evaluate-null", help="Evaluate uniformity of null-suite p-values"
@@ -1530,70 +2159,93 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodescan = sub.add_parser(
         "node-scan", help="Run deterministic max-stat internal-node scans."
     )
+    p_nodescan.add_argument("--config", default=None)
+    p_nodescan.add_argument(
+        "--write-config-template",
+        default=None,
+        help="Write a starter TOML/YAML config and exit. TOML is recommended.",
+    )
+    p_nodescan.add_argument(
+        "--orthofinder-results",
+        default=None,
+        help="OrthoFinder Results_* directory; per-OG tree paths are discovered automatically.",
+    )
+    p_nodescan.add_argument(
+        "--outdir",
+        default=None,
+        help="Output directory; fills a standard out-prefix for the selected node-null task.",
+    )
+    p_nodescan.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved config after TOML/CLI merging and exit.",
+    )
     p_nodescan.add_argument("--prep-npz", default=None)
     node_group = p_nodescan.add_mutually_exclusive_group(required=False)
     node_group.add_argument("--gene-tree-glob", default=None)
     node_group.add_argument("--gene-tree-list", default=None)
     p_nodescan.add_argument("--species-tree", default=None)
-    p_nodescan.add_argument("--out-prefix", required=True)
-    p_nodescan.add_argument("--node-null-perms", type=int, default=200)
-    p_nodescan.add_argument("--min-clade-size", type=int, default=3)
-    p_nodescan.add_argument("--min-out-size", type=int, default=10)
-    p_nodescan.add_argument("--min-total-positives", type=int, default=2)
+    p_nodescan.add_argument("--out-prefix", default=None)
+    p_nodescan.add_argument("--node-null-perms", type=int, default=None)
+    p_nodescan.add_argument("--min-clade-size", type=int, default=None)
+    p_nodescan.add_argument("--min-out-size", type=int, default=None)
+    p_nodescan.add_argument("--min-total-positives", type=int, default=None)
     p_nodescan.add_argument(
         "--node-prefilter-topk",
         type=int,
-        default=0,
+        default=None,
         help="Keep only the top-K nodes by cheap raw phenotype split score before full fits; 0 disables.",
     )
     p_nodescan.add_argument(
         "--node-prefilter-min-abs-score",
         type=float,
-        default=0.0,
+        default=None,
         help="Drop nodes below this cheap raw absolute split score before full fits.",
     )
     p_nodescan.add_argument(
-        "--node-screen-backend", choices=["jax-ridge", "none"], default="jax-ridge"
+        "--node-screen-backend", choices=["jax-ridge", "none"], default=None
     )
-    p_nodescan.add_argument("--node-screen-topk", type=int, default=64)
-    p_nodescan.add_argument("--node-screen-ridge-lambda", type=float, default=1.0)
-    p_nodescan.add_argument("--node-screen-irls-steps", type=int, default=8)
+    p_nodescan.add_argument("--node-screen-topk", type=int, default=None)
+    p_nodescan.add_argument("--node-screen-ridge-lambda", type=float, default=None)
+    p_nodescan.add_argument("--node-screen-irls-steps", type=int, default=None)
     p_nodescan.add_argument(
         "--node-screen-pad-nodes",
         type=int,
-        default=0,
+        default=None,
         help="Pad node-screen columns to this count; 0 uses next power of two.",
     )
-    p_nodescan.add_argument("--node-prune-similarity", type=float, default=0.95)
-    p_nodescan.add_argument("--clade-blocks", type=int, default=16)
-    p_nodescan.add_argument("--ridge-lambda", type=float, default=0.05)
-    p_nodescan.add_argument("--focal-ridge-lambda", type=float, default=1e-4)
-    p_nodescan.add_argument("--neff-threshold", type=float, default=15.0)
-    p_nodescan.add_argument("--rho-blend", type=float, default=0.0)
+    p_nodescan.add_argument("--node-prune-similarity", type=float, default=None)
+    p_nodescan.add_argument("--clade-blocks", type=int, default=None)
+    p_nodescan.add_argument("--ridge-lambda", type=float, default=None)
+    p_nodescan.add_argument("--focal-ridge-lambda", type=float, default=None)
+    p_nodescan.add_argument("--neff-threshold", type=float, default=None)
+    p_nodescan.add_argument("--rho-blend", type=float, default=None)
     p_nodescan.add_argument("--pad-length", type=int, default=None)
-    p_nodescan.add_argument("--seed", type=int, default=0)
+    p_nodescan.add_argument("--seed", type=int, default=None)
     p_nodescan.add_argument(
-        "--run-stepwise", action=argparse.BooleanOptionalAction, default=True
+        "--run-stepwise", action=argparse.BooleanOptionalAction, default=None
     )
-    p_nodescan.add_argument("--stepwise-alpha", type=float, default=0.05)
-    p_nodescan.add_argument("--max-origins", type=int, default=3)
+    p_nodescan.add_argument("--stepwise-alpha", type=float, default=None)
+    p_nodescan.add_argument("--max-origins", type=int, default=None)
     p_nodescan.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=None,
         help="Parallel worker processes across orthogroups.",
     )
     p_nodescan.add_argument(
         "--worker-threads",
         type=int,
-        default=1,
+        default=None,
         help="CPU/JAX thread budget per node-scan worker process.",
     )
     p_nodescan.add_argument(
-        "--node-null-task", choices=["full", "fit", "apply"], default="full"
+        "--node-null-task",
+        choices=["full", "fit", "fit-nulls", "apply"],
+        default=None,
     )
-    p_nodescan.add_argument("--node-null-shard-index", type=int, default=0)
-    p_nodescan.add_argument("--node-null-n-shards", type=int, default=1)
+    p_nodescan.add_argument("--node-null-shard-index", type=int, default=None)
+    p_nodescan.add_argument("--node-null-n-shards", type=int, default=None)
     p_nodescan.add_argument(
         "--observed-summary",
         default=None,
@@ -1610,21 +2262,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_seq = sub.add_parser(
         "flag-sequence-targets", help="Flag OGs for sequence-evolution follow-up."
     )
-    p_seq.add_argument("--prep-npz", required=True)
-    seq_group = p_seq.add_mutually_exclusive_group(required=True)
+    p_seq.add_argument("--config", default=None)
+    p_seq.add_argument(
+        "--write-config-template",
+        default=None,
+        help="Write a starter TOML/YAML config and exit. TOML is recommended.",
+    )
+    p_seq.add_argument(
+        "--orthofinder-results",
+        default=None,
+        help="OrthoFinder Results_* directory; per-OG tree and sequence paths are discovered automatically.",
+    )
+    p_seq.add_argument(
+        "--outdir",
+        default=None,
+        help="Output directory; fills standard audit, targets, and stem-clade CSV names.",
+    )
+    p_seq.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved config after TOML/CLI merging and exit.",
+    )
+    p_seq.add_argument("--prep-npz", default=None)
+    seq_group = p_seq.add_mutually_exclusive_group(required=False)
     seq_group.add_argument("--gene-tree-glob", default=None)
     seq_group.add_argument("--gene-tree-list", default=None)
     p_seq.add_argument(
         "--species-tree",
-        required=True,
+        default=None,
         help="Species tree Newick used to normalize terminal gene-tree branch lengths.",
     )
     p_seq.add_argument(
         "--orthogroup-sequences-dir",
-        required=True,
+        default=None,
         help="Directory of OrthoFinder-style per-OG protein FASTA files.",
     )
-    p_seq.add_argument("--out-csv", required=True)
+    p_seq.add_argument("--out-csv", default=None)
     p_seq.add_argument(
         "--targets-csv",
         default=None,
@@ -1641,45 +2314,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional raw count matrix for secondary constant-copy metadata.",
     )
     p_seq.add_argument("--count-matrix-sep", default=None)
-    p_seq.add_argument("--min-prevalence", type=float, default=0.80)
-    p_seq.add_argument("--length-sd-frac", type=float, default=0.15)
-    p_seq.add_argument("--rer-epsilon", type=float, default=1e-6)
+    p_seq.add_argument("--min-prevalence", type=float, default=None)
+    p_seq.add_argument("--length-sd-frac", type=float, default=None)
+    p_seq.add_argument("--rer-epsilon", type=float, default=None)
     p_seq.add_argument(
         "--relaxed-max-copy",
         type=int,
-        default=1,
-        help="Allow near-single-copy OGs with at most this many collapsed genes per species; 1 is strict.",
+        default=None,
+        help="Allow near-single-copy OGs with at most this many collapsed genes per species; set to 1 for strict single-copy mode.",
     )
     p_seq.add_argument(
         "--relaxed-max-multicopy-species",
         type=int,
-        default=0,
+        default=None,
         help="Maximum number of species allowed to exceed one collapsed gene.",
     )
     p_seq.add_argument(
         "--relaxed-max-multicopy-fraction",
         type=float,
-        default=0.0,
+        default=None,
         help="Alternative fraction-based allowance for species exceeding one collapsed gene.",
     )
-    p_seq.add_argument(
+    copy_prefilter_group = p_seq.add_mutually_exclusive_group()
+    copy_prefilter_group.add_argument(
         "--disable-count-copy-prefilter",
         action="store_true",
+        default=None,
         help="Do not reject by raw count matrix copy number before parsing trees; useful when raw counts include isoforms/transcripts.",
     )
-    p_seq.add_argument("--stem-min-clade-size", type=int, default=2)
-    p_seq.add_argument("--stem-min-out-size", type=int, default=10)
-    p_seq.add_argument("--stem-min-positive-count", type=int, default=2)
-    p_seq.add_argument("--stem-min-positive-fraction", type=float, default=0.80)
+    copy_prefilter_group.add_argument(
+        "--enable-count-copy-prefilter",
+        action="store_false",
+        dest="disable_count_copy_prefilter",
+        help="Use the raw count matrix as a hard copy-number prefilter before parsing trees.",
+    )
+    p_seq.add_argument(
+        "--strict-single-copy",
+        action="store_true",
+        help="Shortcut for strict 1:1 orthology: max copy 1, no multi-copy species, and raw count prefilter enabled when a count matrix is provided.",
+    )
+    p_seq.add_argument("--stem-min-clade-size", type=int, default=None)
+    p_seq.add_argument("--stem-min-out-size", type=int, default=None)
+    p_seq.add_argument("--stem-min-positive-count", type=int, default=None)
+    p_seq.add_argument("--stem-min-positive-fraction", type=float, default=None)
     p_seq.add_argument(
         "--stem-null-perms",
         type=int,
-        default=0,
+        default=None,
         help="Optional unrestricted label-shuffle permutations for stem RER max-statistic p-values.",
     )
-    p_seq.add_argument("--stem-seed", type=int, default=0)
-    p_seq.add_argument("--prime-fdr-alpha", type=float, default=0.05)
-    p_seq.add_argument("--weak-fdr-alpha", type=float, default=0.10)
+    p_seq.add_argument("--stem-seed", type=int, default=None)
+    p_seq.add_argument("--prime-fdr-alpha", type=float, default=None)
+    p_seq.add_argument("--weak-fdr-alpha", type=float, default=None)
     p_seq.set_defaults(func=cmd_flag_sequence_targets)
 
     return p

@@ -1,7 +1,11 @@
 import numpy as np
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm.statistics import _average_ranks, rank_inverse_normal, covariance_to_correlation
+from orthoglmm.statistics import (
+    _average_ranks,
+    rank_inverse_normal,
+    covariance_to_correlation,
+)
 
 
 @settings(max_examples=200, deadline=None)
@@ -10,7 +14,9 @@ def test_average_ranks_sum_property(data):
     n = data.draw(st.integers(min_value=0, max_value=100))
     values = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6
+            ),
             min_size=n,
             max_size=n,
         )
@@ -28,7 +34,9 @@ def test_average_ranks_permutation_invariance(data):
     n = data.draw(st.integers(min_value=1, max_value=80))
     values = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6
+            ),
             min_size=n,
             max_size=n,
         )
@@ -45,7 +53,14 @@ def test_average_ranks_permutation_invariance(data):
 @given(st.data())
 def test_rank_inverse_normal_affine_invariance(data):
     n = data.draw(st.integers(min_value=1, max_value=120))
-    values = data.draw(st.lists(st.integers(min_value=-1000, max_value=1000), min_size=n, max_size=n, unique=True))
+    values = data.draw(
+        st.lists(
+            st.integers(min_value=-1000, max_value=1000),
+            min_size=n,
+            max_size=n,
+            unique=True,
+        )
+    )
     scale = data.draw(st.integers(min_value=1, max_value=1000))
     shift = data.draw(st.integers(min_value=-1000, max_value=1000))
 
@@ -63,7 +78,9 @@ def test_rank_inverse_normal_mask_equivalence(data):
     n = data.draw(st.integers(min_value=1, max_value=120))
     values = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-1e6, max_value=1e6
+            ),
             min_size=n,
             max_size=n,
         )
@@ -101,7 +118,9 @@ def test_covariance_to_correlation_scale_invariance(data):
     n = data.draw(st.integers(min_value=2, max_value=12))
     entries = data.draw(
         st.lists(
-            st.floats(allow_nan=False, allow_infinity=False, min_value=-100, max_value=100),
+            st.floats(
+                allow_nan=False, allow_infinity=False, min_value=-100, max_value=100
+            ),
             min_size=n * n,
             max_size=n * n,
         )
@@ -111,14 +130,22 @@ def test_covariance_to_correlation_scale_invariance(data):
     diag = np.abs(np.diag(mat)) + 1e-3
     np.fill_diagonal(mat, diag)
 
-    scale = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=1e-6, max_value=1e3))
+    scale = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=1e-6, max_value=1e3)
+    )
     corr1 = covariance_to_correlation(mat)
     corr2 = covariance_to_correlation(mat * scale)
     np.testing.assert_allclose(corr1, corr2, rtol=1e-10, atol=1e-10)
 
 
 @settings(max_examples=200, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=1e-6, max_value=1e6), min_size=1, max_size=50))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=1e-6, max_value=1e6),
+        min_size=1,
+        max_size=50,
+    )
+)
 def test_covariance_to_correlation_diagonal_identity(diag_vals):
     d = np.array(diag_vals, dtype=float)
     mat = np.diag(d)

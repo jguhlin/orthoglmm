@@ -1,0 +1,31 @@
+# OrthoGLMM sequence-evolution prioritization example.
+# Run:
+#   pixi run sequence-triage --config examples/sequence_followup.toml --dry-run
+#   pixi run sequence-triage --config examples/sequence_followup.toml
+
+[inputs]
+prep_npz = "runs/trait_a/TraitA/prep.npz"
+orthofinder_results = "orthofinder/Results_May11"
+species_tree = "inputs/species_tree.nwk"
+count_matrix = "inputs/gene_counts.tsv"
+
+[outputs]
+outdir = "runs/trait_a/TraitA/sequence_followup"
+
+[orthology]
+strict_single_copy = false
+relaxed_max_copy = 2
+relaxed_max_multicopy_species = 2
+disable_count_copy_prefilter = true
+
+[rer]
+min_prevalence = 0.80
+length_sd_frac = 0.15
+
+[stem]
+stem_null_perms = 0
+
+[thresholds]
+prime_fdr_alpha = 0.05
+weak_fdr_alpha = 0.10
+

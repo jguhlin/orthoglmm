@@ -222,6 +222,45 @@ preset: smoke
     assert args.solver_null_perms == 25
 
 
+def test_run_pipeline_toml_config(tmp_path: Path):
+    config_path = tmp_path / "pipeline.toml"
+    config_path.write_text(
+        """
+[inputs]
+species_list = "species.txt"
+cov_matrix = "cov.txt"
+phenotype_file = "traits.tsv"
+phenotype_columns = ["TraitA", "TraitB"]
+species_tree = "species.tre"
+
+[gene_data]
+count_matrix = "counts.tsv"
+
+[calibration]
+preset = "smoke"
+solver_null_scheme = "auto"
+
+[output]
+outdir = "runs/from_toml"
+out_format = "csv"
+""",
+        encoding="utf-8",
+    )
+
+    loaded = load_pipeline_config(config_path)
+    assert loaded["species_list"] == "species.txt"
+    assert loaded["phenotype_columns"] == ["TraitA", "TraitB"]
+
+    args = parse_pipeline_args(["--config", str(config_path)])
+
+    assert args.species_list == "species.txt"
+    assert args.phenotype_columns == ["TraitA", "TraitB"]
+    assert args.count_matrix == "counts.tsv"
+    assert args.solver_null_perms == 25
+    assert args.outdir == "runs/from_toml"
+    assert args.out_format == "csv"
+
+
 @given(
     section=st.text(
         alphabet=st.characters(whitelist_categories=("Ll",), min_codepoint=97),
@@ -253,19 +292,24 @@ def test_pipeline_config_flattening_normalizes_nested_keys(section, keys, values
 
 
 def test_run_pipeline_template_and_dry_run(tmp_path: Path, capsys):
-    template_path = tmp_path / "run.yaml"
+    template_path = tmp_path / "run.toml"
 
     written = write_pipeline_config_template(template_path)
 
     assert written == template_path
     template = template_path.read_text()
-    assert template == pipeline_config_template()
-    assert "solver_null_scheme: auto" in template
-    assert "preset: standard" in template
+    assert template == pipeline_config_template(template_path)
+    assert 'solver_null_scheme = "auto"' in template
+    assert 'preset = "standard"' in template
+    assert 'out_format = "both"' in template
 
-    pipeline_main(["--write-config-template", str(tmp_path / "main_template.yaml")])
-    assert (tmp_path / "main_template.yaml").exists()
+    pipeline_main(["--write-config-template", str(tmp_path / "main_template.toml")])
+    assert (tmp_path / "main_template.toml").exists()
     assert "Wrote pipeline config template" in capsys.readouterr().out
+
+    yaml_template = tmp_path / "run.yaml"
+    write_pipeline_config_template(yaml_template)
+    assert "solver_null_scheme: auto" in yaml_template.read_text()
 
     dry_dir = tmp_path / "dry"
     pipeline_main(
@@ -344,6 +388,7 @@ def _pipeline_args(**overrides):
         top_n=8,
         species_tree="species.nwk",
         outdir="runs",
+        out_format="both",
         dry_run=False,
     )
     base.update(overrides)
@@ -365,6 +410,7 @@ def test_run_pipeline_command_builders_preserve_multi_covariates_and_count_matri
     assert prep[prep.index("--busco-column") + 1] == "BUSCO"
     assert solver[solver.index("--count-matrix") + 1] == "counts.tsv"
     assert solver[solver.index("--count-matrix-sep") + 1] == "\t"
+    assert solver[solver.index("--out-format") + 1] == "both"
     assert calibrate[calibrate.index("--species-tree") + 1] == "species.nwk"
     assert calibrate[calibrate.index("--solver-null-ogs") + 1] == "11"
     assert qq == [

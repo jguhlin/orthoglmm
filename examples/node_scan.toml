@@ -1,0 +1,29 @@
+# OrthoGLMM internal-node scan example.
+# Run:
+#   pixi run node-scan --config examples/node_scan.toml --dry-run
+#   pixi run node-scan --config examples/node_scan.toml
+
+[inputs]
+prep_npz = "runs/trait_a/TraitA/prep.npz"
+orthofinder_results = "orthofinder/Results_May11"
+species_tree = "inputs/species_tree.nwk"
+
+[outputs]
+outdir = "runs/trait_a/TraitA/node_scan"
+
+[scan]
+node_null_task = "full"
+node_null_perms = 200
+min_clade_size = 3
+min_out_size = 10
+min_total_positives = 2
+run_stepwise = true
+
+[performance]
+workers = 8
+worker_threads = 1
+pad_length = 0
+node_prefilter_topk = 128
+node_screen_topk = 16
+node_screen_pad_nodes = 128
+

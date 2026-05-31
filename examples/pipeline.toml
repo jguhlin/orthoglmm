@@ -1,0 +1,26 @@
+# OrthoGLMM production scan example.
+# Run:
+#   pixi run pipeline --config examples/pipeline.toml --dry-run
+#   pixi run pipeline --config examples/pipeline.toml
+
+[inputs]
+species_list = "inputs/species_list.txt"
+cov_matrix = "inputs/phylo_covariance.tsv"
+phenotype_file = "inputs/phenotypes.tsv"
+phenotype_columns = ["TraitA"]
+species_tree = "inputs/species_tree.nwk"
+
+[gene_data]
+# Pick exactly one source.
+count_matrix = "inputs/gene_counts.tsv"
+# gene_tree_glob = "orthofinder/Results/Resolved_Gene_Trees/OG*_tree.txt"
+# gene_tree_list = "inputs/gene_trees.txt"
+
+[calibration]
+preset = "standard"
+solver_null_scheme = "auto"
+solver_null_binning = "auto"
+
+[output]
+outdir = "runs/trait_a"
+out_format = "both"

@@ -162,10 +162,14 @@ def test_elastic_covariance_stretching_changes_cov(simple_tree_file):
 
     n_branches = len(base_lengths)
     zero_scalars = jnp.zeros(n_branches)
-    stretched_scalars = jnp.full(n_branches, 0.5)  # Stretch all branches by exp(0.5) ≈ 1.65
+    stretched_scalars = jnp.full(
+        n_branches, 0.5
+    )  # Stretch all branches by exp(0.5) ≈ 1.65
 
     cov_base = elastic_covariance_from_edges(rows, cols, base_lengths, zero_scalars)
-    cov_stretched = elastic_covariance_from_edges(rows, cols, base_lengths, stretched_scalars)
+    cov_stretched = elastic_covariance_from_edges(
+        rows, cols, base_lengths, stretched_scalars
+    )
 
     # Should be different
     assert not np.allclose(cov_base, cov_stretched)
@@ -188,7 +192,7 @@ def test_elastic_covariance_gradient_flows(simple_tree_file):
     def loss_fn(s):
         cov = elastic_covariance_from_edges(rows, cols, base_lengths, s)
         # Simple loss: sum of covariance
-        return jnp.sum(cov ** 2)
+        return jnp.sum(cov**2)
 
     # Check that we can compute gradients
     grad_fn = jax.grad(loss_fn)
@@ -285,9 +289,13 @@ def test_elastic_kernel_stretch_factors(simple_tree_file):
     assert np.allclose(factors, 1.0)
 
     # Log scalars -> exp transformation
-    log_scalars = jnp.array([0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5))
+    log_scalars = jnp.array(
+        [0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5)
+    )
     factors = kernel.get_branch_stretch_factors(log_scalars)
-    expected = np.exp(np.array([0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5)))
+    expected = np.exp(
+        np.array([0.0, 0.5, -0.5, 1.0, -1.0] + [0.0] * max(0, kernel.n_branches - 5))
+    )
     assert np.allclose(factors, expected)
 
 
@@ -322,6 +330,7 @@ def test_elastic_kernel_summarize_stretching(simple_tree_file):
 
 def test_get_node_label_taxon():
     """Test extracting label from node with taxon."""
+
     # Create a mock node object
     class MockTaxon:
         def __init__(self, label):
@@ -338,6 +347,7 @@ def test_get_node_label_taxon():
 
 def test_get_node_label_direct():
     """Test extracting label from node with direct label."""
+
     class MockNode:
         def __init__(self):
             self.taxon = None
@@ -350,6 +360,7 @@ def test_get_node_label_direct():
 
 def test_get_node_label_none():
     """Test that None is returned when no label available."""
+
     class MockNode:
         def __init__(self):
             self.taxon = None
@@ -401,7 +412,9 @@ def test_elastic_covariance_different_jitters(simple_tree_file, jitter):
     rows, cols, base_lengths, _ = tree_to_edge_list(simple_tree_file)
     scalars = jnp.zeros(len(base_lengths))
 
-    cov = elastic_covariance_from_edges(rows, cols, base_lengths, scalars, jitter=jitter)
+    cov = elastic_covariance_from_edges(
+        rows, cols, base_lengths, scalars, jitter=jitter
+    )
 
     # Should still be symmetric and positive definite
     assert np.allclose(cov, cov.T)

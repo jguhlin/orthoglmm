@@ -18,6 +18,7 @@ from orthoglmm.node_scan import (
     run_node_scan,
     run_node_scan_apply_shards,
     run_node_scan_fit_shard,
+    run_node_scan_null_shard,
     scan_gene_tree,
     select_candidate_subset,
 )
@@ -56,20 +57,66 @@ def test_node_scan_path_label_and_raw_score_helpers(tmp_path):
     assert _raw_abs_score(np.array([1, 0]), np.array([1, 1], dtype=bool)) == 0.0
 
 
+def test_node_scan_matches_species_prefixed_prokaryote_leaf_labels(tmp_path):
+    tree_path = tmp_path / "OGbacteria.tree"
+    tree_path.write_text(
+        "((A_a_NZ001.1_1:0.1,B_b_NZ002.1_1:0.1,C_c_NZ003.1_1:0.1):0.2,"
+        "(D_d_NZ004.1_1:0.1,E_e_NZ005.1_1:0.1,F_f_NZ006.1_1:0.1):0.2,"
+        "(G_g_NZ007.1_1:0.1,H_h_NZ008.1_1:0.1):0.2);",
+        encoding="utf-8",
+    )
+    species_tree = tmp_path / "species.tre"
+    species_tree.write_text(
+        "((A_a:1,B_b:1,C_c:1),(D_d:1,E_e:1,F_f:1),(G_g:1,H_h:1));",
+        encoding="utf-8",
+    )
+    species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"]
+    prep = {
+        "species_list": species,
+        "phenotype": np.array([1, 1, 1, 0, 0, 0, 0, 0], dtype=float),
+        "phylo_cov": np.eye(len(species), dtype=float),
+    }
+
+    summary, nodes, _steps = scan_gene_tree(
+        tree_path,
+        prep,
+        species_tree,
+        NodeScanConfig(
+            min_clade_size=2,
+            min_out_size=2,
+            min_total_positives=2,
+            node_null_perms=1,
+            node_prune_similarity=1.0,
+            neff_threshold=999.0,
+            run_stepwise=False,
+        ),
+    )
+
+    assert summary["status"] == "ok"
+    assert summary["n_carriers"] == 8
+    assert nodes
+
+
 def test_build_node_candidates_allows_perfect_separation():
-    gene_tree = _tree("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1));")
+    gene_tree = _tree(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1));"
+    )
     species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f"]
     y = np.array([1, 1, 1, 0, 0, 0], dtype=float)
     config = NodeScanConfig(min_clade_size=2, min_out_size=2, min_total_positives=2)
 
     candidates = build_node_candidates(gene_tree, species, y, config)
 
-    assert any(c.n_in == 3 and c.n_out == 3 and np.all(y[c.mask] == 1) for c in candidates)
+    assert any(
+        c.n_in == 3 and c.n_out == 3 and np.all(y[c.mask] == 1) for c in candidates
+    )
 
 
 def test_prune_redundant_candidates_keeps_highest_raw_score():
     y = np.array([1, 1, 1, 0, 0], dtype=float)
-    strong = NodeCandidate(1, ("A", "B", "C"), np.array([1, 1, 1, 0, 0], dtype=bool), 3, 2)
+    strong = NodeCandidate(
+        1, ("A", "B", "C"), np.array([1, 1, 1, 0, 0], dtype=bool), 3, 2
+    )
     weak = NodeCandidate(2, ("A", "B"), np.array([1, 1, 0, 0, 0], dtype=bool), 2, 3)
     other = NodeCandidate(3, ("D", "E"), np.array([0, 0, 0, 1, 1], dtype=bool), 2, 3)
 
@@ -80,8 +127,12 @@ def test_prune_redundant_candidates_keeps_highest_raw_score():
 
 def test_prefilter_topk_selects_highest_raw_score_before_solver():
     y = np.array([1, 1, 1, 0, 0, 0], dtype=float)
-    strong = NodeCandidate(1, ("A", "B", "C"), np.array([1, 1, 1, 0, 0, 0], dtype=bool), 3, 3)
-    weak = NodeCandidate(2, ("A", "D", "E"), np.array([1, 0, 0, 1, 1, 0], dtype=bool), 3, 3)
+    strong = NodeCandidate(
+        1, ("A", "B", "C"), np.array([1, 1, 1, 0, 0, 0], dtype=bool), 3, 3
+    )
+    weak = NodeCandidate(
+        2, ("A", "D", "E"), np.array([1, 0, 0, 1, 1, 0], dtype=bool), 3, 3
+    )
     config = NodeScanConfig(node_prefilter_topk=1, node_prune_similarity=1.0)
 
     selected = select_candidate_subset([weak, strong], y, config)
@@ -89,7 +140,9 @@ def test_prefilter_topk_selects_highest_raw_score_before_solver():
     assert [c.node_id for c in selected] == [1]
 
 
-def _numpy_ridge_screen(z_matrix: np.ndarray, y: np.ndarray, ridge_lambda: float, steps: int):
+def _numpy_ridge_screen(
+    z_matrix: np.ndarray, y: np.ndarray, ridge_lambda: float, steps: int
+):
     z = np.asarray(z_matrix, dtype=float)
     y_col = np.asarray(y, dtype=float)[:, None]
     b0 = np.zeros(z.shape[1], dtype=float)
@@ -131,7 +184,36 @@ def test_jax_ridge_screen_matches_independent_numpy_irls():
         ],
         dtype=float,
     )
-    config = NodeScanConfig(node_screen_ridge_lambda=0.7, node_screen_irls_steps=5, node_screen_pad_nodes=4)
+    config = NodeScanConfig(
+        node_screen_ridge_lambda=0.7, node_screen_irls_steps=5, node_screen_pad_nodes=4
+    )
+
+    beta, se, z_score = jax_ridge_screen_nodes(z, y, config)
+    exp_beta, exp_se, exp_z = _numpy_ridge_screen(z, y, ridge_lambda=0.7, steps=5)
+
+    np.testing.assert_allclose(beta, exp_beta, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(se, exp_se, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(z_score, exp_z, rtol=1e-9, atol=1e-9)
+
+
+def test_jax_ridge_screen_auto_expands_too_small_pad_width():
+    y = np.array([1, 1, 0, 0, 1, 0], dtype=float)
+    z = np.array(
+        [
+            [1, 1, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [0, 0, 1],
+        ],
+        dtype=float,
+    )
+    config = NodeScanConfig(
+        node_screen_ridge_lambda=0.7,
+        node_screen_irls_steps=5,
+        node_screen_pad_nodes=2,
+    )
 
     beta, se, z_score = jax_ridge_screen_nodes(z, y, config)
     exp_beta, exp_se, exp_z = _numpy_ridge_screen(z, y, ridge_lambda=0.7, steps=5)
@@ -146,12 +228,25 @@ def test_jax_ridge_screen_matches_independent_numpy_irls():
 def test_jax_ridge_screen_property_matches_independent_numpy_irls(data):
     n_species = data.draw(st.integers(min_value=3, max_value=12))
     n_nodes = data.draw(st.integers(min_value=1, max_value=6))
-    y = np.array(data.draw(st.lists(st.integers(min_value=0, max_value=1), min_size=n_species, max_size=n_species)), dtype=float)
+    y = np.array(
+        data.draw(
+            st.lists(
+                st.integers(min_value=0, max_value=1),
+                min_size=n_species,
+                max_size=n_species,
+            )
+        ),
+        dtype=float,
+    )
     assume(np.unique(y).size == 2)
     z = np.array(
         data.draw(
             st.lists(
-                st.lists(st.integers(min_value=0, max_value=1), min_size=n_nodes, max_size=n_nodes),
+                st.lists(
+                    st.integers(min_value=0, max_value=1),
+                    min_size=n_nodes,
+                    max_size=n_nodes,
+                ),
                 min_size=n_species,
                 max_size=n_species,
             )
@@ -160,7 +255,9 @@ def test_jax_ridge_screen_property_matches_independent_numpy_irls(data):
     )
     assume(np.all(np.sum(z, axis=0) > 0))
     assume(np.all(np.sum(1.0 - z, axis=0) > 0))
-    ridge_lambda = data.draw(st.floats(allow_nan=False, allow_infinity=False, min_value=0.05, max_value=5.0))
+    ridge_lambda = data.draw(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.05, max_value=5.0)
+    )
     steps = data.draw(st.integers(min_value=1, max_value=8))
     pad_nodes = data.draw(st.integers(min_value=n_nodes, max_value=n_nodes + 4))
     config = NodeScanConfig(
@@ -170,7 +267,9 @@ def test_jax_ridge_screen_property_matches_independent_numpy_irls(data):
     )
 
     beta, se, z_score = jax_ridge_screen_nodes(z, y, config)
-    exp_beta, exp_se, exp_z = _numpy_ridge_screen(z, y, ridge_lambda=ridge_lambda, steps=steps)
+    exp_beta, exp_se, exp_z = _numpy_ridge_screen(
+        z, y, ridge_lambda=ridge_lambda, steps=steps
+    )
 
     np.testing.assert_allclose(beta, exp_beta, rtol=1e-8, atol=1e-8)
     np.testing.assert_allclose(se, exp_se, rtol=1e-8, atol=1e-8)
@@ -200,7 +299,13 @@ def test_row_shuffle_null_permutates_whole_membership_matrix_by_block():
 def test_row_shuffle_null_property_preserves_block_row_multisets(data):
     n_rows = data.draw(st.integers(min_value=2, max_value=20))
     n_cols = data.draw(st.integers(min_value=1, max_value=8))
-    flat = data.draw(st.lists(st.integers(min_value=0, max_value=1), min_size=n_rows * n_cols, max_size=n_rows * n_cols))
+    flat = data.draw(
+        st.lists(
+            st.integers(min_value=0, max_value=1),
+            min_size=n_rows * n_cols,
+            max_size=n_rows * n_cols,
+        )
+    )
     z = np.array(flat, dtype=float).reshape(n_rows, n_cols)
     block_sizes = []
     remaining = n_rows
@@ -223,7 +328,9 @@ def test_row_shuffle_null_property_preserves_block_row_multisets(data):
 
 def test_scan_gene_tree_outputs_finite_scan_p_for_known_node(tmp_path):
     tree_path = tmp_path / "OG0001_tree.txt"
-    tree_path.write_text("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));")
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
     species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"]
@@ -255,7 +362,9 @@ def test_scan_gene_tree_outputs_finite_scan_p_for_known_node(tmp_path):
 
 def test_primary_null_replays_screen_on_full_eligible_node_set(tmp_path, monkeypatch):
     tree_path = tmp_path / "OG0001_tree.txt"
-    tree_path.write_text("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));")
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
     species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"]
@@ -283,7 +392,9 @@ def test_primary_null_replays_screen_on_full_eligible_node_set(tmp_path, monkeyp
         return real_null_max_stats(**kwargs)
 
     monkeypatch.setattr(node_scan_mod, "_null_max_stats", spy_null_max_stats)
-    summary, _nodes, _steps = node_scan_mod.scan_gene_tree(tree_path, prep, species_tree, config)
+    summary, _nodes, _steps = node_scan_mod.scan_gene_tree(
+        tree_path, prep, species_tree, config
+    )
 
     assert summary["n_nodes_eligible"] > summary["n_nodes_tested"]
     assert calls[0] == summary["n_nodes_eligible"]
@@ -291,7 +402,9 @@ def test_primary_null_replays_screen_on_full_eligible_node_set(tmp_path, monkeyp
 
 def test_stepwise_null_replays_screen_on_full_disjoint_node_set(tmp_path, monkeypatch):
     tree_path = tmp_path / "OG0001_tree.txt"
-    tree_path.write_text("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));")
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
     species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"]
@@ -321,7 +434,9 @@ def test_stepwise_null_replays_screen_on_full_disjoint_node_set(tmp_path, monkey
         return real_null_max_stats(**kwargs)
 
     monkeypatch.setattr(node_scan_mod, "_null_max_stats", spy_null_max_stats)
-    _summary, _nodes, steps = node_scan_mod.scan_gene_tree(tree_path, prep, species_tree, config)
+    _summary, _nodes, steps = node_scan_mod.scan_gene_tree(
+        tree_path, prep, species_tree, config
+    )
 
     assert steps
     assert len(calls) == 2
@@ -330,7 +445,9 @@ def test_stepwise_null_replays_screen_on_full_disjoint_node_set(tmp_path, monkey
 
 def test_jax_screen_all_nodes_matches_no_screen_observed_stat(tmp_path):
     tree_path = tmp_path / "OG0001_tree.txt"
-    tree_path.write_text("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));")
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
     species = ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"]
@@ -350,21 +467,37 @@ def test_jax_screen_all_nodes_matches_no_screen_observed_stat(tmp_path):
         seed=10,
     )
 
-    no_screen, _nodes0, _steps0 = scan_gene_tree(tree_path, prep, species_tree, NodeScanConfig(**base, node_screen_backend="none"))
-    jax_screen, _nodes1, _steps1 = scan_gene_tree(tree_path, prep, species_tree, NodeScanConfig(**base, node_screen_backend="jax-ridge", node_screen_topk=0))
+    no_screen, _nodes0, _steps0 = scan_gene_tree(
+        tree_path,
+        prep,
+        species_tree,
+        NodeScanConfig(**base, node_screen_backend="none"),
+    )
+    jax_screen, _nodes1, _steps1 = scan_gene_tree(
+        tree_path,
+        prep,
+        species_tree,
+        NodeScanConfig(**base, node_screen_backend="jax-ridge", node_screen_topk=0),
+    )
 
     assert jax_screen["best_node_id"] == no_screen["best_node_id"]
-    np.testing.assert_allclose(jax_screen["t_obs"], no_screen["t_obs"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        jax_screen["t_obs"], no_screen["t_obs"], rtol=0, atol=1e-12
+    )
 
 
 def test_node_scan_null_shard_apply_matches_full_primary_scan(tmp_path):
     tree_path = tmp_path / "OG0001_tree.txt"
-    tree_path.write_text("((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));")
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
     tree_list = tmp_path / "trees.txt"
     tree_list.write_text(str(tree_path) + "\n")
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
-    species = np.array(["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object)
+    species = np.array(
+        ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object
+    )
     prep_npz = tmp_path / "prep.npz"
     np.savez(
         prep_npz,
@@ -420,6 +553,143 @@ def test_node_scan_null_shard_apply_matches_full_primary_scan(tmp_path):
     np.testing.assert_allclose(applied_p, full_p, rtol=0, atol=1e-12)
 
 
+def test_node_scan_null_only_shards_match_fit_shard_nulls(tmp_path):
+    tree_path = tmp_path / "OG0001_tree.txt"
+    tree_path.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(str(tree_path) + "\n")
+    species_tree = tmp_path / "species.tre"
+    species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
+    species = np.array(
+        ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object
+    )
+    prep_npz = tmp_path / "prep.npz"
+    np.savez(
+        prep_npz,
+        species_list=species,
+        phenotype=np.array([1, 1, 1, 0, 0, 0, 0, 0], dtype=float),
+        phylo_cov=np.eye(len(species), dtype=float),
+    )
+    config = NodeScanConfig(
+        min_clade_size=2,
+        min_out_size=2,
+        min_total_positives=2,
+        node_prefilter_topk=1,
+        node_null_perms=4,
+        node_prune_similarity=1.0,
+        neff_threshold=999.0,
+        run_stepwise=False,
+        seed=17,
+    )
+
+    observed = run_node_scan(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "observed",
+        config=NodeScanConfig(**{**config.__dict__, "node_null_perms": 0}),
+    )
+    fit = run_node_scan_fit_shard(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "fit0",
+        shard_index=0,
+        n_shards=2,
+        config=config,
+    )
+    null_only = run_node_scan_null_shard(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "null0",
+        shard_index=0,
+        n_shards=2,
+        config=config,
+    )
+    fit_nulls = pd.read_csv(fit["nulls"])[["orthogroup_id", "perm_index", "t_null"]]
+    null_only_nulls = pd.read_csv(null_only["nulls"])[
+        ["orthogroup_id", "perm_index", "t_null"]
+    ]
+
+    pd.testing.assert_frame_equal(null_only_nulls, fit_nulls)
+    applied = run_node_scan_apply_shards(
+        observed_summary=observed["summary"],
+        node_null_inputs=[null_only["nulls"]],
+        out_prefix=tmp_path / "applied_null_only",
+    )
+    applied_df = pd.read_csv(applied["summary"])
+    assert applied_df["null_perms"].iloc[0] == 2
+    assert np.isfinite(applied_df["p_scan"].iloc[0])
+
+
+def test_node_scan_parallel_null_only_keeps_all_worker_rows(tmp_path):
+    valid_tree = tmp_path / "OG0001_tree.txt"
+    valid_tree.write_text(
+        "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    )
+    invalid_tree = tmp_path / "OG0002_tree.txt"
+    invalid_tree.write_text("(A_a_g1.t1,B_b_g1.t1);")
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{valid_tree}\n{invalid_tree}\n")
+    species_tree = tmp_path / "species.tre"
+    species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
+    species = np.array(
+        ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object
+    )
+    prep_npz = tmp_path / "prep.npz"
+    np.savez(
+        prep_npz,
+        species_list=species,
+        phenotype=np.array([1, 1, 1, 0, 0, 0, 0, 0], dtype=float),
+        phylo_cov=np.eye(len(species), dtype=float),
+    )
+    config = NodeScanConfig(
+        min_clade_size=2,
+        min_out_size=2,
+        min_total_positives=2,
+        node_prefilter_topk=1,
+        node_null_perms=4,
+        node_prune_similarity=1.0,
+        neff_threshold=999.0,
+        run_stepwise=False,
+        seed=19,
+    )
+
+    sequential = run_node_scan_null_shard(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "null_seq",
+        shard_index=0,
+        n_shards=2,
+        config=config,
+        workers=1,
+    )
+    parallel = run_node_scan_null_shard(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "null_par",
+        shard_index=0,
+        n_shards=2,
+        config=config,
+        workers=2,
+        worker_threads=1,
+    )
+    sequential_nulls = pd.read_csv(sequential["nulls"])[
+        ["orthogroup_id", "perm_index", "t_null"]
+    ]
+    parallel_nulls = pd.read_csv(parallel["nulls"])[
+        ["orthogroup_id", "perm_index", "t_null"]
+    ]
+
+    assert len(parallel_nulls) == 2
+    pd.testing.assert_frame_equal(sequential_nulls, parallel_nulls)
+
+
 def test_node_scan_parallel_workers_match_sequential(tmp_path):
     tree1 = tmp_path / "OG0001_tree.txt"
     tree2 = tmp_path / "OG0002_tree.txt"
@@ -430,7 +700,9 @@ def test_node_scan_parallel_workers_match_sequential(tmp_path):
     tree_list.write_text(f"{tree1}\n{tree2}\n")
     species_tree = tmp_path / "species.tre"
     species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
-    species = np.array(["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object)
+    species = np.array(
+        ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object
+    )
     prep_npz = tmp_path / "prep.npz"
     np.savez(
         prep_npz,
@@ -468,6 +740,10 @@ def test_node_scan_parallel_workers_match_sequential(tmp_path):
         worker_threads=1,
     )
 
-    seq_df = pd.read_csv(seq["summary"]).sort_values("orthogroup_id").reset_index(drop=True)
-    par_df = pd.read_csv(par["summary"]).sort_values("orthogroup_id").reset_index(drop=True)
+    seq_df = (
+        pd.read_csv(seq["summary"]).sort_values("orthogroup_id").reset_index(drop=True)
+    )
+    par_df = (
+        pd.read_csv(par["summary"]).sort_values("orthogroup_id").reset_index(drop=True)
+    )
     np.testing.assert_allclose(par_df["p_scan"], seq_df["p_scan"], rtol=0, atol=1e-12)

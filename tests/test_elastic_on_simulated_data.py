@@ -270,7 +270,7 @@ def test_gradient_flow_through_full_pipeline():
             """Loss: squared distance between elastic cov and target."""
             cov = kernel.compute_covariance(log_scalars)
             diff = cov - target_cov
-            return jnp.sum(diff ** 2)
+            return jnp.sum(diff**2)
 
         # Compute gradient
         scalars = kernel.init_scalars()
@@ -422,7 +422,9 @@ def test_elastic_covariance_with_extreme_scalars():
 
         # Mixed scalars
         mixed = jnp.zeros(kernel.n_branches, dtype=jnp.float64)
-        mixed = mixed.at[:5].set(jnp.array([2.0, -2.0, 0.0, 1.0, -1.0], dtype=jnp.float64))
+        mixed = mixed.at[:5].set(
+            jnp.array([2.0, -2.0, 0.0, 1.0, -1.0], dtype=jnp.float64)
+        )
         cov = kernel.compute_covariance(mixed)
         assert np.allclose(cov, cov.T)
 

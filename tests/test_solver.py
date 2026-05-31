@@ -82,7 +82,9 @@ def test_identity_case_beta_near_zero():
 
 def test_perfect_separation_keeps_beta_finite():
     x, y, L = _gen_separation_case()
-    opts = SolverOptions(maxiter=10, grad_tol=0.2, tol=5e-3, ridge_lambda=0.25, use_newton=False)
+    opts = SolverOptions(
+        maxiter=10, grad_tol=0.2, tol=5e-3, ridge_lambda=0.25, use_newton=False
+    )
     res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
     assert np.isfinite(res.beta)
     assert abs(res.beta) < 50.0
@@ -96,7 +98,14 @@ def test_tiny_n_branch_returns_finite():
     L = np.eye(n)
     x = rng.integers(0, 2, size=n)
     y = rng.integers(0, 2, size=n)
-    opts = SolverOptions(compact_if_neff_lt=10, ridge_lambda=0.5, maxiter=8, tol=5e-3, grad_tol=0.2, use_newton=False)
+    opts = SolverOptions(
+        compact_if_neff_lt=10,
+        ridge_lambda=0.5,
+        maxiter=8,
+        tol=5e-3,
+        grad_tol=0.2,
+        use_newton=False,
+    )
     res = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts)
     assert np.isfinite(res.beta)
     assert np.isfinite(res.z_beta)
@@ -120,9 +129,13 @@ def test_bridge_weights_disable_when_perfect_r2():
 
 def test_firth_refit_reduces_separation_bias():
     x, y, L = _gen_separation_case(n=40)
-    opts_no = SolverOptions(maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=False)
+    opts_no = SolverOptions(
+        maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=False
+    )
     res_no = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts_no)
-    opts_yes = SolverOptions(maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=True)
+    opts_yes = SolverOptions(
+        maxiter=12, grad_tol=0.2, tol=5e-3, use_newton=False, use_firth=True
+    )
     res_yes = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts_yes)
     assert np.isfinite(res_no.beta) and np.isfinite(res_yes.beta)
     assert abs(res_yes.beta) <= abs(res_no.beta) + 1e-6

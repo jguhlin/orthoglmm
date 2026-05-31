@@ -5,18 +5,31 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_FILES = [
     path
-    for path in [*REPO_ROOT.glob("orthoglmm/**/*.py"), *REPO_ROOT.glob("scripts/**/*.py")]
+    for path in [
+        *REPO_ROOT.glob("orthoglmm/**/*.py"),
+        *REPO_ROOT.glob("scripts/**/*.py"),
+    ]
     if path.name != "__init__.py"
 ]
 
 
 def _function_names(path: Path) -> set[str]:
     tree = ast.parse(path.read_text(), filename=str(path))
-    return {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
 
 
 def test_pvalue_fdr_and_storey_helpers_are_not_redefined_outside_statistics():
-    forbidden = {"valid_p_mask", "_valid_p_mask", "_bh_qvals", "_storey_qvals", "storey_qvalues"}
+    forbidden = {
+        "valid_p_mask",
+        "_valid_p_mask",
+        "_bh_qvals",
+        "_storey_qvals",
+        "storey_qvalues",
+    }
     offenders = []
     for path in SOURCE_FILES:
         rel = path.relative_to(REPO_ROOT).as_posix()

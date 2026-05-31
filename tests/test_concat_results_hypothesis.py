@@ -6,7 +6,13 @@ from orthoglmm.concat_results import add_inference_stats
 
 
 @settings(max_examples=150, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=1, max_size=200))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
+        min_size=1,
+        max_size=200,
+    )
+)
 def test_storey_qvals_bounds_and_shape(pvals):
     df = pd.DataFrame(
         {
@@ -28,7 +34,13 @@ def test_storey_qvals_bounds_and_shape(pvals):
 
 
 @settings(max_examples=150, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=2, max_size=200))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
+        min_size=2,
+        max_size=200,
+    )
+)
 def test_storey_qvals_permutation_invariance(pvals):
     rng = np.random.default_rng(0)
     perm = rng.permutation(len(pvals))
@@ -47,11 +59,22 @@ def test_storey_qvals_permutation_invariance(pvals):
     out1 = add_inference_stats(df1.copy())
     out2 = add_inference_stats(df2.copy())
     inv = np.argsort(perm)
-    np.testing.assert_allclose(out1["q_bayes_storey"].to_numpy(), out2["q_bayes_storey"].to_numpy()[inv], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        out1["q_bayes_storey"].to_numpy(),
+        out2["q_bayes_storey"].to_numpy()[inv],
+        rtol=0,
+        atol=1e-12,
+    )
 
 
 @settings(max_examples=120, deadline=None)
-@given(st.lists(st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0), min_size=2, max_size=200))
+@given(
+    st.lists(
+        st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
+        min_size=2,
+        max_size=200,
+    )
+)
 def test_storey_qvals_monotone_in_sorted_pvals(pvals):
     p_sorted = sorted(pvals)
     df = pd.DataFrame(
@@ -83,4 +106,6 @@ def test_storey_qvals_all_ones_returns_ones():
         }
     )
     out = add_inference_stats(df.copy())
-    np.testing.assert_allclose(out["q_bayes_storey"].to_numpy(), np.ones_like(pvals), rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        out["q_bayes_storey"].to_numpy(), np.ones_like(pvals), rtol=0, atol=1e-12
+    )
