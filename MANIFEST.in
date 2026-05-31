@@ -1,0 +1,22 @@
+prune .pixi
+prune .pytest_cache
+prune .hypothesis
+prune .graphrag
+prune __pycache__
+prune benchmarks/results
+prune data/bacteria
+prune htmlcov
+prune logs
+prune null_suite
+prune null_suite_r2000
+prune run_stuff
+prune runs
+prune site
+prune test_results
+prune tmp
+prune work
+
+global-exclude *.py[cod]
+global-exclude __pycache__
+global-exclude .coverage
+global-exclude coverage.xml

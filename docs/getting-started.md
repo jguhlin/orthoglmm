@@ -4,7 +4,12 @@
 ```bash
 pixi install
 ```
-This resolves both the Python packages (JAX, scikit-learn, pyarrow, etc.) and the CLI entry points exported from `pyproject.toml`. The lockfile is canonical; do not mix `pip install` calls into the workspace.
+This resolves both the Python packages (JAX, scikit-learn, pyarrow, etc.) and
+the Pixi task entry points defined in `pyproject.toml`. The lockfile is
+canonical; do not mix `pip install` calls into the workspace.
+The Pixi activation also clears inherited `LD_PRELOAD` values, which prevents
+cluster module stacks from forcing an older system `libstdc++` ahead of the
+conda-forge runtime used by packages such as `pyarrow`.
 
 ## 2. Validate the environment
 ```bash

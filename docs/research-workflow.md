@@ -23,6 +23,9 @@ pixi run orthoglmm-tools doctor \
 `doctor` checks core Python modules, optional external commands such as
 `diamond` and `mafft`, and config syntax/keys. Missing optional external
 commands are warnings unless `--strict` is used.
+It also catches cluster runtime issues, including stale inherited
+`LD_PRELOAD` settings that can make compiled packages such as `pyarrow` bind to
+the system C++ runtime instead of Pixi's conda-forge runtime.
 
 ## 2. Genome-Content Scan
 
@@ -91,4 +94,3 @@ For manuscripts and supplements, report these separately:
 
 Keep the full audit files for denominators and failure modes. Target tables are
 for review; audit tables are for reproducibility.
-
