@@ -139,6 +139,13 @@ def test_async_progress_logger_records_write_errors():
     assert logger.write_errors == ["print failed"]
 
 
+def test_async_progress_logger_reports_full_queue_without_starting_thread():
+    logger = AsyncProgressLogger(maxsize=1)
+
+    assert logger.put("first")
+    assert not logger.put("second")
+
+
 def test_resume_rows_and_checkpoint_due_helpers(tmp_path: Path, capsys):
     args = Namespace(
         out_csv=str(tmp_path / "stats.csv"),
@@ -253,6 +260,23 @@ def test_write_solver_outputs_respects_format_and_creates_parent(tmp_path: Path)
 
     assert written == [str(out_csv)]
     assert pd.read_csv(out_csv)["orthogroup_id"].tolist() == ["OG1"]
+
+    parquet_only = tmp_path / "nested" / "stats_only.csv"
+    written = write_solver_outputs(df, parquet_only, "parquet")
+    assert written == [str(parquet_only.with_suffix(".parquet"))]
+    assert pd.read_parquet(parquet_only.with_suffix(".parquet"))[
+        "orthogroup_id"
+    ].tolist() == ["OG1"]
+
+    parquet_named = tmp_path / "nested" / "already.parquet"
+    written = write_solver_outputs(df, parquet_named, "parquet")
+    assert written == [str(parquet_named)]
+
+    both_csv = tmp_path / "nested" / "stats_both.csv"
+    written = write_solver_outputs(df, both_csv, "both")
+    assert written == [str(both_csv), str(both_csv.with_suffix(".parquet"))]
+    assert both_csv.exists()
+    assert both_csv.with_suffix(".parquet").exists()
 
 
 def test_build_solver_meta_and_input_paths():
@@ -618,6 +642,20 @@ def test_run_on_tree_uses_generated_predictors_and_skips_one_class(
         == []
     )
     assert "Skipping OG9_tree.txt" in capsys.readouterr().err
+
+    def raise_other_error(**_kwargs):
+        raise ValueError("bad predictor shape")
+
+    monkeypatch.setattr(rrs, "_solve_for_predictors", raise_other_error)
+    with pytest.raises(ValueError, match="bad predictor shape"):
+        rrs.run_on_tree(
+            tree_path,
+            prep,
+            ridge_lambda=0.5,
+            neff_threshold=12.0,
+            rho=0.2,
+            pad_length=8,
+        )
 
 
 def test_main_count_matrix_path_writes_outputs_meta_and_provenance(
