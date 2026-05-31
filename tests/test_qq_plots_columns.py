@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import json
+import builtins
 import pytest
 
 from orthoglmm import qq_plots as qp
@@ -149,9 +150,35 @@ def test_null_helpers_and_calibrator_warning_path(tmp_path):
     )
     assert qp._load_null_z_scores(null_dir) == [1.5]
     assert np.isnan(qp._eval_stepwise_iso(1.0, [], []))
+    assert qp._eval_stepwise_iso(0.5, [0.0, 1.5], [0.9, 0.1]) == 0.9
     assert qp._eval_stepwise_iso(2.0, [0.0, 1.5], [0.9, 0.1]) == 0.1
 
     bad_calibrator = tmp_path / "bad_calibrator.json"
     bad_calibrator.write_text("{not json")
     with pytest.warns(RuntimeWarning, match="Could not generate calibrated null QQ"):
         qp._plot_null_suite(str(null_dir), str(bad_calibrator), tmp_path / "out")
+
+
+def test_save_plot_falls_back_to_csv_when_matplotlib_fails(tmp_path, monkeypatch):
+    real_import = builtins.__import__
+
+    def fail_matplotlib_pyplot(name, *args, **kwargs):
+        if name == "matplotlib.pyplot":
+            raise RuntimeError("matplotlib unavailable")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_matplotlib_pyplot)
+
+    qp._save_plot(
+        np.array([0.5, 1.0]),
+        np.array([0.6, 1.2]),
+        "fallback",
+        tmp_path / "qq_fallback.png",
+    )
+
+    fallback = tmp_path / "qq_fallback.csv"
+    assert fallback.exists()
+    assert pd.read_csv(fallback).to_dict(orient="list") == {
+        "expected_neglog10p": [0.5, 1.0],
+        "observed_neglog10p": [0.6, 1.2],
+    }
