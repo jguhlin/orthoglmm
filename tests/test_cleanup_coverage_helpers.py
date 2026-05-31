@@ -23,6 +23,7 @@ from orthoglmm.predictors import (
 )
 from orthoglmm.print_top_candidates import (
     MAIN_CANDIDATE_COLUMNS,
+    NODE_CANDIDATE_COLUMNS,
     _read_optional_csv,
     main as print_top_main,
     top_candidates,
@@ -120,6 +121,7 @@ def test_top_candidates_selects_present_columns_and_validates_priority(tmp_path:
     assert top["orthogroup_id"].tolist() == ["OG2", "OG3"]
     assert list(top.columns) == ["orthogroup_id", "effect", "priority"]
     assert _read_optional_csv(str(tmp_path / "missing.csv")).empty
+    assert top_candidates(pd.DataFrame(), MAIN_CANDIDATE_COLUMNS, top=5).empty
     with pytest.raises(ValueError, match="priority"):
         top_candidates(df.drop(columns=["priority"]), MAIN_CANDIDATE_COLUMNS, 1)
 
@@ -164,6 +166,58 @@ def test_print_top_candidates_main_prints_main_and_node_tables(
     assert "Top node candidates" in out
     assert "OG2" in out
     assert "OG1" in out
+
+
+def test_print_top_candidates_main_handles_single_or_empty_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    node_csv = tmp_path / "nodes.csv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG9"],
+            "node_id": ["n9"],
+            "priority": [4.0],
+        }
+    ).to_csv(node_csv, index=False)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "print_top_candidates",
+            "--main",
+            str(tmp_path / "missing-main.csv"),
+            "--nodes",
+            str(node_csv),
+            "--top",
+            "1",
+        ],
+    )
+    print_top_main()
+    out = capsys.readouterr().out
+    assert "Top main-test candidates" not in out
+    assert "Top node candidates" in out
+    assert "OG9" in out
+
+    assert top_candidates(
+        pd.DataFrame({"orthogroup_id": ["OG10"], "priority": [1.0]}),
+        NODE_CANDIDATE_COLUMNS,
+        top=1,
+    )["orthogroup_id"].tolist() == ["OG10"]
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "print_top_candidates",
+            "--main",
+            str(tmp_path / "missing-main.csv"),
+            "--nodes",
+            str(tmp_path / "missing-nodes.csv"),
+        ],
+    )
+    print_top_main()
+    assert capsys.readouterr().out == ""
 
 
 def test_phylo_relatedness_matrix_and_psd_projection(tmp_path: Path):
