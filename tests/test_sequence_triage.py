@@ -1,14 +1,18 @@
 import numpy as np
 import dendropy
 import pandas as pd
+import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 from scipy import stats
 
+from orthoglmm import sequence_triage as stg
 from orthoglmm.sequence_triage import (
     _apply_fdr_and_recommendations,
     fasta_lengths,
     gene_copy_counts,
+    iter_gene_tree_paths,
     orthogroup_sequence_path,
+    representative_lengths_by_species,
     run_sequence_triage,
     sequence_length_for_label,
     species_gene_from_leaf,
@@ -34,7 +38,9 @@ def test_species_gene_from_leaf_collapses_transcripts():
 
 
 def test_species_gene_from_leaf_matches_orthofinder_suffix_to_known_species():
-    assert species_gene_from_leaf_for_species("Ectemnius_lituratus_Ectlit|g3825.t1", ["Ectemnius_lituratus"]) == (
+    assert species_gene_from_leaf_for_species(
+        "Ectemnius_lituratus_Ectlit|g3825.t1", ["Ectemnius_lituratus"]
+    ) == (
         "Ectemnius_lituratus",
         "g3825",
     )
@@ -52,16 +58,259 @@ def test_fasta_lengths_and_orthogroup_path_parse_orthofinder_files(tmp_path):
     seq_dir = tmp_path / "Orthogroup_Sequences"
     seq_dir.mkdir()
     fasta = seq_dir / "OG0001.fa"
-    fasta.write_text(">A_a|g1.t1 description\nMKT\nAA\n>B_b|g2.t1\nMMMM\n", encoding="utf-8")
+    fasta.write_text(
+        ">A_a|g1.t1 description\nMKT\n\nAA\n>B_b|g2.t1\nMMMM\n",
+        encoding="utf-8",
+    )
+    seq_named = seq_dir / "OG0002_sequences.faa"
+    seq_named.write_text(">A_a|g1.t1\nMM\n", encoding="utf-8")
+    seq_glob = seq_dir / "OG0003_extra.pep"
+    seq_glob.write_text(">A_a|g1.t1\nMM\n", encoding="utf-8")
 
     assert orthogroup_sequence_path(seq_dir, "OG0001") == fasta
+    assert orthogroup_sequence_path(seq_dir, "OG0002") == seq_named
+    assert orthogroup_sequence_path(seq_dir, "OG0003") == seq_glob
+    assert orthogroup_sequence_path(seq_dir, "MISSING") is None
+    assert orthogroup_sequence_path(None, "OG0001") is None
     assert fasta_lengths(fasta) == {"A_a|g1.t1": 5, "B_b|g2.t1": 4}
 
 
 def test_sequence_length_for_label_matches_orthofinder_short_code_headers():
-    lengths = {"Ectlit|g3825.t1": 123}
+    lengths = {"Ectlit|g3825.t1": 123, "exact": 9}
 
-    assert sequence_length_for_label("Ectemnius_lituratus_Ectlit|g3825.t1", lengths) == 123
+    assert sequence_length_for_label("exact", lengths) == 9
+    assert sequence_length_for_label("missing", lengths) is None
+    assert (
+        sequence_length_for_label("Ectemnius_lituratus_Ectlit|g3825.t1", lengths) == 123
+    )
+    assert sequence_length_for_label("A_a|missing", lengths) is None
+
+
+def test_iter_gene_tree_paths_accepts_list_or_glob_and_requires_one_source(tmp_path):
+    first = tmp_path / "OG1_tree.txt"
+    second = tmp_path / "OG2_tree.txt"
+    first.write_text("(A:1);", encoding="utf-8")
+    second.write_text("(B:1);", encoding="utf-8")
+    list_file = tmp_path / "trees.txt"
+    list_file.write_text(f"{second}\n\n{first}\n", encoding="utf-8")
+
+    assert iter_gene_tree_paths(list_file=str(list_file)) == [second, first]
+    assert iter_gene_tree_paths(glob_expr=str(tmp_path / "OG*_tree.txt")) == [
+        first,
+        second,
+    ]
+    with pytest.raises(ValueError, match="gene_tree"):
+        iter_gene_tree_paths()
+
+
+def test_representative_length_helpers_choose_transcript_and_relaxed_multicopy():
+    tree = _tree("(A_a|g1.t1:1,A_a|g1.t2:1,B_b|g2.t1:1,C_c|g3.t1:1,C_c|g9.t1:1);")
+    lengths = {
+        "A_a|g1.t1": 90,
+        "A_a|g1.t2": 110,
+        "B_b|g2.t1": 100,
+        "C_c|g3.t1": 98,
+        "C_c|g9.t1": 150,
+    }
+
+    representatives = representative_lengths_by_species(
+        tree,
+        ["A_a", "B_b", "C_c", "D_d"],
+        lengths,
+        relaxed_max_copy=2,
+    )
+
+    assert representatives == {"A_a": 110, "B_b": 100, "C_c": 98}
+
+
+def test_branch_length_and_copy_metadata_helpers_handle_missing_values():
+    tree = _tree("(A_a|g1.t1,B_b|g2.t1:2);")
+    leaf_map = stg._representative_single_gene_leaf_map(tree, ["A_a", "B_b"])
+
+    terminal = stg._terminal_branch_lengths(leaf_map)
+    assert np.isnan(terminal["A_a"])
+    assert terminal["B_b"] == 2.0
+
+    species_tree = _tree("(A_a,B_b:3);")
+    species_terminal = stg.species_terminal_branch_lengths(
+        species_tree, ["A_a", "B_b", "C_c"]
+    )
+    species_path = stg.species_root_to_tip_lengths(species_tree, ["A_a", "B_b"])
+    assert np.isnan(species_terminal["A_a"])
+    assert species_terminal["B_b"] == 3.0
+    assert np.isnan(species_terminal["C_c"])
+    assert species_path["B_b"] == 3.0
+
+    mean, var, constant = stg._raw_copy_metadata(None, 2)
+    assert np.isnan(mean)
+    assert np.isnan(var)
+    assert constant is False
+    mean, var, constant = stg._raw_copy_metadata(np.array([1.0]), 2)
+    assert np.isnan(mean)
+    assert np.isnan(var)
+    assert constant is False
+    assert (
+        stg._multicopy_species_label(["A", "B", "C"], np.array([1, 2, np.nan])) == "B"
+    )
+    assert (
+        stg._allowed_multicopy_species(
+            10,
+            relaxed_max_multicopy_species=1,
+            relaxed_max_multicopy_fraction=0.25,
+        )
+        == 2
+    )
+
+
+def test_sequence_triage_private_helper_edge_paths():
+    multicopy_tree = _tree("(A_a|g1.t1:1,A_a|g9.t1:1,B_b|g2.t1:1);")
+    assert (
+        stg._representative_gene_leaf_map(
+            multicopy_tree,
+            ["A_a", "B_b"],
+            {"B_b|g2.t1": 100},
+            relaxed_max_copy=1,
+        )
+        is None
+    )
+    relaxed_map = stg._representative_gene_leaf_map(
+        multicopy_tree,
+        ["A_a", "B_b"],
+        {"B_b|g2.t1": 100},
+        relaxed_max_copy=2,
+    )
+    assert sorted(relaxed_map) == ["A_a", "B_b"]
+
+    class Edge:
+        def __init__(self, length):
+            self.length = length
+
+    class Node:
+        def __init__(self, length, parent=None):
+            self.edge = Edge(length)
+            self.parent_node = parent
+
+    assert np.isnan(stg._root_to_tip_length(Node("bad")))
+    assert np.isnan(stg._root_to_tip_length(Node(np.inf)))
+    assert np.isnan(
+        stg._species_mrca_stem_length(_tree("(A:1,B:1);"), {"A": object()}, ["A", "B"])
+    )
+
+    class RaisingMrcaTree:
+        def mrca(self, taxa):
+            raise RuntimeError("no mrca")
+
+    class ReturningMrcaTree:
+        def __init__(self, length):
+            self.length = length
+
+        def mrca(self, taxa):
+            return Node(self.length)
+
+    taxa = {"A": object(), "B": object()}
+    assert np.isnan(stg._species_mrca_stem_length(RaisingMrcaTree(), taxa, ["A", "B"]))
+    assert np.isnan(
+        stg._species_mrca_stem_length(ReturningMrcaTree(None), taxa, ["A", "B"])
+    )
+    assert np.isnan(
+        stg._species_mrca_stem_length(ReturningMrcaTree("bad"), taxa, ["A", "B"])
+    )
+    assert np.isnan(
+        stg._species_mrca_stem_length(ReturningMrcaTree(np.inf), taxa, ["A", "B"])
+    )
+
+    assert (
+        stg._count_matrix_orthology_failure_row(
+            "OG",
+            np.array([1.0]),
+            ["A", "B"],
+            min_prevalence=0.8,
+        )
+        is None
+    )
+    assert (
+        stg._count_matrix_orthology_failure_row(
+            "OG",
+            np.array([1.0, 1.0]),
+            ["A", "B"],
+            min_prevalence=0.8,
+        )
+        is None
+    )
+
+
+def test_sequence_triage_filter_and_rer_short_circuits():
+    tree = _tree("(A_a|g1.t1:1,B_b|g2.t1:1);")
+    diagnostics: list[str] = []
+    alignment = stg._alignment_metrics(
+        gene_tree=tree,
+        species_list=["A_a", "B_b"],
+        sequence_lengths={"unmatched": 10},
+        orthology_pass=True,
+        length_sd_frac=0.15,
+        relaxed_max_copy=1,
+        diagnostics=diagnostics,
+    )
+    assert np.isnan(alignment[1])
+    assert alignment[0] is False
+    assert alignment[4] == 0
+    assert diagnostics == ["alignment_skipped_no_matched_sequences"]
+
+    diagnostics = []
+    out = stg._branch_rer_test(
+        gene_tree=tree,
+        species_list=["A_a", "B_b"],
+        phenotype=np.array([1.0, 0.0]),
+        species_lengths=None,
+        sequence_lengths=None,
+        orthology_pass=True,
+        length_sd_pass=True,
+        relaxed_max_copy=1,
+        rer_epsilon=0.0,
+        diagnostics=diagnostics,
+        assay_name="rer",
+        negative_diag="neg",
+        gene_length_mode="terminal",
+    )
+    assert np.isnan(out[1])
+    assert diagnostics == ["rer_skipped_missing_species_tree"]
+
+    diagnostics = []
+    multicopy_tree = _tree("(A_a|g1.t1:1,A_a|g9.t1:1,B_b|g2.t1:1);")
+    out = stg._branch_rer_test(
+        gene_tree=multicopy_tree,
+        species_list=["A_a", "B_b"],
+        phenotype=np.array([1.0, 0.0]),
+        species_lengths={"A_a": 1.0, "B_b": 1.0},
+        sequence_lengths=None,
+        orthology_pass=True,
+        length_sd_pass=True,
+        relaxed_max_copy=1,
+        rer_epsilon=0.0,
+        diagnostics=diagnostics,
+        assay_name="rer",
+        negative_diag="neg",
+        gene_length_mode="terminal",
+    )
+    assert np.isnan(out[1])
+    assert diagnostics == ["rer_skipped_multicopy_or_no_present_species"]
+
+    with pytest.raises(ValueError, match="Unsupported gene_length_mode"):
+        stg._branch_rer_test(
+            gene_tree=tree,
+            species_list=["A_a", "B_b"],
+            phenotype=np.array([1.0, 0.0]),
+            species_lengths={"A_a": 1.0, "B_b": 1.0},
+            sequence_lengths=None,
+            orthology_pass=True,
+            length_sd_pass=True,
+            relaxed_max_copy=1,
+            rer_epsilon=0.0,
+            diagnostics=[],
+            assay_name="rer",
+            negative_diag="neg",
+            gene_length_mode="bad",
+        )
 
 
 @settings(max_examples=100, deadline=None)
@@ -75,7 +324,9 @@ def test_gene_copy_counts_property_counts_unique_genes_not_transcripts(data):
         n_genes = data.draw(st.integers(min_value=0, max_value=4), label=f"{sp}_genes")
         expected[sp] = n_genes
         for gene_idx in range(n_genes):
-            n_transcripts = data.draw(st.integers(min_value=1, max_value=4), label=f"{sp}_g{gene_idx}_tx")
+            n_transcripts = data.draw(
+                st.integers(min_value=1, max_value=4), label=f"{sp}_g{gene_idx}_tx"
+            )
             for tx_idx in range(n_transcripts):
                 leaves.append(f"{sp}|g{gene_idx}.t{tx_idx}")
     if not leaves:
@@ -90,7 +341,9 @@ def test_gene_copy_counts_property_counts_unique_genes_not_transcripts(data):
 
 def test_sequence_triage_gate1_allows_missing_single_copy_species(tmp_path):
     tree_path = tmp_path / "OGsingle_tree.txt"
-    tree_path.write_text("(A_a|g1.t1:0.1,B_b|g2.t1:0.1,C_c|g3.t1:0.1,D_d|g4.t1:0.1);", encoding="utf-8")
+    tree_path.write_text(
+        "(A_a|g1.t1:0.1,B_b|g2.t1:0.1,C_c|g3.t1:0.1,D_d|g4.t1:0.1);", encoding="utf-8"
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
     (seq_dir / "OGsingle.fa").write_text(
@@ -104,7 +357,9 @@ def test_sequence_triage_gate1_allows_missing_single_copy_species(tmp_path):
         "phylo_cov": np.eye(5, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir)
+    row = triage_gene_tree(
+        tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir
+    )
 
     assert row["orthology_filter_pass"] is True
     assert row["max_gene_copy"] == 1
@@ -114,7 +369,9 @@ def test_sequence_triage_gate1_allows_missing_single_copy_species(tmp_path):
 
 def test_sequence_triage_gate1_rejects_paralogs_after_isoform_collapse(tmp_path):
     tree_path = tmp_path / "OGmulti_tree.txt"
-    tree_path.write_text("(A_a|g1.t1:0.1,A_a|g1.t2:0.1,A_a|g9.t1:0.1,B_b|g2.t1:0.1);", encoding="utf-8")
+    tree_path.write_text(
+        "(A_a|g1.t1:0.1,A_a|g1.t2:0.1,A_a|g9.t1:0.1,B_b|g2.t1:0.1);", encoding="utf-8"
+    )
     prep = {
         "species_list": ["A_a", "B_b"],
         "phenotype": np.array([1, 0], dtype=float),
@@ -147,7 +404,9 @@ def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
         "phylo_cov": np.eye(4, dtype=float),
     }
 
-    strict = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir)
+    strict = triage_gene_tree(
+        tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir
+    )
     relaxed = triage_gene_tree(
         tree_path,
         prep,
@@ -157,7 +416,9 @@ def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
         relaxed_max_multicopy_species=1,
         rer_epsilon=0.0,
     )
-    expected = stats.mannwhitneyu(np.array([10.0, 8.0]), np.array([1.0, 1.0]), alternative="greater")
+    expected = stats.mannwhitneyu(
+        np.array([10.0, 8.0]), np.array([1.0, 1.0]), alternative="greater"
+    )
 
     assert strict["orthology_filter_pass"] is False
     assert relaxed["orthology_filter_pass"] is True
@@ -167,13 +428,19 @@ def test_sequence_triage_relaxed_gate_allows_few_multicopy_species(tmp_path):
     assert relaxed["n_multicopy_species"] == 1
     assert relaxed["multicopy_species"] == "A_a"
     assert "relaxed_orthology_used:n_multicopy_species=1" in relaxed["diagnostics"]
-    np.testing.assert_allclose(relaxed["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(relaxed["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        relaxed["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        relaxed["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12
+    )
 
 
 def test_sequence_triage_gate2_flags_alignment_length_risk(tmp_path):
     tree_path = tmp_path / "OGrisk_tree.txt"
-    tree_path.write_text("(A_a|g1.t1:0.1,B_b|g2.t1:0.1,C_c|g3.t1:0.1,D_d|g4.t1:0.1);", encoding="utf-8")
+    tree_path.write_text(
+        "(A_a|g1.t1:0.1,B_b|g2.t1:0.1,C_c|g3.t1:0.1,D_d|g4.t1:0.1);", encoding="utf-8"
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
     (seq_dir / "OGrisk.fa").write_text(
@@ -190,7 +457,9 @@ def test_sequence_triage_gate2_flags_alignment_length_risk(tmp_path):
         "phylo_cov": np.eye(4, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir)
+    row = triage_gene_tree(
+        tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir
+    )
 
     assert row["orthology_filter_pass"] is True
     assert row["length_sd_pass"] is False
@@ -216,16 +485,30 @@ def test_sequence_triage_gate3_uses_species_tree_normalized_rer(tmp_path):
         "phylo_cov": np.eye(4, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir, rer_epsilon=0.0)
-    expected = stats.mannwhitneyu(np.array([5.0, 2.0]), np.array([1.0, 1.0]), alternative="greater")
+    row = triage_gene_tree(
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        rer_epsilon=0.0,
+    )
+    expected = stats.mannwhitneyu(
+        np.array([5.0, 2.0]), np.array([1.0, 1.0]), alternative="greater"
+    )
 
-    np.testing.assert_allclose(row["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(row["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        row["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        row["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12
+    )
 
 
 def test_sequence_triage_path_rer_catches_shared_internal_signal(tmp_path):
     tree_path = tmp_path / "OGpath_tree.txt"
-    tree_path.write_text("((A_a|g1.t1:0,B_b|g2.t1:0):10,(C_c|g3.t1:1,D_d|g4.t1:1):0);", encoding="utf-8")
+    tree_path.write_text(
+        "((A_a|g1.t1:0,B_b|g2.t1:0):10,(C_c|g3.t1:1,D_d|g4.t1:1):0);", encoding="utf-8"
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
     (seq_dir / "OGpath.fa").write_text(
@@ -239,13 +522,29 @@ def test_sequence_triage_path_rer_catches_shared_internal_signal(tmp_path):
         "phylo_cov": np.eye(4, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir, rer_epsilon=0.0)
-    expected_terminal = stats.mannwhitneyu(np.array([0.0, 0.0]), np.array([1.0, 1.0]), alternative="greater")
-    expected_path = stats.mannwhitneyu(np.array([5.0, 5.0]), np.array([0.5, 0.5]), alternative="greater")
+    row = triage_gene_tree(
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        rer_epsilon=0.0,
+    )
+    expected_terminal = stats.mannwhitneyu(
+        np.array([0.0, 0.0]), np.array([1.0, 1.0]), alternative="greater"
+    )
+    expected_path = stats.mannwhitneyu(
+        np.array([5.0, 5.0]), np.array([0.5, 0.5]), alternative="greater"
+    )
 
-    np.testing.assert_allclose(row["rer_mannwhitney_p"], expected_terminal.pvalue, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(row["path_rer_mannwhitney_u"], expected_path.statistic, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(row["path_rer_mannwhitney_p"], expected_path.pvalue, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        row["rer_mannwhitney_p"], expected_terminal.pvalue, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        row["path_rer_mannwhitney_u"], expected_path.statistic, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        row["path_rer_mannwhitney_p"], expected_path.pvalue, rtol=0, atol=1e-12
+    )
     assert row["median_path_rer_positive"] == 5.0
     assert row["median_path_rer_negative"] == 0.5
 
@@ -269,11 +568,23 @@ def test_sequence_triage_gate3_skips_negative_terminal_branch_lengths(tmp_path):
         "phylo_cov": np.eye(4, dtype=float),
     }
 
-    row = triage_gene_tree(tree_path, prep, species_tree=species_tree, orthogroup_sequences_dir=seq_dir, rer_epsilon=0.0)
-    expected = stats.mannwhitneyu(np.array([5.0]), np.array([1.0]), alternative="greater")
+    row = triage_gene_tree(
+        tree_path,
+        prep,
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        rer_epsilon=0.0,
+    )
+    expected = stats.mannwhitneyu(
+        np.array([5.0]), np.array([1.0]), alternative="greater"
+    )
 
-    np.testing.assert_allclose(row["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12)
-    np.testing.assert_allclose(row["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        row["rer_mannwhitney_u"], expected.statistic, rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        row["rer_mannwhitney_p"], expected.pvalue, rtol=0, atol=1e-12
+    )
     assert "rer_skipped_negative_terminal_branch_lengths:2" in row["diagnostics"]
 
 
@@ -282,11 +593,21 @@ def test_sequence_triage_stem_scan_records_best_enriched_clade(tmp_path):
     positives = species[:2]
     leaves = ",".join(f"{sp}|g{i}.t1:1" for i, sp in enumerate(species[2:], start=3))
     tree_path = tmp_path / "OGstem_tree.txt"
-    tree_path.write_text(f"(({positives[0]}|g1.t1:0,{positives[1]}|g2.t1:0):10,{leaves});", encoding="utf-8")
+    tree_path.write_text(
+        f"(({positives[0]}|g1.t1:0,{positives[1]}|g2.t1:0):10,{leaves});",
+        encoding="utf-8",
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
-    (seq_dir / "OGstem.fa").write_text("".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)), encoding="utf-8")
-    species_tree = _tree(f"(({positives[0]}:1,{positives[1]}:1):1," + ",".join(f"{sp}:1" for sp in species[2:]) + ");")
+    (seq_dir / "OGstem.fa").write_text(
+        "".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)),
+        encoding="utf-8",
+    )
+    species_tree = _tree(
+        f"(({positives[0]}:1,{positives[1]}:1):1,"
+        + ",".join(f"{sp}:1" for sp in species[2:])
+        + ");"
+    )
     prep = {
         "species_list": species,
         "phenotype": np.array([1, 1] + [0] * 10, dtype=float),
@@ -312,7 +633,10 @@ def test_sequence_triage_stem_scan_records_best_enriched_clade(tmp_path):
     assert row["stem_best_ratio"] == 10.0
     assert row["stem_scan_p_method"] == "label_shuffle"
     assert 0.0 < row["stem_scan_p"] <= 1.0
-    assert any(stem_row["orthogroup_id"] == "OGstem" and stem_row["stem_enriched"] for stem_row in stem_rows)
+    assert any(
+        stem_row["orthogroup_id"] == "OGstem" and stem_row["stem_enriched"]
+        for stem_row in stem_rows
+    )
 
 
 def test_run_sequence_triage_writes_optional_stem_clade_csv(tmp_path):
@@ -326,14 +650,24 @@ def test_run_sequence_triage_writes_optional_stem_clade_csv(tmp_path):
     )
     tree_path = tmp_path / "OGstem_tree.txt"
     leaves = ",".join(f"{sp}|g{i}.t1:1" for i, sp in enumerate(species[2:], start=3))
-    tree_path.write_text(f"(({species[0]}|g1.t1:0,{species[1]}|g2.t1:0):10,{leaves});", encoding="utf-8")
+    tree_path.write_text(
+        f"(({species[0]}|g1.t1:0,{species[1]}|g2.t1:0):10,{leaves});", encoding="utf-8"
+    )
     tree_list = tmp_path / "trees.txt"
     tree_list.write_text(f"{tree_path}\n", encoding="utf-8")
     species_tree = tmp_path / "species.tre"
-    species_tree.write_text(f"(({species[0]}:1,{species[1]}:1):1," + ",".join(f"{sp}:1" for sp in species[2:]) + ");", encoding="utf-8")
+    species_tree.write_text(
+        f"(({species[0]}:1,{species[1]}:1):1,"
+        + ",".join(f"{sp}:1" for sp in species[2:])
+        + ");",
+        encoding="utf-8",
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
-    (seq_dir / "OGstem.fa").write_text("".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)), encoding="utf-8")
+    (seq_dir / "OGstem.fa").write_text(
+        "".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)),
+        encoding="utf-8",
+    )
 
     outputs = run_sequence_triage(
         prep_npz=prep_npz,
@@ -351,13 +685,17 @@ def test_run_sequence_triage_writes_optional_stem_clade_csv(tmp_path):
     audit = pd.read_csv(outputs["audit"]).set_index("orthogroup_id")
     stem = pd.read_csv(outputs["stem_clades"])
     assert audit.loc["OGstem", "stem_n_enriched"] >= 1
-    assert "stem_rer" in str(audit.loc["OGstem", "sequence_signal_assays"]) or np.isfinite(audit.loc["OGstem", "stem_scan_p"])
+    assert "stem_rer" in str(
+        audit.loc["OGstem", "sequence_signal_assays"]
+    ) or np.isfinite(audit.loc["OGstem", "stem_scan_p"])
     assert bool(stem["stem_enriched"].any())
 
 
 def test_sequence_triage_records_raw_count_matrix_metadata(tmp_path):
     tree_path = tmp_path / "OGprestin_tree.txt"
-    tree_path.write_text("((A_a|g1.t1:0.1,A_a|g1.t2:0.1):0.1,(B_b|g2.t1:0.1,B_b|g2.t2:0.1):0.1);")
+    tree_path.write_text(
+        "((A_a|g1.t1:0.1,A_a|g1.t2:0.1):0.1,(B_b|g2.t1:0.1,B_b|g2.t2:0.1):0.1);"
+    )
     prep = {
         "species_list": ["A_a", "B_b"],
         "phenotype": np.array([1, 0], dtype=float),
@@ -386,11 +724,19 @@ def test_run_sequence_triage_writes_audit_targets_fdr_and_recommendations(tmp_pa
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir()
     tree_good = tmp_path / "OGgood_tree.txt"
-    tree_good.write_text("(A_a|g1.t1:10,B_b|g2.t1:10,C_c|g3.t1:10,D_d|g4.t1:1,E_e|g5.t1:1,F_f|g6.t1:1);", encoding="utf-8")
+    tree_good.write_text(
+        "(A_a|g1.t1:10,B_b|g2.t1:10,C_c|g3.t1:10,D_d|g4.t1:1,E_e|g5.t1:1,F_f|g6.t1:1);",
+        encoding="utf-8",
+    )
     tree_risk = tmp_path / "OGrisk_tree.txt"
-    tree_risk.write_text("(A_a|g1.t1:10,B_b|g2.t1:10,C_c|g3.t1:10,D_d|g4.t1:1,E_e|g5.t1:1,F_f|g6.t1:1);", encoding="utf-8")
+    tree_risk.write_text(
+        "(A_a|g1.t1:10,B_b|g2.t1:10,C_c|g3.t1:10,D_d|g4.t1:1,E_e|g5.t1:1,F_f|g6.t1:1);",
+        encoding="utf-8",
+    )
     (seq_dir / "OGgood.fa").write_text(
-        "".join(f">{sp}|g{i}.t1\n{'M' * 100}\n" for i, sp in enumerate(species, start=1)),
+        "".join(
+            f">{sp}|g{i}.t1\n{'M' * 100}\n" for i, sp in enumerate(species, start=1)
+        ),
         encoding="utf-8",
     )
     (seq_dir / "OGrisk.fa").write_text(
@@ -457,7 +803,9 @@ def test_sequence_triage_recommendation_property_uses_best_valid_assay_fdr(data)
         p_by_assay["path_rer"].append(path_p)
         p_by_assay["stem_rer"].append(stem_p)
 
-    out = _apply_fdr_and_recommendations(rows, prime_fdr_alpha=0.05, weak_fdr_alpha=0.10)
+    out = _apply_fdr_and_recommendations(
+        rows, prime_fdr_alpha=0.05, weak_fdr_alpha=0.10
+    )
     expected_fdr = {
         "terminal_rer": bh_fdr(np.array(p_by_assay["terminal_rer"], dtype=float)),
         "path_rer": bh_fdr(np.array(p_by_assay["path_rer"], dtype=float)),
@@ -467,14 +815,20 @@ def test_sequence_triage_recommendation_property_uses_best_valid_assay_fdr(data)
     assert "PRIME_HYPHY_TARGET" not in set(out["recommendation"])
     assert "WEAK_TARGET" not in set(out["recommendation"])
     for i, row in out.iterrows():
-        valid = [(assay, expected_fdr[assay][i]) for assay in expected_fdr if np.isfinite(expected_fdr[assay][i])]
+        valid = [
+            (assay, expected_fdr[assay][i])
+            for assay in expected_fdr
+            if np.isfinite(expected_fdr[assay][i])
+        ]
         if not valid:
             assert row["recommendation"] == "INSUFFICIENT_RER_DATA"
             assert not np.isfinite(row["best_sequence_signal_fdr"])
             assert row["sequence_signal_assays"] == ""
             continue
         best = min(fdr for _assay, fdr in valid)
-        np.testing.assert_allclose(row["best_sequence_signal_fdr"], best, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            row["best_sequence_signal_fdr"], best, rtol=0, atol=1e-12
+        )
         if best <= 0.05:
             assert row["recommendation"] == "PRIME_SEQUENCE_TARGET"
         elif best <= 0.10:
@@ -485,18 +839,37 @@ def test_sequence_triage_recommendation_property_uses_best_valid_assay_fdr(data)
         assert row["sequence_signal_assays"] == expected_assays
 
 
-@settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(seed=st.integers(min_value=0, max_value=2**16), n_perms=st.integers(min_value=1, max_value=30))
-def test_sequence_triage_stem_label_shuffle_is_seed_deterministic(tmp_path, seed, n_perms):
+@settings(
+    max_examples=25,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    seed=st.integers(min_value=0, max_value=2**16),
+    n_perms=st.integers(min_value=1, max_value=30),
+)
+def test_sequence_triage_stem_label_shuffle_is_seed_deterministic(
+    tmp_path, seed, n_perms
+):
     species = [f"S{i}_s" for i in range(12)]
     positives = species[:2]
     leaves = ",".join(f"{sp}|g{i}.t1:1" for i, sp in enumerate(species[2:], start=3))
     tree_path = tmp_path / "OGstem_tree.txt"
-    tree_path.write_text(f"(({positives[0]}|g1.t1:0,{positives[1]}|g2.t1:0):10,{leaves});", encoding="utf-8")
+    tree_path.write_text(
+        f"(({positives[0]}|g1.t1:0,{positives[1]}|g2.t1:0):10,{leaves});",
+        encoding="utf-8",
+    )
     seq_dir = tmp_path / "seq"
     seq_dir.mkdir(exist_ok=True)
-    (seq_dir / "OGstem.fa").write_text("".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)), encoding="utf-8")
-    species_tree = _tree(f"(({positives[0]}:1,{positives[1]}:1):1," + ",".join(f"{sp}:1" for sp in species[2:]) + ");")
+    (seq_dir / "OGstem.fa").write_text(
+        "".join(f">{sp}|g{i}.t1\nMMMM\n" for i, sp in enumerate(species, start=1)),
+        encoding="utf-8",
+    )
+    species_tree = _tree(
+        f"(({positives[0]}:1,{positives[1]}:1):1,"
+        + ",".join(f"{sp}:1" for sp in species[2:])
+        + ");"
+    )
     prep = {
         "species_list": species,
         "phenotype": np.array([1, 1] + [0] * 10, dtype=float),
@@ -546,7 +919,9 @@ def test_run_sequence_triage_count_matrix_prefilter_skips_failed_tree_parse(tmp_
     tree_list = tmp_path / "trees.txt"
     tree_list.write_text(f"{bad_tree}\n", encoding="utf-8")
     count_matrix = tmp_path / "counts.tsv"
-    count_matrix.write_text("Orthogroup\tA_a\tB_b\tC_c\nOGbad\t2\t1\t1\n", encoding="utf-8")
+    count_matrix.write_text(
+        "Orthogroup\tA_a\tB_b\tC_c\nOGbad\t2\t1\t1\n", encoding="utf-8"
+    )
 
     outputs = run_sequence_triage(
         prep_npz=prep_npz,
@@ -566,7 +941,9 @@ def test_run_sequence_triage_count_matrix_prefilter_skips_failed_tree_parse(tmp_
     assert row["max_gene_copy"] == 2
 
 
-def test_run_sequence_triage_can_disable_raw_count_copy_prefilter_for_relaxed_mode(tmp_path):
+def test_run_sequence_triage_can_disable_raw_count_copy_prefilter_for_relaxed_mode(
+    tmp_path,
+):
     species = np.array(["A_a", "B_b", "C_c", "D_d"], dtype=object)
     prep_npz = tmp_path / "prep.npz"
     np.savez(
@@ -591,7 +968,9 @@ def test_run_sequence_triage_can_disable_raw_count_copy_prefilter_for_relaxed_mo
     tree_list = tmp_path / "trees.txt"
     tree_list.write_text(f"{tree_path}\n", encoding="utf-8")
     count_matrix = tmp_path / "counts.tsv"
-    count_matrix.write_text("Orthogroup\tA_a\tB_b\tC_c\tD_d\nOGrelaxed\t4\t2\t2\t2\n", encoding="utf-8")
+    count_matrix.write_text(
+        "Orthogroup\tA_a\tB_b\tC_c\tD_d\nOGrelaxed\t4\t2\t2\t2\n", encoding="utf-8"
+    )
 
     outputs = run_sequence_triage(
         prep_npz=prep_npz,
@@ -619,6 +998,8 @@ def test_sequence_triage_import_does_not_load_jax_or_solver():
     import sys
 
     code = "import sys, orthoglmm.sequence_triage; print('jax' in sys.modules); print('orthoglmm.solver' in sys.modules)"
-    result = subprocess.run([sys.executable, "-c", code], check=True, text=True, capture_output=True)
+    result = subprocess.run(
+        [sys.executable, "-c", code], check=True, text=True, capture_output=True
+    )
 
     assert result.stdout.splitlines() == ["False", "False"]
