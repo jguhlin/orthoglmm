@@ -5,6 +5,7 @@ import numpy as np
 from orthoglmm import predictors
 from orthoglmm.predictors import (
     generate_predictors_from_tree,
+    get_species_for_node,
     normalize_species_name,
     predictors_from_species_counts,
     reconciliation_events_to_predictors,
@@ -113,3 +114,30 @@ def test_predictor_helper_normalization_counts_and_reconciliation(monkeypatch):
     )
     np.testing.assert_array_equal(np.asarray(dup), [2, 0])
     np.testing.assert_array_equal(np.asarray(loss), [1, 0])
+
+
+def test_predictor_helpers_handle_sparse_labels_and_empty_reconciliation(monkeypatch):
+    class BareLeaf:
+        label = "Loose_label"
+
+        def is_leaf(self):
+            return True
+
+    assert predictors._leaf_label(BareLeaf()) == "Loose_label"
+    assert normalize_species_name("single|gene") == "single"
+    assert get_species_for_node(None) == []
+    tree = _make_tree("(A_a|g1:1,B_b_g2.t1:1);")
+    assert get_species_for_node(tree.seed_node) == ["A_a", "B_b"]
+
+    monkeypatch.setattr(
+        predictors,
+        "reconcile_and_count_events",
+        lambda species_tree, gene_tree, quiet: {},
+    )
+
+    assert predictors.generate_reconciliation_predictors(
+        "species.nwk", "gene.nwk", []
+    ) == (
+        None,
+        None,
+    )
