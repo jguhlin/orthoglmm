@@ -54,6 +54,18 @@ outdir: runs/my_analysis
 pixi run pipeline --config run.yaml --outdir runs/my_analysis_retry
 ```
 
+You can generate a starter config instead of writing it from scratch:
+
+```bash
+pixi run pipeline --write-config-template run.yaml
+```
+
+Use `--dry-run` to print the exact commands without executing them:
+
+```bash
+pixi run pipeline --config run.yaml --dry-run
+```
+
 Presets are `smoke` for quick checks, `standard` for routine runs, and `deep` for production validation depth. Any explicit CLI flag overrides the config file and preset-derived defaults.
 
 ### Step-by-step (for HPC sharding or fine control)

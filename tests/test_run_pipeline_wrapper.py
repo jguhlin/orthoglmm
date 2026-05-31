@@ -5,7 +5,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from hypothesis import assume, given, strategies as st
+
 from scripts.run_pipeline import (
+    _flatten_config_mapping,
     _run,
     _resolve_pipeline_solver_null_binning,
     _resolve_pipeline_solver_null_scheme,
@@ -17,8 +20,10 @@ from scripts.run_pipeline import (
     load_pipeline_config,
     main as pipeline_main,
     parse_pipeline_args,
+    pipeline_config_template,
     run_one_trait,
     validate_pipeline_args,
+    write_pipeline_config_template,
 )
 
 
@@ -217,6 +222,76 @@ preset: smoke
     assert args.solver_null_perms == 25
 
 
+@given(
+    section=st.text(
+        alphabet=st.characters(whitelist_categories=("Ll",), min_codepoint=97),
+        min_size=1,
+        max_size=8,
+    ),
+    keys=st.lists(
+        st.text(
+            alphabet=st.characters(whitelist_categories=("Ll",), min_codepoint=97),
+            min_size=1,
+            max_size=8,
+        ),
+        min_size=1,
+        max_size=6,
+        unique=True,
+    ),
+    values=st.lists(st.integers(min_value=0, max_value=100), min_size=1, max_size=6),
+)
+def test_pipeline_config_flattening_normalizes_nested_keys(section, keys, values):
+    values = values[: len(keys)]
+    assume(len(values) == len(keys))
+    nested = {
+        section: {key.replace("_", "-"): value for key, value in zip(keys, values)}
+    }
+
+    flat = _flatten_config_mapping(nested)
+
+    assert flat == {key: value for key, value in zip(keys, values)}
+
+
+def test_run_pipeline_template_and_dry_run(tmp_path: Path, capsys):
+    template_path = tmp_path / "run.yaml"
+
+    written = write_pipeline_config_template(template_path)
+
+    assert written == template_path
+    template = template_path.read_text()
+    assert template == pipeline_config_template()
+    assert "solver_null_scheme: auto" in template
+    assert "preset: standard" in template
+
+    pipeline_main(["--write-config-template", str(tmp_path / "main_template.yaml")])
+    assert (tmp_path / "main_template.yaml").exists()
+    assert "Wrote pipeline config template" in capsys.readouterr().out
+
+    dry_dir = tmp_path / "dry"
+    pipeline_main(
+        [
+            "--species-list",
+            "species.txt",
+            "--cov-matrix",
+            "cov.txt",
+            "--phenotype-file",
+            "traits.tsv",
+            "--phenotype-columns",
+            "TraitA",
+            "--count-matrix",
+            "counts.tsv",
+            "--dry-run",
+            "--outdir",
+            str(dry_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "dry-run" in out
+    assert "scripts/prepare_data.py" in out
+    assert "scripts/calibrate.py" in out
+    assert not (dry_dir / "TraitA").exists()
+
+
 def test_run_pipeline_config_cli_gene_source_override(tmp_path: Path):
     config_path = tmp_path / "pipeline.json"
     config_path.write_text(
@@ -269,6 +344,7 @@ def _pipeline_args(**overrides):
         top_n=8,
         species_tree="species.nwk",
         outdir="runs",
+        dry_run=False,
     )
     base.update(overrides)
     return Namespace(**base)

@@ -26,6 +26,7 @@ import json
 import subprocess
 import sys
 import time
+import textwrap
 from pathlib import Path
 
 
@@ -70,6 +71,15 @@ def _run(cmd: list[str], label: str) -> None:
         print(f"\nFAILED ({elapsed:.0f}s): {label}", file=sys.stderr)
         sys.exit(result.returncode)
     print(f"  Done ({elapsed:.0f}s)")
+
+
+def _print_step(cmd: list[str], label: str) -> None:
+    """Print a pipeline command without executing it."""
+
+    print(f"\n{'='*60}")
+    print(f"  {label}")
+    print(f"{'='*60}")
+    print(f"  $ {' '.join(cmd)}")
 
 
 def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
@@ -335,6 +345,53 @@ def apply_pipeline_defaults(args: argparse.Namespace) -> argparse.Namespace:
     return args
 
 
+def pipeline_config_template() -> str:
+    """Return a YAML pipeline config template with production-safe defaults."""
+
+    return textwrap.dedent(
+        """\
+        # OrthoGLMM one-command pipeline config.
+        # Run with: pixi run pipeline --config run.yaml
+        species_list: species_list.txt
+        cov_matrix: covariance_matrix.txt
+        phenotype_file: phenotypes.tsv
+        phenotype_columns:
+          - TraitA
+          - TraitB
+
+        # Pick exactly one gene data source.
+        gene_tree_glob: "data/OG*_tree.txt"
+        # gene_tree_list: gene_trees.txt
+        # count_matrix: Orthogroups.GeneCount.tsv
+        # count_matrix_sep: "\\t"
+
+        # Recommended for structured binary traits. If omitted, auto calibration
+        # falls back to phylo_matched instead of requiring a species tree.
+        species_tree: SpeciesTree.tre
+
+        # Optional covariates.
+        # covariate_columns: [GC]
+        # busco_column: BUSCO
+
+        # Calibration budget: smoke, standard, or deep.
+        preset: standard
+        solver_null_scheme: auto
+        solver_null_binning: auto
+
+        outdir: runs/orthoglmm
+        """
+    )
+
+
+def write_pipeline_config_template(path: str | Path) -> Path:
+    """Write a YAML config template and return its path."""
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(pipeline_config_template())
+    return out_path
+
+
 def build_qq_command(cal_prefix: str, qq_dir: str) -> list[str]:
     return [
         sys.executable,
@@ -350,7 +407,8 @@ def build_qq_command(cal_prefix: str, qq_dir: str) -> list[str]:
 def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
     """Run the full pipeline for a single phenotype column."""
     trait_dir = Path(args.outdir) / trait
-    trait_dir.mkdir(parents=True, exist_ok=True)
+    if not getattr(args, "dry_run", False):
+        trait_dir.mkdir(parents=True, exist_ok=True)
 
     prep_prefix = str(trait_dir / "prep")
     stats_csv = str(trait_dir / "genome_wide_stats.csv")
@@ -359,22 +417,26 @@ def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
 
     # ── Step 1: Prepare ──────────────────────────────────────────
     cmd = build_prepare_command(args, trait, prep_prefix)
-    _run(cmd, f"[{trait}] Step 1/4: Prepare data")
+    runner = _print_step if getattr(args, "dry_run", False) else _run
+    runner(cmd, f"[{trait}] Step 1/4: Prepare data")
 
     # ── Step 2: Solve ────────────────────────────────────────────
     cmd = build_solver_command(args, prep_prefix, stats_csv, solver_meta)
-    _run(cmd, f"[{trait}] Step 2/4: Ridge solver")
+    runner(cmd, f"[{trait}] Step 2/4: Ridge solver")
 
     # ── Step 3: Calibrate ────────────────────────────────────────
     cmd = build_calibrate_command(args, prep_prefix, stats_csv, solver_meta, cal_prefix)
-    _run(cmd, f"[{trait}] Step 3/4: Calibrate (solver-permutation)")
+    runner(cmd, f"[{trait}] Step 3/4: Calibrate (solver-permutation)")
 
     # ── Step 4: QQ plots ─────────────────────────────────────────
     qq_dir = str(trait_dir / "qq")
     cmd = build_qq_command(cal_prefix, qq_dir)
-    _run(cmd, f"[{trait}] Step 4/4: QQ plots")
+    runner(cmd, f"[{trait}] Step 4/4: QQ plots")
 
-    print(f"\n  Results for '{trait}' in: {trait_dir}/")
+    if getattr(args, "dry_run", False):
+        print(f"\n  Dry-run plan for '{trait}' targets: {trait_dir}/")
+    else:
+        print(f"\n  Results for '{trait}' in: {trait_dir}/")
     return trait_dir
 
 
@@ -410,9 +472,17 @@ Examples:
 
   # Config file with CLI override:
   pixi run pipeline --config runs/marine.yaml --preset deep --outdir runs/marine_deep
+
+  # Generate a starter config:
+  pixi run pipeline --write-config-template run.yaml
 """,
     )
 
+    p.add_argument(
+        "--write-config-template",
+        default=None,
+        help="Write a starter YAML config and exit without running the pipeline",
+    )
     p.add_argument(
         "--config",
         default=None,
@@ -583,6 +653,11 @@ Examples:
     out.add_argument(
         "--outdir", default="runs", help="Output directory (default: runs/)"
     )
+    out.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the planned commands without executing them",
+    )
 
     return p
 
@@ -611,6 +686,7 @@ def parse_pipeline_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", default=None)
+    pre.add_argument("--write-config-template", default=None)
     config_args, _ = pre.parse_known_args(user_argv)
     config_argv: list[str] = []
     if config_args.config:
@@ -628,7 +704,16 @@ def parse_pipeline_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = parse_pipeline_args(argv)
+    user_argv = list(sys.argv[1:] if argv is None else argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--write-config-template", default=None)
+    template_args, _ = pre.parse_known_args(user_argv)
+    if template_args.write_config_template:
+        out_path = write_pipeline_config_template(template_args.write_config_template)
+        print(f"Wrote pipeline config template: {out_path}")
+        return
+
+    args = parse_pipeline_args(user_argv)
 
     print(f"OrthoGLMM Pipeline")
     print(f"  Phenotypes: {', '.join(args.phenotype_columns)}")
@@ -639,6 +724,8 @@ def main(argv: list[str] | None = None) -> None:
         f"{_resolve_pipeline_solver_null_binning(args)} "
         f"({args.preset} preset)"
     )
+    if args.dry_run:
+        print("  Mode:        dry-run (commands will not execute)")
 
     t_total = time.time()
     results = {}

@@ -18,7 +18,9 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--phenotype-columns` | One or more phenotype column names (space-separated). |
 | `--gene-tree-glob` / `--gene-tree-list` / `--count-matrix` | Gene data source (pick one). |
 | `--config` | Optional JSON/YAML config file. Keys match CLI option names; CLI flags override config values. |
+| `--write-config-template` | Write a starter YAML config and exit. Does not require the normal pipeline inputs. |
 | `--preset` | Calibration budget preset: `smoke`, `standard`, or `deep`. |
+| `--dry-run` | Print the exact step commands without executing them. |
 | `--outdir` | Output directory (default: `runs/`). |
 | `--covariate-columns` | Extra covariates from phenotype file. |
 | `--busco-column` | BUSCO completeness column. |
@@ -56,6 +58,18 @@ calibration:
   solver_null_scheme: auto
 output:
   outdir: runs/mammals
+```
+
+Generate a template with:
+
+```bash
+pixi run pipeline --write-config-template run.yaml
+```
+
+Preview the planned commands with:
+
+```bash
+pixi run pipeline --config run.yaml --dry-run
 ```
 
 ## `scripts/prepare_data.py`
