@@ -1,6 +1,8 @@
 import importlib.util
 from collections import namedtuple
 from pathlib import Path
+import sys
+import types
 
 import numpy as np
 import pandas as pd
@@ -22,6 +24,15 @@ def test_load_trait_binary_and_missing(tmp_path: Path):
     assert sr.loc["A"] == 1.0
     assert sr.loc["B"] == 0.0
     assert np.isnan(sr.loc["C"])  # missing should map to NaN
+
+    numeric_pheno = tmp_path / "numeric.tsv"
+    numeric_pheno.write_text(
+        "Species\tTrait\nA\t0.75\nB\tmaybe\n",
+        encoding="utf-8",
+    )
+    numeric = vc.load_trait(str(numeric_pheno), value_col="Trait")
+    assert numeric.loc["A"] == 0.75
+    assert np.isnan(numeric.loc["B"])
 
     with pytest.raises(ValueError, match="Phenotype file must contain"):
         vc.load_trait(str(pheno), value_col="missing")
@@ -80,6 +91,14 @@ def test_load_genotypes_long_defaults_presence_and_copy(tmp_path: Path):
 
     assert df["presence"].tolist() == [1, 1]
     assert df["copy_number"].tolist() == [1, 1]
+
+    presence_only = tmp_path / "presence_only.tsv"
+    presence_only.write_text(
+        "Species\torthogroup_id\tpresence\nA\tOG1\t1\nB\tOG1\t0\n",
+        encoding="utf-8",
+    )
+    df = vc.load_genotypes(str(presence_only))
+    assert df["copy_number"].tolist() == [1, 0]
 
 
 def test_load_candidate_lookups_from_genotypes(tmp_path: Path):
@@ -234,6 +253,12 @@ def test_helper_edges_for_specificity_dosage_bridge_and_alignment():
     assert np.isnan(vc.calculate_specificity(np.array([1, 1]), np.array([1, 0])))
     assert np.isnan(
         vc.calculate_dosage_z_score(np.array([1, 2, 3]), np.array([0, 1, 0]))
+    )
+    assert np.isnan(
+        vc.calculate_dosage_z_score(
+            np.array([3, 4, 5, 6, 7], dtype=float),
+            np.array([0, 1, 0, 1, 0], dtype=float),
+        )
     )
     assert np.isnan(vc.calculate_bridge_impact(None, 1.0))
     assert np.isnan(vc.calculate_bridge_impact(np.inf, 1.0))
@@ -680,11 +705,66 @@ def test_temporal_concordance_classes(tmp_path: Path):
     assert cons_score == 0.5
     assert cons_class == "Consolidation"
 
+    preadapt_score, preadapt_class = vc.evaluate_temporal_concordance(
+        str(tree), {"A": 1, "B": 0, "C": 0}, {"A": 1, "B": 1, "C": 0}, ["A"]
+    )
+    assert preadapt_score == 0.75
+    assert preadapt_class == "Pre-adaptation"
+
+    linked_score, linked_class = vc.evaluate_temporal_concordance(
+        str(tree), trait_map, {"A": 0, "B": 0, "C": 1}, ["AB"]
+    )
+    assert np.isnan(linked_score)
+    assert linked_class == "Clade-Linked"
+
     missing_score, missing_class = vc.evaluate_temporal_concordance(
         str(tree), trait_map, {"A": 0, "B": 0, "C": 0}, ["MISSING"]
     )
     assert np.isnan(missing_score)
     assert missing_class == "Clade-Linked"
+
+
+def test_compute_rf_importance_edges_and_success(monkeypatch):
+    trait = pd.Series([1, 0, 1, 0, 1], index=list("ABCDE"))
+    presence_lookup = {
+        "OG1": pd.Series([1, 0, 1, 0, 1], index=list("ABCDE")),
+        "OG2": pd.Series([0, 1, 0, 1, 0], index=list("ABCDE")),
+    }
+
+    assert (
+        vc.compute_rf_importance(pd.Series(dtype=float), presence_lookup, ["OG1"])
+        is None
+    )
+    assert vc.compute_rf_importance(trait, {}, ["OG1"]) is None
+    assert (
+        vc.compute_rf_importance(trait.iloc[:4], presence_lookup, ["OG1", "OG2"])
+        is None
+    )
+
+    class FakeBooster:
+        def get_score(self, importance_type):
+            assert importance_type == "gain"
+            return {"f0": 1.0, "f1": 10.0}
+
+    class FakeXGBClassifier:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def fit(self, X, y):
+            self.X_shape = X.shape
+            self.y = y
+            return self
+
+        def get_booster(self):
+            return FakeBooster()
+
+    fake_module = types.SimpleNamespace(XGBClassifier=FakeXGBClassifier)
+    monkeypatch.setitem(sys.modules, "xgboost", fake_module)
+
+    assert vc.compute_rf_importance(trait, presence_lookup, ["OG1", "OG2"]) == {
+        "OG2": 1,
+        "OG1": 2,
+    }
 
 
 def test_build_parser_accepts_verification_options():
