@@ -560,3 +560,162 @@ def test_run_count_matrix_chunks_and_injects_solver(tmp_path: Path, capsys):
     assert calls == ["OG3"]
     assert rows == [{"orthogroup_id": "OG3"}]
     assert "Chunk 1/2: OGs 2-2 (1 total)" in capsys.readouterr().out
+
+
+def test_run_on_tree_uses_generated_predictors_and_skips_one_class(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import scripts.run_ridge_solver as rrs
+
+    tree_path = tmp_path / "OG9_tree.txt"
+    tree_path.write_text("(A:1,B:1,C:1);", encoding="utf-8")
+    prep = {
+        "species_list": ["A", "B", "C"],
+        "phenotype": np.array([1.0, 0.0, 1.0]),
+        "phylo_cov": np.eye(3),
+    }
+    generated = {}
+
+    def fake_generate(tree, species_list):
+        generated["species_list"] = list(species_list)
+        assert tree is not None
+        return np.array([1, 0, 1]), np.array([2, 0, 1])
+
+    def fake_solve_for_predictors(**kwargs):
+        assert kwargs["orthogroup_id"] == "OG9"
+        assert kwargs["predictor_source"] == "tree"
+        np.testing.assert_array_equal(kwargs["predictors"][0], [1, 0, 1])
+        return [{"orthogroup_id": kwargs["orthogroup_id"]}]
+
+    monkeypatch.setattr(rrs, "generate_predictors_from_tree", fake_generate)
+    monkeypatch.setattr(rrs, "_solve_for_predictors", fake_solve_for_predictors)
+
+    rows = rrs.run_on_tree(
+        tree_path,
+        prep,
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        rho=0.2,
+        pad_length=8,
+    )
+
+    assert rows == [{"orthogroup_id": "OG9"}]
+    assert generated["species_list"] == ["A", "B", "C"]
+
+    def raise_one_class(**_kwargs):
+        raise ValueError("only one class in phenotype")
+
+    monkeypatch.setattr(rrs, "_solve_for_predictors", raise_one_class)
+    assert (
+        rrs.run_on_tree(
+            tree_path,
+            prep,
+            ridge_lambda=0.5,
+            neff_threshold=12.0,
+            rho=0.2,
+            pad_length=8,
+        )
+        == []
+    )
+    assert "Skipping OG9_tree.txt" in capsys.readouterr().err
+
+
+def test_main_count_matrix_path_writes_outputs_meta_and_provenance(
+    tmp_path: Path, monkeypatch, capsys
+):
+    import scripts.run_ridge_solver as rrs
+
+    out_csv = tmp_path / "stats.csv"
+    out_meta = tmp_path / "solver_meta.json"
+    checkpoint = tmp_path / "checkpoints" / "stats.checkpoint.csv"
+    checkpoint.parent.mkdir()
+    checkpoint.write_text("orthogroup_id,test_mode\nOG1,presence_absence\n")
+    args = Namespace(
+        prep_npz=str(tmp_path / "prep.npz"),
+        count_matrix=str(tmp_path / "counts.tsv"),
+        count_matrix_sep="\t",
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        ridge_lambda=0.5,
+        neff_threshold=12.0,
+        rho_blend=0.1,
+        auto_rho=True,
+        pad_length=8,
+        chunk_index=0,
+        n_chunks=1,
+        checkpoint_every=1,
+        checkpoint_path=None,
+        resume=False,
+        out_csv=str(out_csv),
+        out_format="csv",
+        out_meta=str(out_meta),
+    )
+    prep = {
+        "species_list": ["A", "B"],
+        "phylo_cov": np.eye(2),
+        "phenotype": np.array([1, 0]),
+    }
+    provenance = {}
+
+    monkeypatch.setattr(rrs, "load_prep_bundle", lambda _path: prep)
+    monkeypatch.setattr(
+        rrs, "validate_prep_bundle", lambda loaded: assert_same(loaded, prep)
+    )
+    monkeypatch.setattr(rrs, "find_optimal_rho", lambda _phylo_cov, target_neff: 0.2)
+    monkeypatch.setattr(
+        rrs,
+        "run_count_matrix",
+        lambda _args, _prep, rho: (
+            [
+                {
+                    "orthogroup_id": "OG1",
+                    "test_mode": "presence_absence",
+                    "z_score": 1.5,
+                }
+            ],
+            1,
+        ),
+    )
+
+    def fake_write_provenance(path, **kwargs):
+        provenance["path"] = path
+        provenance.update(kwargs)
+
+    monkeypatch.setattr(rrs, "write_provenance", fake_write_provenance)
+
+    rrs.main(args)
+
+    assert pd.read_csv(out_csv)["orthogroup_id"].tolist() == ["OG1"]
+    meta = pd.read_json(out_meta, typ="series").to_dict()
+    assert meta["families_matrix"] == 1
+    assert meta["gene_trees"] == 0
+    assert meta["rho_blend"] == pytest.approx(0.25)
+    assert provenance["outputs"] == [str(out_csv), str(out_meta), str(checkpoint)]
+    assert provenance["extra"]["stage"] == "run_ridge_solver"
+    assert "Auto-rho: optimal=0.2000" in capsys.readouterr().out
+
+
+def assert_same(left, right):
+    assert left is right
+
+
+def test_build_parser_accepts_count_matrix_mode():
+    import scripts.run_ridge_solver as rrs
+
+    args = rrs.build_parser().parse_args(
+        [
+            "--prep-npz",
+            "prep.npz",
+            "--count-matrix",
+            "counts.tsv",
+            "--out-format",
+            "both",
+            "--checkpoint-every",
+            "0",
+        ]
+    )
+
+    assert args.prep_npz == "prep.npz"
+    assert args.count_matrix == "counts.tsv"
+    assert args.out_format == "both"
+    assert args.checkpoint_every == 0
