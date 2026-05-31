@@ -24,12 +24,12 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--ridge-lambda` | L2 penalty (default: 0.05). |
 | `--solver-null-ogs` | OGs for null pool (default: 400). |
 | `--solver-null-perms` | Permutations per OG (default: 200). |
-| `--solver-null-scheme` | Null scheme. For highly structured binary traits, use `fixed_trait_clade`; other options include `phylo_matched`, `iid`, `clade`, `liability`, and `rank_match`. |
+| `--solver-null-scheme` | Null scheme. The one-command default is `fixed_trait_clade`; other options include `phylo_matched`, `iid`, `clade`, `liability`, and `rank_match`. |
 | `--solver-null-binning` | `matched` by default in the one-command pipeline. |
 | `--top-n` | Top candidates to report (default: 2000). |
 | `--seed` | Random seed (default: 42). |
 
-Auto-rho and solver-permutation calibration are enabled by default.
+Auto-rho and solver-permutation calibration are enabled by default. Because the default null scheme is `fixed_trait_clade`, pass `--species-tree` unless you explicitly choose a non-clade scheme.
 
 ## `scripts/prepare_data.py`
 | Flag | Purpose |

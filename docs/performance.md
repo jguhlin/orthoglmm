@@ -9,6 +9,15 @@
 - Solver: use `--out-format both` and merge shards with `orthoglmm-merge-parquet`.
 - Calibrator: write solver-null shards as `.parquet` when PyArrow is installed, or `.csv` for dependency-light runs. Keep chunks small enough that the final apply step can load all null z rows comfortably.
 
+## JAX shape stability
+- Prefer `--pad-length` for full-size production runs when species count is fixed across OGs. Padding to the full species count keeps the solver input shape stable and avoids repeated XLA compilation as carrier counts vary across orthogroups.
+- For node scans, set `--node-screen-pad-nodes` to a fixed value near the expected upper node count, or let the default round to powers of two. This reduces JAX screen recompilation while keeping memory bounded.
+- Use `--worker-threads 1` when running process-level parallel node scans or calibration shards. Multiple processes each starting multi-threaded JAX workers can oversubscribe CPU cores and inflate memory.
+- Keep solver-permutation calibration in fit/apply shards for final runs. The fit step is embarrassingly parallel, while the apply step loads null z shards once and avoids refitting the observed scan.
+
+## v1 mammal scale reference
+The May 30, 2026 mammal v1 count-matrix run processed 52,155 orthogroups in two modes. The one-command shallow run completed in about 38.6 minutes with peak RSS below 1 GB; a deeper fixed-trait/clade calibration used eight fit shards and an apply step, with the apply step peaking near 630 MB. Use these figures as rough CPU-node expectations, not hard guarantees.
+
 ## Benchmark harness
 `pixi run bench-laplace --n 200 --reps 5` reports iterations/sec and memory usage for synthetic OG batches. Use it to tune `--ridge-lambda` and `--rho-blend` defaults per dataset.
 

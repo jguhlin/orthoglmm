@@ -16,6 +16,7 @@ This documentation site is organized around the production DAG (prepare → solv
 - [CLI Reference](cli-reference.md)
 - [Nulls & Calibration](nulls-and-calibration.md)
 - [Calibration QC Standards](calibration-qc-standards.md)
+- [Release Validation Notes](release-validation.md)
 - [Publication Methods Notes](publication-methods.md)
 - [Results Viewer Design](results-viewer-design.md)
 - [Verification & QC](verification.md)
@@ -25,5 +26,5 @@ This documentation site is organized around the production DAG (prepare → solv
 - [Troubleshooting](troubleshooting.md)
 - [Developer Guide](dev/contributing.md)
 
-!!! note "Docs in progress"
-    The refactor is still underway. Each page calls out unfinished sections so you know what remains to be documented.
+!!! note "Production path"
+    The supported production path is the deterministic workflow. Legacy Bayesian/SVI surfaces are documented only for migration context.

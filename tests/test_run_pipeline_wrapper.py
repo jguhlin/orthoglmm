@@ -99,6 +99,7 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
     )
 
     validate_pipeline_args(args, parser)
+    assert args.solver_null_scheme == "fixed_trait_clade"
     assert args.phenotype_columns == ["TraitA", "TraitB"]
     assert args.covariate_columns == ["GC", "BUSCO"]
     assert args.count_matrix == "counts.tsv"
@@ -295,6 +296,8 @@ def test_run_pipeline_main_orchestrates_multiple_traits_without_subprocesses(
             "TraitB",
             "--count-matrix",
             "counts.tsv",
+            "--species-tree",
+            "species.nwk",
             "--outdir",
             str(tmp_path),
         ]

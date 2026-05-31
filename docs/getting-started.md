@@ -10,7 +10,7 @@ This resolves both the Python packages (JAX, scikit-learn, pyarrow, etc.) and th
 ```bash
 pixi run pytest -k "laplace"
 ```
-The quick test subset ensures the deterministic solver produces finite z-scores on a small synthetic OG. When hacking on the Bayesian pipeline, run the full suite (`pixi run pytest`).
+The quick test subset ensures the deterministic solver produces finite z-scores on a small synthetic OG. When changing solver, calibration, or FDR behavior, run the full suite (`pixi run pytest`) plus the focused statistical tests described in the developer guide.
 For tree prep, sweeps, and residualization walkthroughs, see [Examples](examples.md).
 
 ## 3. Prepare data for the deterministic DAG

@@ -2524,7 +2524,12 @@ def _parametric_calibration(
                 "z": z_grid.tolist(),
                 "p": p_grid.tolist(),
             }
-        except Exception:
+        except Exception as exc:
+            warnings.warn(
+                f"Isotonic calibration failed for mode {mode_name}; "
+                f"falling back to empirical mid-p values: {exc}",
+                RuntimeWarning,
+            )
             p_cal = mid
             payload = {
                 "mode": "empirical",

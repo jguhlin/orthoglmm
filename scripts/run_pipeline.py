@@ -8,6 +8,7 @@ Wraps the individual scripts with recommended defaults so a typical run is:
       --cov-matrix covariance.txt \
       --phenotype-file traits.tsv \
       --phenotype-columns Eusocial Sociality \
+      --species-tree SpeciesTree.tre \
       --gene-tree-glob 'data/OG*_tree.txt' \
       --outdir runs/my_analysis
 
@@ -209,22 +210,24 @@ Examples:
   pixi run pipeline \\
     --species-list species.txt --cov-matrix cov.txt \\
     --phenotype-file traits.tsv --phenotype-columns Eusocial \\
+    --species-tree SpeciesTree.tre \\
     --gene-tree-glob 'data/OG*_tree.txt'
 
   # Multiple phenotypes, count matrix:
   pixi run pipeline \\
     --species-list species.txt --cov-matrix cov.txt \\
     --phenotype-file traits.tsv --phenotype-columns Eusocial Sociality BodyMass \\
+    --species-tree SpeciesTree.tre \\
     --count-matrix gene_counts.tsv \\
     --outdir runs/multi_trait
 
-  # With covariates and clade-block calibration:
+  # With covariates and production clade-block calibration:
   pixi run pipeline \\
     --species-list species.txt --cov-matrix cov.txt \\
     --phenotype-file traits.tsv --phenotype-columns Eusocial \\
     --gene-tree-glob 'data/OG*_tree.txt' \\
     --covariate-columns GC --busco-column BUSCO \\
-    --solver-null-scheme clade --species-tree species.tre
+    --solver-null-scheme fixed_trait_clade --species-tree species.tre
 """,
     )
 
@@ -325,8 +328,8 @@ Examples:
             "liability",
             "rank_match",
         ],
-        default="phylo_matched",
-        help="Solver null scheme (default: phylo_matched; clade/fixed_trait_clade require --species-tree)",
+        default="fixed_trait_clade",
+        help="Solver null scheme (default: fixed_trait_clade; clade/fixed_trait_clade require --species-tree)",
     )
     cal.add_argument(
         "--solver-null-binning",

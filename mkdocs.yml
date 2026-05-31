@@ -31,7 +31,10 @@ nav:
   - CLI Reference: cli-reference.md
   - Nulls & Calibration: nulls-and-calibration.md
   - Calibration QC Standards: calibration-qc-standards.md
+  - Release Validation Notes: release-validation.md
+  - Follow-Up Scans: node-scan-sequence-triage.md
   - Publication Methods Notes: publication-methods.md
+  - Trait Dating: trait_dating.md
   - Results Viewer Design: results-viewer-design.md
   - Verification & QC: verification.md
   - Deprecations: deprecations.md

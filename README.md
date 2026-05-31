@@ -29,11 +29,12 @@ pixi run pipeline \
   --cov-matrix covariance_matrix.txt \
   --phenotype-file phenotypes.tsv \
   --phenotype-columns Eusocial Sociality \
+  --species-tree SpeciesTree.tre \
   --gene-tree-glob 'data/OG*_tree.txt' \
   --outdir runs/my_analysis
 ```
 
-This runs prepare → solve → calibrate → QQ for each phenotype with recommended defaults (`--auto-rho`, `--calibration-backend solver_permutation`). Results in `runs/my_analysis/{trait}/`.
+This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, `--solver-null-scheme fixed_trait_clade`, matched bins). Results in `runs/my_analysis/{trait}/`.
 
 ### Step-by-step (for HPC sharding or fine control)
 

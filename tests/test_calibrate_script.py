@@ -132,6 +132,58 @@ def test_parametric_null_plan_and_stats_edge_paths():
         )
 
 
+def test_parametric_calibration_warns_when_isotonic_fallback_is_used(monkeypatch):
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2"],
+            "test_mode": ["presence_absence", "presence_absence"],
+            "z_score": [0.5, 2.0],
+            "wald_p": [0.6, 0.04],
+        }
+    )
+    prep = {
+        "phenotype": np.array([0.0, 1.0]),
+        "phylo_cov": np.eye(2),
+        "n_eff": 2.0,
+        "species_list": np.array(["A", "B"]),
+    }
+    args = Namespace(
+        null_mode="iid",
+        null_mix=None,
+        n_null=1,
+        null_batch_size=1,
+        seed=12,
+        species_tree=None,
+        clade_noise=0.0,
+        skip_null_parquet=True,
+        out_prefix="unused",
+    )
+
+    monkeypatch.setattr(_MODULE, "estimate_pagels_lambda", lambda *_: (0.0, 0.0))
+    monkeypatch.setattr(
+        _MODULE,
+        "_build_plan",
+        lambda *_: ([{"mode": "iid", "size": 2}], {"iid": 2}),
+    )
+    monkeypatch.setattr(
+        _MODULE,
+        "_compute_null_stats",
+        lambda *_: {"iid": {"mean": 0.0, "std": 1.0}},
+    )
+    monkeypatch.setattr(_MODULE, "_generate_chunk", lambda *_: np.array([0.1, 0.2]))
+
+    def fail_isotonic(*_args, **_kwargs):
+        raise RuntimeError("synthetic isotonic failure")
+
+    monkeypatch.setattr(_MODULE, "isotonic_decreasing_fit", fail_isotonic)
+
+    with pytest.warns(RuntimeWarning, match="falling back to empirical mid-p"):
+        out, payload, *_ = _MODULE._parametric_calibration(df, prep, args)
+
+    assert payload["presence_absence"]["mode"] == "empirical"
+    assert np.all(np.isfinite(out["p_val_calibrated"]))
+
+
 def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     prep_path = tmp_path / "prep.npz"
     np.savez(
