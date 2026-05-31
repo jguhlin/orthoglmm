@@ -3839,7 +3839,7 @@ packages:
 - pypi: ./
   name: orthoglmm
   version: 0.1.0
-  sha256: f7257fa9249c4fa0cabb2e22263f9332b13eac6ac66395657d6c2fe4251967a1
+  sha256: 578d5d2f4b4e8ba97482bb3dea0d06ff6b40f7ffc2774a199ae209d8c25cd3a9
   requires_dist:
   - dendropy>=4.5
   - numpy>=2.1,<2.3
@@ -3852,6 +3852,7 @@ packages:
   - scikit-learn>=1.6.1
   - arviz>=0.21.0
   - pyarrow>=22.0.0,<23
+  - pyyaml>=6.0,<7
   - scipy>=1.14.1,<1.15
   - statsmodels>=0.14.4,<0.15
   - hypothesis>=6.148.9,<7
