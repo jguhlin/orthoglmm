@@ -141,6 +141,8 @@ def load_prep_bundle(prep_npz_path: str | Path) -> dict:
 def validate_prep_bundle(prep: dict) -> None:
     """Validate species, phenotype, and covariance alignment in a prep bundle."""
 
+    if "species_list" not in prep:
+        raise ValueError("prep_npz is missing required key 'species_list'.")
     n_species = len(prep["species_list"])
     phy = prep.get("phylo_cov")
     pheno = prep.get("phenotype")

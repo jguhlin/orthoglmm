@@ -269,7 +269,7 @@ def test_load_prep_bundle_normalizes_partial_and_invalid_values(tmp_path):
     assert prep["bridge_weights"] is None
     assert np.isnan(prep["n_eff"])
 
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="species_list"):
         validate_prep_bundle(prep)
 
     prep["species_list"] = ["A", "B"]
