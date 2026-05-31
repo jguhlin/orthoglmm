@@ -38,7 +38,7 @@ def simple_tree_newick():
 @pytest.fixture
 def simple_tree_path(simple_tree_newick):
     """Create a temporary file with the simple tree."""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         f.write(simple_tree_newick)
         path = f.name
     yield path
@@ -61,7 +61,7 @@ def calibrated_tree_newick():
 @pytest.fixture
 def calibrated_tree_path(calibrated_tree_newick):
     """Create a temporary file with the calibrated tree."""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         f.write(calibrated_tree_newick)
         path = f.name
     yield path
@@ -87,10 +87,8 @@ def calibration_dict():
     return {
         "node_A": 50.0,  # 50 MYA (shallower)
         "node_B": 30.0,  # 30 MYA (deeper = more recent)
-        "root": 100.0,   # 100 MYA
+        "root": 100.0,  # 100 MYA
     }
-
-
 
 
 # -----------------------------------------------------------------------------
@@ -126,7 +124,9 @@ def test_calculate_node_ages_with_calibrations(calibrated_tree_path, calibration
     # but should be close. Points: (root:0.0->100, node_A:1.0->50, node_B:2.0->30)
     # Linear regression: age ≈ -35*distance + 95
     # So at distance=1.0, age ≈ 60.0
-    assert np.isclose(node_ages.get("node_A", 0), 60.0, atol=5.0)  # Allow some tolerance
+    assert np.isclose(
+        node_ages.get("node_A", 0), 60.0, atol=5.0
+    )  # Allow some tolerance
     assert np.isclose(node_ages.get("node_B", 0), 25.0, atol=5.0)
     assert np.isclose(node_ages.get("root", 0), 95.0, atol=10.0)
 
@@ -162,8 +162,12 @@ def test_calculate_node_ages_unit(calibrated_tree_path, calibration_dict):
     )
 
     # Filter out non-numeric values (like _calibration metadata)
-    numeric_no_cal = {k: v for k, v in node_ages_no_cal.items() if isinstance(v, (int, float))}
-    numeric_with_cal = {k: v for k, v in node_ages_with_cal.items() if isinstance(v, (int, float))}
+    numeric_no_cal = {
+        k: v for k, v in node_ages_no_cal.items() if isinstance(v, (int, float))
+    }
+    numeric_with_cal = {
+        k: v for k, v in node_ages_with_cal.items() if isinstance(v, (int, float))
+    }
 
     # Without calibrations, ages should be in branch length units (small numbers)
     # With calibrations, ages should be in MYA (larger numbers)
@@ -173,6 +177,48 @@ def test_calculate_node_ages_unit(calibrated_tree_path, calibration_dict):
     assert max_age_with_cal > max_age_no_cal
 
 
+def test_calculate_node_ages_single_unmatched_and_identifier_modes(
+    calibrated_tree_path,
+) -> None:
+    single = calculate_node_ages(
+        calibrated_tree_path,
+        calibration_dict={"node_A": 50.0},
+        node_label_format="taxon",
+    )
+
+    assert "C" in single
+    assert single["_calibration"]["n_calibrations"] == 1
+    assert single["_calibration"]["slope"] == 1.0
+
+    id_ages = calculate_node_ages(calibrated_tree_path, node_label_format="id")
+    assert all(key.startswith("node_") for key in id_ages)
+
+    with pytest.warns(UserWarning, match="No calibration points matched"):
+        unscaled = calculate_node_ages(
+            calibrated_tree_path,
+            calibration_dict={"zzzz": 10.0},
+        )
+    assert "_calibration" not in unscaled
+
+
+def test_dating_parse_errors_and_trait_value_warning(tmp_path: Path) -> None:
+    bad_tree = tmp_path / "bad.nwk"
+    bad_tree.write_text("not a tree", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Failed to parse tree"):
+        calculate_node_ages(str(bad_tree))
+    with pytest.raises(ValueError, match="Failed to parse tree"):
+        find_trait_origin_node(str(bad_tree), {"A": 1})
+    with pytest.raises(ValueError, match="Failed to parse tree"):
+        reconstruct_ancestral_states(str(bad_tree), {"A": 1})
+
+    tree = tmp_path / "tree.nwk"
+    tree.write_text("(A:1,B:1)root;", encoding="utf-8")
+    with pytest.warns(UserWarning, match="Unexpected trait value"):
+        origin, age, species = find_trait_origin_node(str(tree), {"A": "yes"})
+    assert origin is not None
+    assert age == 0.0
+    assert species == set()
 
 
 # -----------------------------------------------------------------------------
@@ -284,6 +330,36 @@ def test_reconstruct_ancestral_states_includes_tips(simple_tree_path, binary_tra
             assert ancestral[species]["state"] == trait
 
 
+def test_reconstruct_ancestral_states_nonbinary_ml_and_unknown_method(
+    simple_tree_path,
+) -> None:
+    nonbinary_trait = {"C": 0.2, "D": 0.8, "E": 0.9, "F": 0.1}
+
+    with pytest.warns(UserWarning, match="Trait is not binary"):
+        ancestral = reconstruct_ancestral_states(
+            simple_tree_path,
+            nonbinary_trait,
+            method="fitch",
+        )
+    assert ancestral["D"]["state"] == 1
+    assert ancestral["C"]["state"] == 0
+
+    with pytest.warns(UserWarning, match="ML ancestral reconstruction"):
+        ml_fallback = reconstruct_ancestral_states(
+            simple_tree_path,
+            {"C": 0, "D": 0, "E": 1, "F": 1},
+            method="ml",
+        )
+    assert ml_fallback["E"]["state"] == 1
+
+    with pytest.raises(ValueError, match="Unknown method"):
+        reconstruct_ancestral_states(
+            simple_tree_path,
+            {"C": 0},
+            method="bad",  # type: ignore[arg-type]
+        )
+
+
 # -----------------------------------------------------------------------------
 # Tests for calculate_elastic_node_ages
 # -----------------------------------------------------------------------------
@@ -317,7 +393,7 @@ def test_calculate_elastic_node_ages_with_stretch(simple_tree_path):
 
     # Stretch some branches
     scalars = kernel.init_scalars()
-    scalars[:len(scalars)//2] = 0.2  # Stretch first half of branches
+    scalars[: len(scalars) // 2] = 0.2  # Stretch first half of branches
 
     elastic_ages = calculate_elastic_node_ages(kernel, scalars)
     base_ages = calculate_node_ages(simple_tree_path)
@@ -335,7 +411,9 @@ def test_calculate_elastic_node_ages_with_stretch(simple_tree_path):
     assert has_difference
 
 
-def test_calculate_elastic_node_ages_with_calibrations(simple_tree_path, calibration_dict):
+def test_calculate_elastic_node_ages_with_calibrations(
+    simple_tree_path, calibration_dict
+):
     """Test elastic node ages with fossil calibrations."""
     from orthoglmm.elastic_phylo import ElasticPhyloKernel
     from orthoglmm.dating import calculate_elastic_node_ages
@@ -454,7 +532,7 @@ def test_trait_origin_scenario_1():
     # Origin should be at node X
     newick = """((A:1.0,B:1.0)node_X:1.0,(C:1.0,D:1.0)node_Y:1.0)root;"""
 
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         f.write(newick)
         path = f.name
 
@@ -479,7 +557,7 @@ def test_trait_origin_scenario_2():
     # Origin should be at root (MRCA of A and C)
     newick = """((A:1.0,B:1.0)node_X:1.0,(C:1.0,D:1.0)node_Y:1.0)root;"""
 
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         f.write(newick)
         path = f.name
 
@@ -507,7 +585,7 @@ def test_calculate_node_ages_missing_branch_lengths():
     # Tree with some missing branch lengths
     newick = """((C:0.5,D:0.5)A:1.0,(E,F)B);"""
 
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         f.write(newick)
         path = f.name
 
@@ -556,6 +634,7 @@ def test_large_tree_performance():
 
     # Build a random tree structure
     import dendropy
+
     tree = dendropy.Tree.get(
         data=f"({','.join(taxa_labels)});",
         schema="newick",
@@ -567,7 +646,7 @@ def test_large_tree_performance():
         if edge.length is None or edge.length == 0.0:
             edge.length = np.random.uniform(0.01, 0.5)
 
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.nwk', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".nwk", delete=False) as f:
         tree.write(path=f.name, schema="newick")
         path = f.name
 
@@ -577,6 +656,7 @@ def test_large_tree_performance():
 
         # Should complete without timing out
         import time
+
         start = time.time()
         result = date_trait_origin(path, trait_map)
         elapsed = time.time() - start
