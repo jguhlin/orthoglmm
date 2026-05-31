@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import types
 from pathlib import Path
 
 import dendropy
@@ -73,6 +75,69 @@ def test_node_calibrator_extracts_values_with_explicit_warnings(tmp_path: Path) 
     assert "non-finite node_canary_null.zbeta[3]" in messages
     assert "missing node_canary_null.zbeta" in messages
     assert "failed to read JSON" in messages
+
+
+def test_evaluate_null_command_reports_uniform_and_bayes_columns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    summary_dir = tmp_path / "null_suite"
+    summary_dir.mkdir()
+    pd.DataFrame(
+        {
+            "presence_empirical": [0.01, 0.20, 1.0, -0.1, np.nan],
+            "copynumber_empirical": [0.05, 0.50, 0.90, np.inf, 1.2],
+            "presence_iso": [0.02, 0.30, 0.70, 1.0, "bad"],
+            "presence_bayes": [0.01, 0.2, np.nan, 0.04, 0.9],
+            "copynumber_bayes": [0.5, 0.6, 0.7, np.nan, 0.8],
+        }
+    ).to_csv(summary_dir / "null_suite_summary.csv", index=False)
+
+    tools.cmd_evaluate_null(
+        argparse.Namespace(
+            summary=summary_dir,
+            columns=["presence_empirical", "copynumber_empirical", "missing_col"],
+            bins=5,
+            alpha=0.05,
+        )
+    )
+
+    out = capsys.readouterr().out
+    assert "Calibration summary" in out
+    assert "- presence_empirical: n=3" in out
+    assert "- copynumber_empirical: n=3" in out
+    assert "- missing_col: [missing column]" in out
+    assert "- presence_iso: n=4" in out
+    assert "- presence_bayes: n=4, frac" in out
+    assert "- copynumber_bayes: n=4, frac" in out
+
+    with pytest.raises(SystemExit, match="Summary CSV not found"):
+        tools.cmd_evaluate_null(
+            argparse.Namespace(
+                summary=tmp_path / "missing.csv",
+                columns=["presence_empirical"],
+                bins=5,
+                alpha=0.05,
+            )
+        )
+
+
+def test_tools_main_dispatches_evaluate_null(tmp_path: Path, capsys) -> None:
+    summary = tmp_path / "summary.csv"
+    pd.DataFrame({"presence_empirical": [0.25, 0.75]}).to_csv(summary, index=False)
+
+    tools.main(
+        [
+            "evaluate-null",
+            "--summary",
+            str(summary),
+            "--columns",
+            "presence_empirical",
+            "--bins",
+            "2",
+        ]
+    )
+
+    assert "- presence_empirical: n=2" in capsys.readouterr().out
 
 
 def test_build_node_calibrator_payload_and_command(tmp_path: Path, capsys) -> None:
@@ -673,7 +738,9 @@ def _sequence_triage_args(**overrides):
 
 
 def test_trait_evolution_and_sequence_triage_argument_plumbing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     trait_args = argparse.Namespace(
         tree="tree.nwk",
@@ -731,6 +798,64 @@ def test_trait_evolution_and_sequence_triage_argument_plumbing(
     out = capsys.readouterr().out
     assert "Wrote sequence triage targets to sequence.csv" in out
     assert "Wrote sequence triage summary to summary.json" in out
+
+    import shutil
+    import subprocess
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(SystemExit, match="Rscript not found"):
+        tools.cmd_trait_evolution(
+            argparse.Namespace(**{**trait_args.__dict__, "rscript": None})
+        )
+
+    run_calls = []
+
+    def fake_run(cmd, check):
+        run_calls.append((cmd, check))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    tools.cmd_trait_evolution(trait_args)
+
+    assert run_calls
+    assert run_calls[0][0][:2] == [
+        "/usr/bin/Rscript",
+        str(
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "trait_evolution_diagnostics.R"
+        ),
+    ]
+    assert run_calls[0][1] is True
+
+    result_json = tmp_path / "OG.json"
+    result_json.write_text(json.dumps({"orthogroup_id": "OG1"}), encoding="utf-8")
+    fake_summary_module = types.SimpleNamespace(
+        summarize=lambda obj, **kwargs: f"{obj['orthogroup_id']} markdown={kwargs['markdown']}"
+    )
+    monkeypatch.setitem(sys.modules, "summarize_result", fake_summary_module)
+    tools.cmd_summarize_og(
+        argparse.Namespace(
+            json_file=str(result_json),
+            alpha=0.05,
+            emp_alpha=0.1,
+            markdown=True,
+            metrics_csv=None,
+        )
+    )
+
+    assert "OG1 markdown=True" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="Failed to read JSON"):
+        tools.cmd_summarize_og(
+            argparse.Namespace(
+                json_file=str(tmp_path / "missing.json"),
+                alpha=0.05,
+                emp_alpha=0.1,
+                markdown=False,
+                metrics_csv=None,
+            )
+        )
 
 
 def test_tree_batch_rename_residualize_and_sweep_summary(tmp_path: Path) -> None:

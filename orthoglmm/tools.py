@@ -29,7 +29,7 @@ def _summarize_uniform_pvalues(
 ) -> dict:
     from scipy.stats import chisquare  # local import to keep base deps minimal
 
-    x = np.asarray(arr, dtype=float)
+    x = pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(dtype=float)
     x = x[valid_p_mask(x)]
     if x.size == 0:
         return {
@@ -86,7 +86,7 @@ def _format_uniform_summary(res: dict) -> str:
 
 
 def _summarize_bayes_column(name: str, values: np.ndarray) -> dict[str, object]:
-    x = np.asarray(values, dtype=float)
+    x = pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(dtype=float)
     x = x[np.isfinite(x)]
     return {
         "name": name,
