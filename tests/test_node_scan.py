@@ -2,14 +2,18 @@ import numpy as np
 import dendropy
 import pandas as pd
 from hypothesis import assume, given, settings, strategies as st
+import pytest
 
 import orthoglmm.node_scan as node_scan_mod
 from orthoglmm.node_scan import (
     NodeCandidate,
     NodeScanConfig,
+    _raw_abs_score,
     _permute_candidate_matrix,
     build_node_candidates,
+    iter_gene_tree_paths,
     jax_ridge_screen_nodes,
+    normalize_species_label,
     prune_redundant_candidates,
     run_node_scan,
     run_node_scan_apply_shards,
@@ -28,6 +32,28 @@ def _tree(data: str) -> dendropy.Tree:
         suppress_leaf_node_taxa=True,
         rooting="force-rooted",
     )
+
+
+def test_node_scan_path_label_and_raw_score_helpers(tmp_path):
+    first = tmp_path / "OG1_tree.txt"
+    second = tmp_path / "OG2_tree.txt"
+    first.write_text("(A:1);", encoding="utf-8")
+    second.write_text("(B:1);", encoding="utf-8")
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{second}\n\n{first}\n", encoding="utf-8")
+
+    assert iter_gene_tree_paths(list_file=str(tree_list)) == [second, first]
+    assert iter_gene_tree_paths(glob_expr=str(tmp_path / "OG*_tree.txt")) == [
+        first,
+        second,
+    ]
+    with pytest.raises(ValueError, match="gene_tree"):
+        iter_gene_tree_paths()
+
+    assert normalize_species_label(" A_a|gene1 ") == "A_a"
+    assert normalize_species_label("single|gene1") == "single"
+    assert normalize_species_label("B_b_g12.t2") == "B_b"
+    assert _raw_abs_score(np.array([1, 0]), np.array([1, 1], dtype=bool)) == 0.0
 
 
 def test_build_node_candidates_allows_perfect_separation():
