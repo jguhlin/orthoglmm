@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -78,3 +79,124 @@ def test_parse_args_accepts_required_options(monkeypatch: pytest.MonkeyPatch) ->
     assert args.phenotype_file == "phenotypes.tsv"
     assert args.species_tree == "tree.nwk"
     assert args.phenotype_columns == ["drug_a", "drug_b"]
+
+
+def test_main_prepares_synthetic_amr_dataset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    samples = [f"S{i}" for i in range(12)]
+    tree_path = tmp_path / "core.nwk"
+    tree_path.write_text(
+        "(" + ",".join(f"{sample}:1" for sample in samples) + ");\n",
+        encoding="utf-8",
+    )
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    pd.DataFrame(
+        {
+            "samples": samples,
+            "penicillin": [0, 1] * 6,
+            "erythromycin": [1, 0] * 6,
+        }
+    ).to_csv(phenotype_path, sep="\t", index=False)
+    matrix_path = tmp_path / "gene_presence_absence.Rtab"
+    matrix_path.write_text(
+        "\n".join(
+            [
+                "\t".join(["Gene", *samples]),
+                "\t".join(["gene-A", *["1"] * 6, *["0"] * 6]),
+                "\t".join(["gene-A", *["1"] * 7, *["0"] * 5]),
+                "\t".join(["too-rare", "1", *["0"] * 11]),
+                "\t".join(["too-common", *["1"] * 12]),
+                "\t".join(["bad-values", "x", "1", "1", "1", "1", "1", *["0"] * 6]),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "prepared"
+
+    def fake_create_relatedness_matrix(tree_input, cov_output, species_output):
+        Path(cov_output).write_text("1 0\n0 1\n", encoding="utf-8")
+        Path(species_output).write_text("\n".join(samples) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        prep_amr,
+        "create_relatedness_matrix",
+        fake_create_relatedness_matrix,
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "prep_amr_data.py",
+            "--gene-matrix",
+            str(matrix_path),
+            "--phenotype-file",
+            str(phenotype_path),
+            "--species-tree",
+            str(tree_path),
+            "--phenotype-columns",
+            "penicillin",
+            "erythromycin",
+            "--output-dir",
+            str(out_dir),
+            "--min-carriers",
+            "2",
+            "--max-frequency",
+            "0.99",
+            "--branch-length",
+            "0.5",
+        ],
+    )
+
+    prep_amr.main()
+
+    manifest = pd.read_csv(out_dir / "gene_manifest.csv")
+    assert manifest["orthogroup_id"].tolist() == ["gene_A", "gene_A_1", "bad_values"]
+    assert manifest["carriers"].tolist() == [6, 7, 5]
+    assert (
+        (out_dir / "gene_trees" / "gene_A_tree.txt")
+        .read_text(encoding="utf-8")
+        .startswith("(S0:0.500000")
+    )
+    pheno = pd.read_csv(out_dir / "phenotypes.csv")
+    assert pheno["Species"].tolist() == samples
+    meta = json.loads((out_dir / "prep_meta.json").read_text(encoding="utf-8"))
+    assert meta["n_species"] == 12
+    assert meta["n_gene_trees"] == 3
+    assert meta["max_carriers"] is None
+    assert meta["phenotype_columns"] == ["penicillin", "erythromycin"]
+    assert "--- AMR prep complete ---" in capsys.readouterr().out
+
+
+def test_main_validates_required_phenotype_columns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree_path = tmp_path / "core.nwk"
+    tree_path.write_text("(A:1,B:1);\n", encoding="utf-8")
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    phenotype_path.write_text("samples\ttrait\nA\t1\nB\t0\n", encoding="utf-8")
+    matrix_path = tmp_path / "matrix.tsv"
+    matrix_path.write_text("Gene\tA\tB\ngene\t1\t0\n", encoding="utf-8")
+
+    base = [
+        "prep_amr_data.py",
+        "--gene-matrix",
+        str(matrix_path),
+        "--phenotype-file",
+        str(phenotype_path),
+        "--species-tree",
+        str(tree_path),
+    ]
+    monkeypatch.setattr("sys.argv", [*base, "--sample-column", "missing"])
+    with pytest.raises(ValueError, match="Sample column 'missing'"):
+        prep_amr.main()
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [*base, "--phenotype-columns", "missing_trait"],
+    )
+    with pytest.raises(ValueError, match="Phenotype column 'missing_trait'"):
+        prep_amr.main()
