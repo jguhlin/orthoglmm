@@ -131,6 +131,178 @@ def test_global_and_toolkit_row_helpers():
     assert row["formicidae_n"] == 4
 
 
+def test_top_ogs_and_trait_loading_edges(tmp_path):
+    mod = _load_module()
+    stats_df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG2", "OG1", "OG1", "OG3"],
+            "test_mode": ["presence_absence"] * 4,
+            "z_score": [1.0, -5.0, 2.0, 7.0],
+            "fdr": [0.03, 0.01, 0.2, 0.2],
+        }
+    )
+
+    assert mod._top_ogs(stats_df, top_n=2, fdr_threshold=0.05) == ["OG1", "OG2"]
+    assert mod._top_ogs(stats_df, top_n=2, fdr_threshold=0.001) == []
+    with pytest.raises(ValueError, match="z_score"):
+        mod._top_ogs(stats_df.drop(columns=["z_score"]), top_n=1)
+
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    pd.DataFrame(
+        {
+            "Species": [" S1 ", "S2", "S3"],
+            "Family": ["Formicidae", "Apidae", "Apidae"],
+            "Trait": [1, 0, np.nan],
+        }
+    ).to_csv(phenotype_path, sep="\t", index=False)
+    trait, meta, subset = mod._load_trait_and_meta(
+        phenotype_path,
+        phenotype_column="Trait",
+        species_column="Species",
+        clade_column="Family",
+        prep_npz=None,
+    )
+    assert trait.to_dict() == {"S1": 1, "S2": 0}
+    assert meta.index.tolist() == ["S1", "S2", "S3"]
+    assert subset is None
+
+    prep_path = tmp_path / "prep.npz"
+    np.savez(
+        prep_path,
+        species_list=np.array(["S2", "S1"], dtype=object),
+        phenotype=np.array([0.0, 1.0]),
+    )
+    prep_trait, _, prep_subset = mod._load_trait_and_meta(
+        phenotype_path,
+        phenotype_column="Trait",
+        species_column="Species",
+        clade_column="Family",
+        prep_npz=prep_path,
+    )
+    assert prep_trait.to_dict() == {"S2": 0, "S1": 1}
+    assert prep_subset == ["S2", "S1"]
+
+    with pytest.raises(ValueError, match="phenotype file missing"):
+        mod._load_trait_and_meta(
+            phenotype_path,
+            phenotype_column="missing",
+            species_column="Species",
+            clade_column="Family",
+            prep_npz=None,
+        )
+
+
+def test_classify_decision_branches():
+    mod = _load_module()
+    clades = ("Formicidae", "Apidae")
+
+    def row(**values):
+        base = {}
+        for clade in clades:
+            prefix = clade.lower() + "_"
+            base.update(
+                {
+                    prefix + "prop_trait": 0.0,
+                    prefix + "prop_control": 0.0,
+                    prefix + "presence_fold": np.nan,
+                    prefix + "copy_fold": np.nan,
+                    prefix + "presence_fisher_q": np.nan,
+                    prefix + "copy_mw_q": np.nan,
+                    prefix + "n_trait": 2,
+                    prefix + "n_control": 2,
+                    prefix + "segregating": False,
+                }
+            )
+        base.update(values)
+        return base
+
+    formicid_signal = {
+        "formicidae_prop_trait": 0.75,
+        "formicidae_prop_control": 0.25,
+        "formicidae_presence_fold": 3.0,
+        "formicidae_presence_fisher_q": 0.01,
+    }
+    apid_signal = {
+        "apidae_prop_trait": 0.75,
+        "apidae_prop_control": 0.25,
+        "apidae_presence_fold": 3.0,
+        "apidae_presence_fisher_q": 0.01,
+    }
+
+    assert (
+        mod._classify(
+            row(**formicid_signal, **apid_signal, node_significant_count=np.nan),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "UNIVERSAL_BREADTH_CANDIDATE"
+    )
+    assert (
+        mod._classify(
+            row(**formicid_signal, **apid_signal, node_significant_count=0),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "UNIVERSAL"
+    )
+    assert (
+        mod._classify(
+            row(**formicid_signal),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "CLADE_SPECIFIC_Formicidae"
+    )
+    assert (
+        mod._classify(
+            row(**formicid_signal, apidae_prop_trait=0.5),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "CLADE_BIASED_Formicidae"
+    )
+    assert (
+        mod._classify(
+            row(formicidae_prop_trait=1.0, **apid_signal),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "HYBRID"
+    )
+    assert (
+        mod._classify(
+            row(formicidae_prop_trait=1.0, apidae_prop_trait=1.0),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "BROAD_FIXED_MARKER"
+    )
+    assert (
+        mod._classify(
+            row(formicidae_prop_trait=1.0),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "CLADE_MARKER_Formicidae"
+    )
+    assert (
+        mod._classify(
+            row(node_significant_count="bad"),
+            clades,
+            alpha=0.05,
+            fixed_threshold=0.9,
+        )[0]
+        == "UNCLASSIFIED"
+    )
+
+
 def test_classify_toolkits_end_to_end_uses_global_clade_and_node_evidence(tmp_path):
     mod = _load_module()
     stats_path = tmp_path / "calibrated.csv"
@@ -232,3 +404,64 @@ def test_classify_toolkits_end_to_end_uses_global_clade_and_node_evidence(tmp_pa
     assert row["node_labels"] == "n1;n2"
     assert np.isfinite(row["formicidae_presence_fisher_q"])
     assert np.isfinite(row["apidae_copy_mw_q"])
+
+
+def test_classify_toolkits_cli_writes_plot_and_message(tmp_path, capsys):
+    mod = _load_module()
+    stats_path = tmp_path / "calibrated.csv"
+    counts_path = tmp_path / "counts.tsv"
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    out_path = tmp_path / "toolkits.csv"
+    plot_path = tmp_path / "toolkits.png"
+
+    pd.DataFrame(
+        [
+            {
+                "orthogroup_id": "OG1",
+                "test_mode": "presence_absence",
+                "z_score": 4.0,
+                "fdr": 0.01,
+            }
+        ]
+    ).to_csv(stats_path, index=False)
+    pd.DataFrame(
+        {
+            "Orthogroup": ["OG1"],
+            "S1": [2],
+            "S2": [2],
+            "S3": [0],
+            "S4": [0],
+        }
+    ).to_csv(counts_path, sep="\t", index=False)
+    pd.DataFrame(
+        {
+            "Species": ["S1", "S2", "S3", "S4"],
+            "Family": ["Formicidae"] * 4,
+            "Eusocial_binary": [1, 1, 0, 0],
+        }
+    ).to_csv(phenotype_path, sep="\t", index=False)
+
+    mod.main(
+        [
+            "--calibrated-stats",
+            str(stats_path),
+            "--count-matrix",
+            str(counts_path),
+            "--phenotype-file",
+            str(phenotype_path),
+            "--out-csv",
+            str(out_path),
+            "--clades",
+            "Formicidae",
+            "--top-n",
+            "1",
+            "--within-clade-alpha",
+            "1.0",
+            "--out-plot",
+            str(plot_path),
+        ]
+    )
+
+    assert out_path.exists()
+    assert plot_path.exists()
+    assert "Wrote 1 rows" in capsys.readouterr().out
