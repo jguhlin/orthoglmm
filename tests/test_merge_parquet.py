@@ -33,6 +33,15 @@ def test_iter_input_paths_ignores_missing_patterns(tmp_path: Path):
     assert _iter_input_paths([str(tmp_path / "missing*.parquet")]) == []
 
 
+def test_iter_input_paths_accepts_literal_files_with_glob_metacharacters(
+    tmp_path: Path,
+):
+    literal = tmp_path / "part[1].parquet"
+    _write_parquet(literal, [1])
+
+    assert _iter_input_paths([str(literal)]) == [literal]
+
+
 def test_merge_parquet_rejects_empty_inputs(tmp_path: Path):
     with pytest.raises(SystemExit, match="No Parquet inputs"):
         merge_parquet([], tmp_path / "out.parquet", None, "snappy", overwrite=False)
