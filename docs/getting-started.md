@@ -51,13 +51,13 @@ pixi run python scripts/calibrate.py \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000 \
   --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning matched \
+  --solver-null-binning hybrid \
   --solver-null-min-pool 1000 \
   --out-prefix runs/test/calibrated
 ```
-This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup predictors; matched binning calibrates OGs against representative null OGs with similar prevalence or copy-number structure.
+This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup predictors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
 
-For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated bin to avoid empirical p-value floor saturation.
+For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated presence bin to avoid empirical p-value floor saturation.
 
 The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for direct genome-wide calibration in the deterministic DAG.
 

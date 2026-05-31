@@ -333,9 +333,12 @@ Examples:
     )
     cal.add_argument(
         "--solver-null-binning",
-        choices=["auto", "global", "matched"],
-        default="matched",
-        help="Null pooling strategy (default: matched)",
+        choices=["auto", "global", "matched", "hybrid"],
+        default="hybrid",
+        help=(
+            "Null pooling strategy (default: hybrid; matched presence/absence "
+            "and global copy-number)"
+        ),
     )
     cal.add_argument(
         "--solver-null-min-pool",

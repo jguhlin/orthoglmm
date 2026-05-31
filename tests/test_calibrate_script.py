@@ -215,6 +215,9 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     )
     assert _MODULE._resolve_solver_null_scheme("iid", prep["phenotype"]) == "iid"
     assert _MODULE._resolve_solver_null_binning("auto", "liability") == "matched"
+    assert (
+        _MODULE._resolve_solver_null_binning("auto", "fixed_trait_clade") == "hybrid"
+    )
     assert _MODULE._resolve_solver_null_binning("auto", "iid") == "global"
     assert _MODULE._resolve_solver_null_binning("custom", "iid") == "custom"
     assert _MODULE._is_response_null_scheme("fixed_trait_clade")
@@ -1164,7 +1167,7 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
         "--solver-null-scheme",
         "phylo_matched",
         "--solver-null-binning",
-        "matched",
+        "hybrid",
         "--solver-null-ogs",
         "3",
         "--solver-null-perms",
@@ -1366,7 +1369,7 @@ def test_load_solver_null_pools_validates_shards(tmp_path: Path):
         }
     ).to_csv(valid, index=False)
 
-    pools = _MODULE._load_solver_null_pools([valid], "abc")
+    pools = _MODULE._load_solver_null_pools([valid], {"abc", "legacy"})
 
     assert pools["presence_absence"]["global"] == [1.0]
     assert pools["copy_number"]["b1"] == [-2.0]
@@ -1377,6 +1380,19 @@ def test_load_solver_null_pools_validates_shards(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="required columns"):
         _MODULE._load_solver_null_pools([missing], "abc")
+
+    mixed_valid = tmp_path / "mixed_valid.csv"
+    pd.DataFrame(
+        {
+            "mode": ["presence_absence", "copy_number"],
+            "bin_id": ["global", "b1"],
+            "z": [0.25, -0.25],
+            "settings_hash": ["abc", "legacy"],
+        }
+    ).to_csv(mixed_valid, index=False)
+    pools = _MODULE._load_solver_null_pools([mixed_valid], ["abc", "legacy"])
+    assert pools["presence_absence"]["global"] == [0.25]
+    assert pools["copy_number"]["b1"] == [-0.25]
 
     mismatch = tmp_path / "mismatch.csv"
     pd.DataFrame(
@@ -1418,6 +1434,7 @@ def test_solver_pool_apply_helpers_global_payload_and_columns():
         np.array([-1.0, 0.0, 1.0], dtype=float),
         args=args,
         state=state,
+        mode_name="presence_absence",
     )
 
     assert np.all(np.isfinite(p_cal))
@@ -1567,6 +1584,74 @@ def test_apply_solver_pools_to_df_global_and_matched_paths():
     assert lam == 0.7
 
 
+def test_apply_solver_pools_to_df_hybrid_uses_mode_specific_binning():
+    args = Namespace(
+        solver_null_min_pool=1,
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_perms=3,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.0,
+    )
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG1", "OG2"],
+            "test_mode": [
+                "presence_absence",
+                "presence_absence",
+                "copy_number",
+                "copy_number",
+            ],
+            "z_score": [0.2, 1.0, 0.3, 1.2],
+        }
+    )
+    state = {
+        "resolved_scheme": "fixed_trait_clade",
+        "resolved_binning": "hybrid",
+        "lam_hat": 0.2,
+        "mode_meta": {
+            "presence_absence": {
+                "OG1": {"bin": "p1"},
+                "OG2": {"bin": "p2"},
+            },
+            "copy_number": {
+                "OG1": {"bin": "c1"},
+                "OG2": {"bin": "c2"},
+            },
+        },
+        "bin_payload": {
+            "presence_absence": {"edges": [0.0, 1.0]},
+            "copy_number": {"edges": [0.0, 1.0]},
+        },
+        "selected_by_mode": {
+            "presence_absence": {"p1": ["OG1"], "p2": ["OG2"]},
+            "copy_number": {"c1": ["OG1"], "c2": ["OG2"]},
+        },
+    }
+    pools = {
+        "presence_absence": {"p1": [0.0, 0.5], "p2": [1.5]},
+        "copy_number": {"c1": [0.0, 0.4], "c2": [0.8]},
+    }
+
+    out, payload, raw, cal, lam = _MODULE._apply_solver_pools_to_df(
+        df, args, state, pools
+    )
+
+    assert out["calibration_bin"].tolist() == [
+        "presence_absence:p1",
+        "presence_absence:p2",
+        "copy_number:global",
+        "copy_number:global",
+    ]
+    assert out["calibration_null_pool_size"].tolist() == [2, 1, 3, 3]
+    assert payload["presence_absence"]["mode_null_binning"] == "matched"
+    assert payload["copy_number"]["mode_null_binning"] == "global"
+    assert payload["copy_number"]["source_bins"] == {"c1": 2, "c2": 1}
+    assert payload["copy_number"]["solver_null_ogs"] == 2
+    assert set(raw) == {"presence_absence", "copy_number"}
+    assert set(cal) == {"presence_absence", "copy_number"}
+    assert lam == 0.2
+
+
 def test_solver_settings_payload_hash_inputs_global_and_matched():
     predictor_map = {
         "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
@@ -1631,6 +1716,71 @@ def test_solver_settings_payload_hash_inputs_global_and_matched():
         global_payload["selected_predictor_fingerprint"]
         != matched_payload["selected_predictor_fingerprint"]
     )
+
+
+def test_solver_apply_expected_hashes_accepts_legacy_matched_for_hybrid():
+    predictor_map = {
+        "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
+        "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
+    }
+    args = Namespace(
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_binning="hybrid",
+        solver_null_ogs=2,
+        solver_null_perms=3,
+        solver_presence_bins=4,
+        solver_copy_bins=2,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.1,
+        clade_blocks=2,
+        seed=11,
+        rho_blend=0.5,
+        ridge_lambda=1e-4,
+        neff_threshold=15.0,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    state = {
+        "resolved_scheme": "fixed_trait_clade",
+        "resolved_binning": "hybrid",
+        "pad_length": 2,
+        "predictor_map": predictor_map,
+        "clade_blocks": [np.array([0, 1])],
+        "selected_by_mode": {
+            "presence_absence": {"p00": ["OG1"]},
+            "copy_number": {"m00_z00": ["OG2"]},
+        },
+    }
+    state["settings_payload"] = _MODULE._solver_settings_payload(
+        args=args,
+        state=state,
+        predictor_map=predictor_map,
+        clade_blocks=state["clade_blocks"],
+        resolved_scheme="fixed_trait_clade",
+        resolved_binning="hybrid",
+    )
+    state["settings_hash"] = _MODULE.hash_jsonable(state["settings_payload"])
+
+    matched_args = Namespace(**vars(args))
+    matched_args.solver_null_binning = "matched"
+    matched_state = dict(state)
+    matched_state["resolved_binning"] = "matched"
+    matched_hash = _MODULE.hash_jsonable(
+        _MODULE._solver_settings_payload(
+            args=matched_args,
+            state=matched_state,
+            predictor_map=predictor_map,
+            clade_blocks=state["clade_blocks"],
+            resolved_scheme="fixed_trait_clade",
+            resolved_binning="matched",
+        )
+    )
+
+    hashes = _MODULE._solver_apply_expected_hashes(args, state)
+
+    assert str(state["settings_hash"]) in hashes
+    assert str(matched_hash) in hashes
+    assert len(hashes) == 2
 
 
 def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(

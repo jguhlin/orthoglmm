@@ -3,7 +3,7 @@
 Calibrating solver z-scores requires matching the phylogenetic correlation structure of the trait and calibrating against the null distribution of the solver statistic itself.
 
 ## Current status
-The preferred current backend is `scripts/calibrate.py --calibration-backend solver_permutation`. It reruns the same deterministic solver under matched null inputs, pools null `z_beta` values within each test mode, and calibrates against that pooled null. `--calibration-backend parametric` does not meet that standard and should be treated as diagnostic-only.
+The preferred current backend is `scripts/calibrate.py --calibration-backend solver_permutation`. It reruns the same deterministic solver under matched null inputs and calibrates against empirical null `z_beta` values. For highly structured binary traits, the preferred `hybrid` binning calibrates presence/absence within representative bins and pools copy-number nulls globally. `--calibration-backend parametric` does not meet that standard and should be treated as diagnostic-only.
 
 For highly structured binary traits, evaluate calibration with the tail-centric policy in [Calibration QC Standards](calibration-qc-standards.md). Median `lambda_gc` is deprecated as the presence/absence pass/fail metric because ridge/PQL null shrinkage can make the null median artificially small.
 
@@ -31,7 +31,7 @@ The mid-p estimator is
 \]
 where \(B\) is the number of batches and \(M\) the batch size (i.e., total null draws per mode).
 
-With matched representative bins, the denominator is the bin-specific null pool size. A bin with 10 representatives and 1000 permutations has 10,000 null draws and an empirical p-value floor of \(1/(1+10000) \approx 10^{-4}\). For highly structured production traits, target at least 10,000 nulls per bin so tail metrics do not saturate at the empirical floor.
+With matched representative bins, the denominator is the bin-specific null pool size. A bin with 10 representatives and 1000 permutations has 10,000 null draws and an empirical p-value floor of \(1/(1+10000) \approx 10^{-4}\). For highly structured production traits, target at least 10,000 nulls per populated presence bin so tail metrics do not saturate at the empirical floor.
 
 Isotonic regression fits a monotone mapping \(f(|z|) = p\) via the pool-adjacent-violators algorithm so that calibrated \(p_j = f(|z_j|)\) respects the ordering of \(|z|\). When the pooled null is too small, the solver-permutation backend should fall back to empirical mid-p values rather than fitting an unstable isotonic curve.
 
@@ -96,20 +96,20 @@ The top-level `presence` / `copynumber` aliases keep legacy tooling working, whi
 - `phylo_matched`: auto-select `liability` for binary phenotypes and `rank_match` otherwise. With `--solver-null-binning auto`, this uses representative OG bins.
 - `liability`: latent Pagel Gaussian draw thresholded to preserve the exact binary trait prevalence.
 - `rank_match`: latent Pagel Gaussian draw whose ranks receive the observed phenotype values, preserving the exact observed value distribution.
-- `fixed_trait_clade`: keep the observed phenotype and covariates fixed, then clade-shuffle the orthogroup predictor vectors before rerunning the solver. This is the preferred current scheme for highly structured binary traits when paired with matched representative OG bins. It is deliberately an \(X_{OG}\)-permutation null rather than a simulated-\(Y\) null because liability-threshold trait simulations can miss evolutionary singularities such as eusociality.
+- `fixed_trait_clade`: keep the observed phenotype and covariates fixed, then clade-shuffle the orthogroup predictor vectors before rerunning the solver. This is the preferred current scheme for highly structured binary traits when paired with hybrid binning. It is deliberately an \(X_{OG}\)-permutation null rather than a simulated-\(Y\) null because liability-threshold trait simulations can miss evolutionary singularities such as eusociality.
 - `pagel`: Pagel-λ phenotype draws. Useful as a building block for future solver-statistic calibration, but not sufficient on its own unless the solver is rerun.
 - `iid`: baseline debugging null.
 - `clade`: block-wise nulls respecting monophyletic partitions (requires `--species-tree`, `--clade-blocks`).
 
 ## Representative OG bins
-Matched solver calibration assigns observed OGs and representative null OGs to bins before computing empirical mid-p values:
+Matched solver calibration assigns observed OGs and representative null OGs to bins before computing empirical mid-p values. Hybrid calibration uses those bins for presence/absence and pools copy-number null z-scores globally:
 
 - `presence_absence`: fixed prevalence bins, controlled by `--solver-presence-bins`.
 - `copy_number`: a mean-count by zero-fraction grid, controlled by `--solver-copy-bins`.
 
 Each non-empty bin contributes up to `--solver-reps-per-bin` representative OGs, capped by `--solver-null-ogs`. Per-row output records `calibration_bin`, `calibration_null_pool_size`, `calibration_null_scheme`, and `calibration_null_binning` so downstream QC can find global fallbacks or thin bins.
 
-For final high-structure production runs, use enough representatives and permutations to reach 10,000 nulls per populated bin. Example settings are `--solver-reps-per-bin 10 --solver-null-perms 1000` or `--solver-reps-per-bin 5 --solver-null-perms 2000`. Shallow settings are useful for smoke tests, but can make \(\lambda_{90}\) report the p-value floor rather than the biological tail.
+For final high-structure production runs, use enough representatives and permutations to reach 10,000 nulls per populated presence bin. Example settings are `--solver-null-binning hybrid --solver-reps-per-bin 10 --solver-null-perms 1000` or `--solver-null-binning hybrid --solver-reps-per-bin 5 --solver-null-perms 2000`. Shallow settings are useful for smoke tests, but can make \(\lambda_{90}\) report the p-value floor rather than the biological tail.
 
 Clade shuffles or λ-matched draws can still be useful upstream for generating null phenotypes:
 \[

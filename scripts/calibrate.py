@@ -285,6 +285,8 @@ def _resolve_solver_null_binning(binning: str, resolved_scheme: str) -> str:
     binning = str(binning).strip().lower()
     if binning != "auto":
         return binning
+    if resolved_scheme == "fixed_trait_clade":
+        return "hybrid"
     if resolved_scheme in {"liability", "rank_match"}:
         return "matched"
     return "global"
@@ -895,6 +897,37 @@ def _solver_settings_payload(
     }
 
 
+def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[str]:
+    """Return acceptable null-shard hashes for solver-null apply mode.
+
+    Hybrid calibration reuses the same representative-bin fit tasks as matched
+    calibration; only copy-number application pools those bins globally. Accept
+    legacy matched shards so users can re-apply hybrid calibration without
+    refitting already-compatible null z-scores.
+    """
+
+    hashes = {str(state["settings_hash"])}
+    if state.get("resolved_binning") != "hybrid":
+        return hashes
+
+    import copy as _copy
+
+    matched_args = _copy.copy(args)
+    matched_args.solver_null_binning = "matched"
+    matched_state = dict(state)
+    matched_state["resolved_binning"] = "matched"
+    matched_payload = _solver_settings_payload(
+        args=matched_args,
+        state=matched_state,
+        predictor_map=state["predictor_map"],
+        clade_blocks=state.get("clade_blocks"),
+        resolved_scheme=str(state["resolved_scheme"]),
+        resolved_binning="matched",
+    )
+    hashes.add(str(hash_jsonable(matched_payload)))
+    return hashes
+
+
 def _ensure_test_mode_column(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if "test_mode" not in out.columns:
@@ -1290,7 +1323,7 @@ def _solver_state(
                 "Solver-permutation calibration did not select any orthogroups"
             )
         state["selected_ogs"] = selected_ogs
-    elif resolved_binning == "matched":
+    elif resolved_binning in {"matched", "hybrid"}:
         mode_meta, bin_payload = _build_solver_bin_metadata(
             predictor_map,
             candidate_ids,
@@ -1334,6 +1367,7 @@ def _solver_state(
     )
     state["settings_payload"] = settings_payload
     state["settings_hash"] = hash_jsonable(settings_payload)
+    state["clade_blocks"] = clade_blocks
     return state
 
 
@@ -1459,6 +1493,34 @@ def _solver_null_pool_container(resolved_binning: str) -> dict:
     if resolved_binning == "global":
         return {"presence_absence": [], "copy_number": []}
     return {"presence_absence": {}, "copy_number": {}}
+
+
+def _selected_solver_og_count_for_mode(state: dict, mode_name: str) -> int:
+    if state.get("resolved_binning") == "global":
+        return int(len(state.get("selected_ogs", [])))
+    return int(
+        sum(
+            len(v)
+            for v in state.get("selected_by_mode", {})
+            .get(str(mode_name), {})
+            .values()
+        )
+    )
+
+
+def _flatten_mode_null_pool(
+    bin_pools: dict[str, dict[str, list[float]]], mode_name: str
+) -> np.ndarray:
+    return np.asarray(
+        [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
+        dtype=float,
+    )
+
+
+def _mode_uses_global_solver_pool(resolved_binning: str, mode_name: str) -> bool:
+    return resolved_binning == "global" or (
+        resolved_binning == "hybrid" and mode_name == "copy_number"
+    )
 
 
 def _collect_solver_null_pools(
@@ -1703,21 +1765,26 @@ def _read_solver_null_shard(path: Path) -> pd.DataFrame:
 
 
 def _validate_solver_null_shard(
-    shard: pd.DataFrame, path: Path, expected_hash: str
+    shard: pd.DataFrame, path: Path, expected_hash: str | set[str] | list[str]
 ) -> None:
     required = {"settings_hash", "mode", "bin_id", "z"}
     missing = sorted(required.difference(shard.columns))
     if missing:
         raise ValueError(f"Null shard lacks required columns {missing}: {path}")
+    expected_hashes = (
+        {str(expected_hash)}
+        if isinstance(expected_hash, str)
+        else {str(x) for x in expected_hash}
+    )
     hashes = {str(x) for x in shard["settings_hash"].dropna().unique()}
-    if hashes and hashes != {expected_hash}:
+    if hashes and not hashes.issubset(expected_hashes):
         raise ValueError(
-            f"Null shard settings hash mismatch for {path}: {hashes} != {expected_hash}"
+            f"Null shard settings hash mismatch for {path}: {hashes} not in {expected_hashes}"
         )
 
 
 def _load_solver_null_pools(
-    paths: list[Path], expected_hash: str
+    paths: list[Path], expected_hash: str | set[str] | list[str]
 ) -> dict[str, dict[str, list[float]]]:
     pools: dict[str, dict[str, list[float]]] = {
         "presence_absence": {},
@@ -1776,6 +1843,7 @@ def _calibrate_global_solver_pool(
     *,
     args: argparse.Namespace,
     state: dict,
+    mode_name: str,
 ) -> tuple[np.ndarray, dict, float, float]:
     lambda_gc = lambda_gc_from_z(obs_z)
     p_cal, payload = _calibrate_mode_from_pooled_null(
@@ -1789,7 +1857,9 @@ def _calibrate_global_solver_pool(
         lambda_gc=lambda_gc,
         lambda_gc_cal=lambda_gc_cal,
     )
-    payload["solver_null_ogs"] = len(state["selected_ogs"])
+    payload["solver_null_ogs"] = _selected_solver_og_count_for_mode(state, mode_name)
+    if payload["solver_null_ogs"] == 0 and state.get("resolved_binning") == "global":
+        payload["solver_null_ogs"] = len(state.get("selected_ogs", []))
     return p_cal, payload, lambda_gc, lambda_gc_cal
 
 
@@ -1913,37 +1983,42 @@ def _apply_solver_pools_to_df(
     lambda_raw_map: dict[str, float] = {}
     lambda_cal_map: dict[str, float] = {}
 
-    if state["resolved_binning"] == "global":
-        for mode_name, sub in out_df.groupby("test_mode"):
-            obs_z = sub["z_score"].to_numpy(dtype=float)
-            null_pool = np.asarray(
-                bin_pools.get(mode_name, {}).get("global", []), dtype=float
+    resolved_binning = str(state["resolved_binning"])
+    mode_meta = state.get("mode_meta", {})
+    bin_payload = state.get("bin_payload", {})
+    selected_by_mode = state.get("selected_by_mode", {})
+
+    for mode_name, sub in out_df.groupby("test_mode"):
+        obs_z = sub["z_score"].to_numpy(dtype=float)
+        if _mode_uses_global_solver_pool(resolved_binning, mode_name):
+            null_pool = (
+                np.asarray(bin_pools.get(mode_name, {}).get("global", []), dtype=float)
+                if resolved_binning == "global"
+                else _flatten_mode_null_pool(bin_pools, mode_name)
             )
             p_cal, payload, lambda_gc, lambda_gc_cal = _calibrate_global_solver_pool(
                 obs_z,
                 null_pool,
                 args=args,
                 state=state,
+                mode_name=mode_name,
             )
             out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-            out_df.loc[sub.index, "calibration_bin"] = "global"
+            out_df.loc[sub.index, "calibration_bin"] = (
+                "global" if resolved_binning == "global" else f"{mode_name}:global"
+            )
             out_df.loc[sub.index, "calibration_null_pool_size"] = int(null_pool.size)
+            payload["mode_null_binning"] = "global"
+            if resolved_binning == "hybrid":
+                payload["source_bins"] = {
+                    bin_id: int(len(vals))
+                    for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
+                }
             lambda_raw_map[mode_name] = lambda_gc
             lambda_cal_map[mode_name] = lambda_gc_cal
             mode_payload[mode_name] = payload
-        return (
-            out_df,
-            mode_payload,
-            lambda_raw_map,
-            lambda_cal_map,
-            float(state["lam_hat"]),
-        )
+            continue
 
-    mode_meta = state["mode_meta"]
-    bin_payload = state["bin_payload"]
-    selected_by_mode = state["selected_by_mode"]
-    for mode_name, sub in out_df.groupby("test_mode"):
-        obs_z = sub["z_score"].to_numpy(dtype=float)
         lambda_gc = lambda_gc_from_z(obs_z)
         lambda_raw_map[mode_name] = lambda_gc
         (
@@ -1977,6 +2052,7 @@ def _apply_solver_pools_to_df(
             lambda_gc=lambda_gc,
             lambda_gc_cal=lambda_gc_cal,
         )
+        payload["mode_null_binning"] = "matched"
         lambda_cal_map[mode_name] = lambda_gc_cal
         mode_payload[mode_name] = payload
     return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(state["lam_hat"])
@@ -2236,7 +2312,7 @@ def _solver_permutation_calibration(
             mode_payload[mode_name] = payload
         return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(lam_hat)
 
-    if resolved_binning != "matched":
+    if resolved_binning not in {"matched", "hybrid"}:
         raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
 
     mode_meta, bin_payload = _build_solver_bin_metadata(
@@ -2271,7 +2347,7 @@ def _solver_permutation_calibration(
         len(ogs) for by_bin in selected_by_mode.values() for ogs in by_bin.values()
     )
     print(
-        f"[calibrate] solver_permutation matched loop: "
+        f"[calibrate] solver_permutation {resolved_binning} loop: "
         f"{sum(len(ogs) for by_bin in selected_by_mode.values() for ogs in by_bin.values())} representative mode-OGs "
         f"x {null_phenotypes.shape[0]} null phenotypes = {_solves_total} solves",
         flush=True,
@@ -2280,120 +2356,45 @@ def _solver_permutation_calibration(
         "predictor_map": predictor_map,
         "null_phenotypes": null_phenotypes,
         "null_response_permutation_indices": null_response_permutation_indices,
-        "resolved_binning": "matched",
+        "resolved_binning": resolved_binning,
         "selected_by_mode": selected_by_mode,
     }
     bin_pools, solve_errors_by_mode = _collect_solver_null_pools(
         tasks=_iter_solver_null_tasks(task_state),
-        resolved_binning="matched",
+        resolved_binning=resolved_binning,
         solve_task=lambda task: _solve_z(
             task["response"], task["family"], task["null_pheno"]
         ),
         total_tasks=_solves_total,
         progress_started_at=_t_start,
-        failure_message="Solver-permutation matched-bin null solve failed",
+        failure_message=f"Solver-permutation {resolved_binning}-bin null solve failed",
     )
 
-    for mode_name, sub in out_df.groupby("test_mode"):
-        obs_z = sub["z_score"].to_numpy(dtype=float)
-        lambda_gc = lambda_gc_from_z(obs_z)
-        lambda_raw_map[mode_name] = lambda_gc
-        p_cal = np.full(obs_z.shape, np.nan, dtype=float)
-        row_bins: list[str] = []
-        row_pool_sizes: list[int] = []
-        fallback_count = 0
-        unavailable_count = 0
-        global_pool = np.asarray(
-            [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
-            dtype=float,
-        )
-        for pos, (idx, row) in enumerate(sub.iterrows()):
-            og_id = str(row["orthogroup_id"])
-            bin_id = mode_meta.get(mode_name, {}).get(og_id, {}).get("bin")
-            if bin_id is None:
-                row_bins.append("unavailable")
-                row_pool_sizes.append(0)
-                unavailable_count += 1
-                continue
-            bin_pool = np.asarray(
-                bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float
-            )
-            if bin_pool.size >= args.solver_null_min_pool:
-                pool = bin_pool
-                row_bins.append(f"{mode_name}:{bin_id}")
-            elif global_pool.size >= args.solver_null_min_pool:
-                pool = global_pool
-                row_bins.append(f"{mode_name}:{bin_id}:global_fallback")
-                fallback_count += 1
-            else:
-                row_bins.append(f"{mode_name}:{bin_id}:unavailable")
-                row_pool_sizes.append(int(bin_pool.size))
-                unavailable_count += 1
-                continue
-            row_pool_sizes.append(int(pool.size))
-            p_cal[pos] = _mid_p_from_abs(float(row["z_score"]), pool)
-
-        payload = {
-            "mode": "solver_permutation_binned_empirical",
-            "z_input": "abs_z_score",
-            "null_pool_size": int(global_pool.size),
-            "z": [],
-            "p": [],
-            "solver_null_scheme": args.solver_null_scheme,
-            "solver_null_scheme_resolved": resolved_scheme,
-            "solver_null_binning": resolved_binning,
-            "solver_null_ogs": int(
-                sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())
-            ),
-            "solver_null_perms": int(null_phenotypes.shape[0]),
-            "solver_null_error_count": int(
-                sum(
-                    count
-                    for key, count in solve_errors_by_mode.items()
-                    if key.startswith(f"{mode_name}:")
-                )
-            ),
-            "solver_null_errors_by_mode": {
-                key: count
+    apply_state = {
+        "resolved_scheme": resolved_scheme,
+        "resolved_binning": resolved_binning,
+        "lam_hat": float(lam_hat),
+        "mode_meta": mode_meta,
+        "bin_payload": bin_payload,
+        "selected_by_mode": selected_by_mode,
+    }
+    out_df, mode_payload, lambda_raw_map, lambda_cal_map, lam_out = (
+        _apply_solver_pools_to_df(df, args, apply_state, bin_pools)
+    )
+    for mode_name, payload in mode_payload.items():
+        payload["solver_null_error_count"] = int(
+            sum(
+                count
                 for key, count in solve_errors_by_mode.items()
                 if key.startswith(f"{mode_name}:")
-            },
-            "solver_reps_per_bin": args.solver_reps_per_bin,
-            "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
-            "bin_edges": bin_payload.get(mode_name, {}),
-            "bins": {
-                bin_id: {
-                    "representative_ogs": selected_by_mode.get(mode_name, {}).get(
-                        bin_id, []
-                    ),
-                    "null_pool_size": int(len(vals)),
-                }
-                for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
-            },
-            "global_fallback_rows": int(fallback_count),
-            "unavailable_rows": int(unavailable_count),
-            "min_p_resolution": float(
-                1.0
-                / (
-                    1.0
-                    + max(
-                        [len(vals) for vals in bin_pools.get(mode_name, {}).values()]
-                        or [0]
-                    )
-                )
-            ),
+            )
+        )
+        payload["solver_null_errors_by_mode"] = {
+            key: count
+            for key, count in solve_errors_by_mode.items()
+            if key.startswith(f"{mode_name}:")
         }
-        out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-        out_df.loc[sub.index, "calibration_bin"] = row_bins
-        out_df.loc[sub.index, "calibration_null_pool_size"] = row_pool_sizes
-        lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
-        payload["lambda_gc"] = lambda_gc
-        payload["lambda_gc_raw"] = lambda_gc
-        payload["lambda_gc_calibrated"] = lambda_gc_cal
-        lambda_cal_map[mode_name] = lambda_gc_cal
-        mode_payload[mode_name] = payload
-
-    return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(lam_hat)
+    return out_df, mode_payload, lambda_raw_map, lambda_cal_map, lam_out
 
 
 def _parametric_calibration(
@@ -2592,7 +2593,9 @@ def main(args: argparse.Namespace) -> None:
         if args.solver_null_task == "apply":
             state = _solver_state(df, prep, args, include_nulls=False)
             inputs = _expand_paths(args.solver_null_input or [])
-            bin_pools = _load_solver_null_pools(inputs, str(state["settings_hash"]))
+            bin_pools = _load_solver_null_pools(
+                inputs, _solver_apply_expected_hashes(args, state)
+            )
             df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
                 _apply_solver_pools_to_df(df, args, state, bin_pools)
             )
@@ -2755,9 +2758,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--solver-null-binning",
-        choices=["auto", "global", "matched"],
+        choices=["auto", "global", "matched", "hybrid"],
         default="auto",
-        help="Pool solver nulls globally or by representative OG bins; auto uses matched for phylogenetic null schemes",
+        help=(
+            "Pool solver nulls globally, by representative OG bins, or hybrid "
+            "(matched presence/absence, global copy-number); auto uses hybrid "
+            "for fixed_trait_clade, matched for phylo_matched, and global otherwise"
+        ),
     )
     p.add_argument(
         "--solver-null-min-pool",

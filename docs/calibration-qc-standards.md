@@ -130,13 +130,13 @@ For highly structured binary traits, prefer:
 python scripts/calibrate.py \
   --calibration-backend solver_permutation \
   --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning matched \
+  --solver-null-binning hybrid \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000 \
   --solver-null-min-pool 1000
 ```
 
-This gives 10,000 nulls per populated representative bin. With matched bins, the effective `solver_null_ogs` is the number of selected representatives across bins and modes; set it high enough that `--solver-reps-per-bin` can be satisfied in each non-empty bin.
+This gives 10,000 nulls per populated representative presence bin. Hybrid binning keeps presence/absence matched by prevalence and pools copy-number null z-scores globally. The effective `solver_null_ogs` is the number of selected representatives across bins and modes; set it high enough that `--solver-reps-per-bin` can be satisfied in each non-empty bin.
 
 For exploratory runs or compute-constrained diagnostics, 500 nulls per bin is acceptable, but repeated \(\lambda_{90}\) values near 3.53 usually indicate finite-null resolution saturation:
 

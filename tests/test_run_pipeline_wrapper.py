@@ -100,6 +100,7 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
 
     validate_pipeline_args(args, parser)
     assert args.solver_null_scheme == "fixed_trait_clade"
+    assert args.solver_null_binning == "hybrid"
     assert args.phenotype_columns == ["TraitA", "TraitB"]
     assert args.covariate_columns == ["GC", "BUSCO"]
     assert args.count_matrix == "counts.tsv"

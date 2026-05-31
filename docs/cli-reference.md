@@ -25,7 +25,7 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--solver-null-ogs` | OGs for null pool (default: 400). |
 | `--solver-null-perms` | Permutations per OG (default: 200). |
 | `--solver-null-scheme` | Null scheme. The one-command default is `fixed_trait_clade`; other options include `phylo_matched`, `iid`, `clade`, `liability`, and `rank_match`. |
-| `--solver-null-binning` | `matched` by default in the one-command pipeline. |
+| `--solver-null-binning` | `hybrid` by default in the one-command pipeline: matched bins for presence/absence and global pooling for copy-number. |
 | `--top-n` | Top candidates to report (default: 2000). |
 | `--seed` | Random seed (default: 42). |
 
@@ -64,7 +64,7 @@ Key options:
 | `--solver-null-task` | `full` runs end-to-end; `fit` writes null z shards; `apply` loads precomputed null z shards and emits calibrated outputs. |
 | `--solver-null-chunk-index`, `--solver-null-n-chunks` | Deterministically split null solver tasks for SLURM arrays when using `--solver-null-task fit`. |
 | `--solver-null-output`, `--solver-null-input` | Null z shard output/input. Use `.parquet` when PyArrow is available or `.csv` for a dependency-light path. |
-| `--solver-null-binning` | `auto`, `global`, or `matched`; matched bins calibrate OGs against representative null OGs with similar prevalence/count structure. |
+| `--solver-null-binning` | `auto`, `global`, `matched`, or `hybrid`; hybrid uses matched representative bins for presence/absence and global pooling for copy-number. |
 | `--solver-presence-bins`, `--solver-copy-bins`, `--solver-reps-per-bin` | Controls representative OG bins for matched solver calibration. |
 | `--solver-null-min-pool` | Minimum null z count required for bin-specific empirical calibration or legacy global isotonic fitting. |
 | `--auto-rho` | Auto-tune rho to match solver (reads from `--solver-meta` or recomputes from prep). |
@@ -72,9 +72,9 @@ Key options:
 | `--out-prefix` | Prefix for genome-wide/top/calibrator outputs. |
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
 
-This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus mode-matched null reruns. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
+This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus `fixed_trait_clade` / `hybrid` null reruns for highly structured binary traits. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
 
-For whole-genome transitions, target about 10,000 nulls per populated matched bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
+For whole-genome transitions, target about 10,000 nulls per populated presence bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
 
 ## `orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.

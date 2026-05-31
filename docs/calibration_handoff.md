@@ -7,7 +7,7 @@ inference unit is an orthogroup and each orthogroup contributes one or more
 association tests.
 
 !!! note "Final standard"
-    This handoff is retained for statistical-review context. The locked production standard is summarized in [Calibration QC Standards](calibration-qc-standards.md) and [Publication Methods Notes](publication-methods.md): `solver_permutation` calibration with `fixed_trait_clade` for highly structured binary traits, matched per-mode representative bins, and about 10,000 nulls per populated bin for final high-structure production runs.
+    This handoff is retained for statistical-review context. The locked production standard is summarized in [Calibration QC Standards](calibration-qc-standards.md) and [Publication Methods Notes](publication-methods.md): `solver_permutation` calibration with `fixed_trait_clade` for highly structured binary traits, hybrid binning, and about 10,000 nulls per populated presence bin for final high-structure production runs.
 
 ## Short Summary
 
@@ -312,7 +312,7 @@ python scripts/calibrate.py \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000 \
   --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning matched \
+  --solver-null-binning hybrid \
   --solver-null-min-pool 1000 \
   --species-tree species_tree.nwk \
   --count-matrix gene_counts.tsv \
@@ -588,11 +588,12 @@ For new production runs:
 2. Pass `--auto-rho` and `--solver-meta` so calibration uses the screening
    solver's rho.
 3. For highly structured binary traits, prefer
-   `--solver-null-scheme fixed_trait_clade --solver-null-binning matched`.
+   `--solver-null-scheme fixed_trait_clade --solver-null-binning hybrid`.
    This keeps the observed phenotype fixed and clade-shuffles orthogroup
-   predictors before rerunning the solver.
+   predictors before rerunning the solver, then applies matched presence
+   calibration and global copy-number calibration.
 4. For final high-structure production, target about 10,000 nulls per populated
-   bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`.
+   presence bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`.
    A small example such as `100 OGs * 25 perms` is operationally useful but can
    saturate tail metrics at the empirical p-value floor.
 5. Use liability-threshold or rank-matched phenotype nulls as diagnostics when
@@ -650,9 +651,9 @@ The strongest practical design is:
 ## Current Best Defensible Statement
 
 The most defensible current OrthoGLMM calibration is solver-permutation
-calibration: rerun the same deterministic solver under matched null inputs,
-pool null solver statistics separately by test mode, and calibrate observed
-statistics against that empirical solver-null distribution. For structured
+calibration: rerun the same deterministic solver under empirical null inputs
+and calibrate observed statistics against the mode-aware solver-null
+distribution. For structured
 binary traits, median lambda is descriptive only because the null-shrinkage
 paradox can distort the median ratio; KS D, lambda90, QQ morphology, empirical
 p-value floor occupancy, and copy-number lambdaGC drive production QC. Legacy
