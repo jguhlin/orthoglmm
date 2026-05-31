@@ -181,3 +181,57 @@ def test_main_handles_missing_and_empty_work(
     args.start_chunk = 1
     amr.main(args)
     assert "No chunks processed" in capsys.readouterr().out
+
+
+def test_main_skips_existing_chunks_and_respects_max_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    tree_dir = tmp_path / "trees"
+    tree_dir.mkdir()
+    for name in ("OG1_tree.txt", "OG2_tree.txt", "OG3_tree.txt"):
+        (tree_dir / name).write_text("(A:1,B:1);", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    chunk_dir = out_dir / "chunks"
+    chunk_dir.mkdir(parents=True)
+    existing = chunk_dir / "chunk_0000.csv"
+    pd.DataFrame({"orthogroup_id": ["OG_PREV"], "chunk_id": [0]}).to_csv(
+        existing, index=False
+    )
+    calls = []
+
+    monkeypatch.setattr(amr, "load_prep", lambda path: {"loaded_from": str(path)})
+
+    def fake_run_chunk(chunk_id, chunk_paths, prep, args):
+        calls.append((chunk_id, [p.name for p in chunk_paths]))
+        return pd.DataFrame(
+            {
+                "orthogroup_id": [f"OG_NEW_{chunk_id}"],
+                "chunk_id": [chunk_id],
+            }
+        )
+
+    monkeypatch.setattr(amr, "run_chunk", fake_run_chunk)
+
+    args = argparse.Namespace(
+        prep_npz=str(tmp_path / "prep.npz"),
+        gene_tree_dir=str(tree_dir),
+        output_dir=str(out_dir),
+        chunk_size=1,
+        start_chunk=0,
+        max_chunks=2,
+        ridge_lambda=0.25,
+        neff_threshold=15.0,
+        rho_blend=0.0,
+        pad_length=0,
+        overwrite=False,
+        summary_name="genome_wide_stats.csv",
+    )
+
+    amr.main(args)
+
+    assert calls == [(1, ["OG2_tree.txt"])]
+    combined = pd.read_csv(out_dir / "genome_wide_stats.csv")
+    assert combined["orthogroup_id"].tolist() == ["OG_PREV", "OG_NEW_1"]
+    assert "[chunk 0] skipping" in capsys.readouterr().out
