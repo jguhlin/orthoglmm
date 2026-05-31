@@ -30,6 +30,7 @@ from orthoglmm.print_top_candidates import (
 )
 from orthoglmm.scan_fingerprints import load, main as scan_fingerprints_main
 from orthoglmm.scan_fingerprints import scan_fingerprints
+from scripts import prepare_data
 from scripts.merge_parquet import _iter_input_paths, merge_parquet
 from scripts.prepare_data import build_parser as build_prepare_parser
 from scripts.prepare_data import main as prepare_data_main
@@ -480,3 +481,72 @@ def test_prepare_data_main_writes_npz_meta_and_provenance(tmp_path: Path):
     assert meta["phenotype_column"] == "Trait"
     assert meta["covariate_columns"] == ["GC"]
     assert provenance["extra"]["stage"] == "prepare_data"
+
+
+@pytest.mark.parametrize("pc_k,fail_eigh", [(0, False), (1, True)])
+def test_prepare_data_main_omits_pc_covariates_when_disabled_or_eigh_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pc_k: int,
+    fail_eigh: bool,
+):
+    species = tmp_path / "species.txt"
+    species.write_text("A\nB\n")
+    cov = tmp_path / "cov.txt"
+    cov.write_text("1 0\n0 1\n")
+    phenotype = tmp_path / "traits.tsv"
+    phenotype.write_text("Species\tTrait\nA\t0\nB\t1\n")
+    out_prefix = tmp_path / f"prep_pc_{pc_k}_{fail_eigh}"
+
+    def fake_prepare_trait_inputs(*args, **kwargs):
+        return {
+            "species_list": ["A", "B"],
+            "phylo_cov": np.eye(2),
+            "phenotype": np.array([0.0, 1.0]),
+            "busco": None,
+            "covariates": None,
+            "bridge_weights": np.ones(2),
+            "covariate_names": [],
+        }
+
+    class MinimalLambdaResult:
+        success = False
+
+    monkeypatch.setattr(prepare_data, "prepare_trait_inputs", fake_prepare_trait_inputs)
+    monkeypatch.setattr(
+        prepare_data,
+        "estimate_pagels_lambda",
+        lambda phenotype, phylo_cov: (0.0, MinimalLambdaResult()),
+    )
+    monkeypatch.setattr(prepare_data, "calculate_neff_from_cov", lambda cov: 2.0)
+    if fail_eigh:
+        monkeypatch.setattr(
+            prepare_data.np.linalg,
+            "eigh",
+            lambda cov: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+
+    args = build_prepare_parser().parse_args(
+        [
+            "--species-list",
+            str(species),
+            "--cov-matrix",
+            str(cov),
+            "--phenotype-file",
+            str(phenotype),
+            "--phenotype-column",
+            "Trait",
+            "--pc-k",
+            str(pc_k),
+            "--out-prefix",
+            str(out_prefix),
+        ]
+    )
+
+    prepare_data.main(args)
+
+    bundle = np.load(str(out_prefix) + ".npz")
+    meta = json.loads((tmp_path / f"prep_pc_{pc_k}_{fail_eigh}_meta.json").read_text())
+    assert bundle["pc_covariates"].shape == (2, 0)
+    assert meta["lambda_opt"] is None
+    assert meta["lambda_success"] is False
