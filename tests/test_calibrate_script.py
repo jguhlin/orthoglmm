@@ -132,6 +132,168 @@ def test_parametric_null_plan_and_stats_edge_paths():
         )
 
 
+def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
+    prep_path = tmp_path / "prep.npz"
+    np.savez(
+        prep_path,
+        species_list=np.array(["A", "B", "C"], dtype=object),
+        phenotype=np.array([1.0, 0.0, 1.0]),
+        phylo_cov=np.eye(3),
+        covariates=np.empty((3, 0)),
+        busco=np.array([]),
+        pc_covariates=np.ones((3, 1)),
+        n_eff=np.array([2.0]),
+    )
+    prep = _MODULE._load_prep_bundle(str(prep_path))
+
+    assert prep["species_list"] == ["A", "B", "C"]
+    assert prep["covariates"] is None
+    assert prep["busco"] is None
+    assert prep["n_eff"] == 2.0
+    assert _MODULE._use_pc_fallback(prep, neff_threshold=3.0)
+    assert not _MODULE._use_pc_fallback(prep, neff_threshold=1.0)
+
+    assert (
+        _MODULE._resolve_solver_null_scheme("phylo_matched", np.array([0.0, 1.0, 1.0]))
+        == "liability"
+    )
+    assert (
+        _MODULE._resolve_solver_null_scheme("phylo_matched", np.array([0.1, 0.3, 0.9]))
+        == "rank_match"
+    )
+    assert _MODULE._resolve_solver_null_scheme("iid", prep["phenotype"]) == "iid"
+    assert _MODULE._resolve_solver_null_binning("auto", "liability") == "matched"
+    assert _MODULE._resolve_solver_null_binning("auto", "iid") == "global"
+    assert _MODULE._resolve_solver_null_binning("custom", "iid") == "custom"
+    assert _MODULE._is_response_null_scheme("fixed_trait_clade")
+    assert not _MODULE._is_response_null_scheme("iid")
+
+    rng = np.random.default_rng(1)
+    assert _MODULE._generate_solver_null_batch(
+        prep=prep,
+        resolved_scheme="iid",
+        n_null=0,
+        lam_hat=0.0,
+        clade_blocks=None,
+        rng=rng,
+    ).shape == (0, 3)
+    iid = _MODULE._generate_solver_null_batch(
+        prep=prep,
+        resolved_scheme="iid",
+        n_null=2,
+        lam_hat=0.0,
+        clade_blocks=None,
+        rng=np.random.default_rng(2),
+    )
+    assert iid.shape == (2, 3)
+    assert sorted(iid[0].tolist()) == sorted(prep["phenotype"].tolist())
+    with pytest.raises(ValueError, match="solver null scheme"):
+        _MODULE._generate_solver_null_batch(
+            prep=prep,
+            resolved_scheme="bad",
+            n_null=1,
+            lam_hat=0.0,
+            clade_blocks=None,
+            rng=np.random.default_rng(3),
+        )
+    with pytest.raises(ValueError, match="species-tree"):
+        _MODULE._generate_solver_null_batch(
+            prep=prep,
+            resolved_scheme="clade",
+            n_null=1,
+            lam_hat=0.0,
+            clade_blocks=None,
+            rng=np.random.default_rng(4),
+        )
+
+    empty_idx = _MODULE._generate_solver_response_permutation_indices(
+        n_species=3,
+        resolved_scheme="fixed_trait_clade",
+        n_null=0,
+        clade_blocks=[np.array([0, 1]), np.array([2])],
+        rng=np.random.default_rng(5),
+    )
+    assert empty_idx.shape == (0, 3)
+    idx = _MODULE._generate_solver_response_permutation_indices(
+        n_species=3,
+        resolved_scheme="fixed_trait_clade",
+        n_null=2,
+        clade_blocks=[np.array([0, 1]), np.array([2])],
+        rng=np.random.default_rng(6),
+    )
+    assert idx.shape == (2, 3)
+    assert np.all(idx[:, 2] == 2)
+    assert (
+        _MODULE._generate_solver_response_permutation_indices(
+            n_species=3,
+            resolved_scheme="iid",
+            n_null=2,
+            clade_blocks=None,
+            rng=np.random.default_rng(7),
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="fixed_trait_clade"):
+        _MODULE._generate_solver_response_permutation_indices(
+            n_species=3,
+            resolved_scheme="fixed_trait_clade",
+            n_null=1,
+            clade_blocks=None,
+            rng=np.random.default_rng(8),
+        )
+
+    assert _MODULE._presence_bin_id(-0.5, 4) == "p00"
+    assert _MODULE._presence_bin_id(2.0, 4) == "p03"
+    assert _MODULE._quantile_edges([np.nan, np.inf], 3) == [0.0, 1.0]
+    assert _MODULE._edge_bin(np.nan, [0.0, 1.0]) == 0
+
+    mode_meta, _ = _MODULE._build_solver_bin_metadata(
+        {
+            "OG1": (np.array([1, 0, 1]), np.array([2.0, 0.0, 1.0])),
+            "OG2": (np.array([1, 1, 1]), np.array([1.0, 1.0, 1.0])),
+        },
+        {"OG1", "OG2"},
+        presence_bins=2,
+        copy_bins=2,
+    )
+    _MODULE._attach_solver_raw_p_metadata(
+        mode_meta,
+        pd.DataFrame(
+            {
+                "orthogroup_id": ["OG1", "OG1", "OG2"],
+                "test_mode": ["presence", "copy_number", "other"],
+                "wald_p": [0.2, 0.05, np.nan],
+            }
+        ),
+    )
+    assert mode_meta["presence_absence"]["OG1"]["observed_raw_p"] == 0.2
+    assert mode_meta["copy_number"]["OG1"]["observed_raw_p"] == 0.05
+
+    reps = _MODULE._select_representatives_by_bin(
+        {
+            "OG1": {"bin": "a", "valid_representative": True, "observed_raw_p": 0.9},
+            "OG2": {"bin": "a", "valid_representative": True, "observed_raw_p": 0.01},
+            "OG3": {"bin": "b", "valid_representative": False, "observed_raw_p": 0.9},
+        },
+        n_select=0,
+        reps_per_bin=2,
+        seed=1,
+        min_raw_p=0.5,
+    )
+    assert reps == {"a": ["OG1", "OG2"]}
+
+    fingerprint = _MODULE._selected_predictor_fingerprint(
+        {"OG1": (np.array([1.0, 0.0]), np.array([2.0, 0.0]))},
+        ["OG1", "MISSING", "OG1"],
+    )
+    assert isinstance(fingerprint, str)
+    assert len(fingerprint) > 0
+    assert _MODULE._clade_blocks_payload([np.array([1, 2]), np.array([3])]) == [
+        [1, 2],
+        [3],
+    ]
+
+
 def test_path_expansion_and_solver_null_chunk_helpers(tmp_path: Path):
     first = tmp_path / "a.csv"
     second = tmp_path / "b.csv"
