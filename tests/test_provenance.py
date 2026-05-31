@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 from orthoglmm import provenance
@@ -87,6 +88,21 @@ def test_git_state_clean_tree_does_not_write_diff(tmp_path: Path, monkeypatch):
     assert state["dirty"] is False
     assert "dirty_diff_path" not in state
     assert not diff_path.exists()
+
+
+def test_git_helper_returns_none_for_subprocess_failures(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, "", "fatal"),
+    )
+    assert provenance._git(["status", "--short"], tmp_path) is None
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=30)
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    assert provenance._git(["status", "--short"], tmp_path) is None
 
 
 def test_build_provenance_uses_helpers_for_hashes_and_extra(
