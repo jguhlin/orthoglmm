@@ -7,11 +7,13 @@ from orthoglmm.pipeline_io import (
     compute_bridge_weights,
     load_busco_vector,
     load_data,
+    load_prep_bundle,
     normalize_completeness_vector,
     phenotype_to_binary_or_nan,
     prepare_trait_inputs,
     read_species_list,
     standardize_optional_vector,
+    validate_prep_bundle,
 )
 
 
@@ -247,6 +249,35 @@ def test_load_data_busco_file_and_no_drop_paths(tmp_path, monkeypatch):
     assert cov.shape == (1, 1)
     np.testing.assert_array_equal(y, [1])
     np.testing.assert_allclose(busco, [0.0])
+
+
+def test_load_prep_bundle_normalizes_partial_and_invalid_values(tmp_path):
+    prep_path = tmp_path / "prep_partial.npz"
+    np.savez(
+        prep_path,
+        phylo_cov=np.eye(2),
+        phenotype=np.array([1.0, 0.0]),
+        covariates=np.empty((2, 0)),
+        bridge_weights=np.array([]),
+        n_eff=np.array(["not-a-number"], dtype=object),
+    )
+
+    prep = load_prep_bundle(prep_path)
+
+    assert "species_list" not in prep
+    assert prep["covariates"] is None
+    assert prep["bridge_weights"] is None
+    assert np.isnan(prep["n_eff"])
+
+    with pytest.raises(KeyError):
+        validate_prep_bundle(prep)
+
+    prep["species_list"] = ["A", "B"]
+    validate_prep_bundle(prep)
+
+    prep["phenotype"] = np.array([1.0])
+    with pytest.raises(ValueError, match="Mismatch between phenotype length"):
+        validate_prep_bundle(prep)
 
 
 def test_prepare_trait_inputs_with_covariates_and_bridge_fallback(

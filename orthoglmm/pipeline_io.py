@@ -112,7 +112,9 @@ def _optional_empty_array_to_none(value):
 def _coerce_optional_float(value) -> float:
     if isinstance(value, np.ndarray):
         arr = np.asarray(value).reshape(-1)
-        return float(arr[0]) if arr.size else float("nan")
+        if not arr.size:
+            return float("nan")
+        value = arr[0]
     try:
         out = float(value)
     except (TypeError, ValueError):
