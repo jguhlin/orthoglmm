@@ -159,6 +159,189 @@ def test_mapping_genus_and_tree_helper_edges(tmp_path: Path) -> None:
         tools._ensure_unique_tree_labels(["A", "A"], "dupes")
 
 
+def test_cmd_prep_tree_aliases_prunes_grafts_and_reports_json(
+    tmp_path: Path, capsys
+) -> None:
+    species_list = tmp_path / "species.txt"
+    species_list.write_text(
+        "\n".join(
+            [
+                "Canis_lupus",
+                "Canis_latrans",
+                "Felis_catus",
+                "Felis_silvestris",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tree_path = tmp_path / "input.nwk"
+    tree_path.write_text(
+        "(Canis_lupus_old:1,Canis_latrans:1,Felis_catus:1,Extra_species:1);",
+        encoding="utf-8",
+    )
+    alias_map = tmp_path / "aliases.csv"
+    alias_map.write_text(
+        "alias,canonical\nCanis_lupus_old,Canis_lupus\n",
+        encoding="utf-8",
+    )
+    out_tree = tmp_path / "prepared.nwk"
+    out_species = tmp_path / "prepared_species.txt"
+    report = tmp_path / "prepared_report.json"
+
+    tools.cmd_prep_tree(
+        argparse.Namespace(
+            species_list=str(species_list),
+            tree=str(tree_path),
+            out_tree=str(out_tree),
+            out_species_list=str(out_species),
+            alias_map=str(alias_map),
+            alias_cols=None,
+            alias_casefold=False,
+            genus_map=None,
+            genus_cols=None,
+            genus_casefold=False,
+            genus_sep="_",
+            prune_extras=True,
+            graft_missing=True,
+            graft_branch_length=0.25,
+            donor_policy="first",
+            species_order="input",
+            report=str(report),
+            require_complete=True,
+        )
+    )
+
+    assert out_species.read_text(encoding="utf-8").splitlines() == [
+        "Canis_lupus",
+        "Canis_latrans",
+        "Felis_catus",
+        "Felis_silvestris",
+    ]
+    prepared_tree = dendropy.Tree.get(
+        path=str(out_tree), schema="newick", preserve_underscores=True
+    )
+    assert tools._tree_leaf_labels(prepared_tree) == [
+        "Canis_lupus",
+        "Canis_latrans",
+        "Felis_catus",
+        "Felis_silvestris",
+    ]
+
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["summary"] == {
+        "n_species_input": 4,
+        "n_species_output": 4,
+        "n_pruned": 1,
+        "n_grafted": 1,
+        "n_dropped": 0,
+    }
+    assert [row["canonical_name"] for row in payload["pruned_tips"]] == [
+        "Extra_species"
+    ]
+    species_actions = {
+        row["canonical_name"]: row["action"] for row in payload["species"]
+    }
+    assert species_actions["Felis_silvestris"] == "grafted"
+    assert "Wrote tree" in capsys.readouterr().out
+
+
+def test_cmd_prep_tree_validates_empty_and_duplicate_species(
+    tmp_path: Path,
+) -> None:
+    empty_species = tmp_path / "empty.txt"
+    empty_species.write_text("\n", encoding="utf-8")
+    alias_map = tmp_path / "aliases.csv"
+    alias_map.write_text("alias,canonical\nA_old,A\n", encoding="utf-8")
+    base_args = {
+        "species_list": str(empty_species),
+        "tree": str(tmp_path / "unused.nwk"),
+        "out_tree": str(tmp_path / "out.nwk"),
+        "out_species_list": str(tmp_path / "species_out.txt"),
+        "alias_map": str(alias_map),
+        "alias_cols": None,
+        "alias_casefold": False,
+        "genus_map": None,
+        "genus_cols": None,
+        "genus_casefold": False,
+        "genus_sep": "_",
+        "prune_extras": True,
+        "graft_missing": False,
+        "graft_branch_length": None,
+        "donor_policy": "first",
+        "species_order": "input",
+        "report": None,
+        "require_complete": False,
+    }
+
+    with pytest.raises(SystemExit, match="Species list is empty"):
+        tools.cmd_prep_tree(argparse.Namespace(**base_args))
+
+    duplicate_species = tmp_path / "duplicate.txt"
+    duplicate_species.write_text("A_old\nA\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="duplicates after aliasing"):
+        tools.cmd_prep_tree(
+            argparse.Namespace(**{**base_args, "species_list": str(duplicate_species)})
+        )
+
+
+def test_cmd_tree_batch_rename_renames_prunes_reports_and_protects_outputs(
+    tmp_path: Path, capsys
+) -> None:
+    trees_dir = tmp_path / "trees"
+    trees_dir.mkdir()
+    first_tree = trees_dir / "first.nwk"
+    first_tree.write_text("(A_old:1,B_old:1,C:1);", encoding="utf-8")
+    second_tree = trees_dir / "second.nwk"
+    second_tree.write_text("(A_old:1,C:1);", encoding="utf-8")
+    alias_map = tmp_path / "aliases.csv"
+    alias_map.write_text("alias,canonical\nA_old,A\nB_old,B\n", encoding="utf-8")
+    species_list = tmp_path / "keep.txt"
+    species_list.write_text("A\nB\n", encoding="utf-8")
+    out_dir = tmp_path / "renamed"
+    report = tmp_path / "batch_report.csv"
+
+    args = argparse.Namespace(
+        alias_map=str(alias_map),
+        alias_cols=None,
+        alias_casefold=False,
+        species_list=str(species_list),
+        out_dir=str(out_dir),
+        tree_glob=str(trees_dir / "*.nwk"),
+        tree_list=None,
+        suffix=".clean",
+        overwrite=False,
+        report=str(report),
+    )
+    tools.cmd_tree_batch_rename(args)
+
+    first_out = out_dir / "first.clean.nwk"
+    second_out = out_dir / "second.clean.nwk"
+    assert first_out.exists()
+    assert second_out.exists()
+    first_labels = tools._tree_leaf_labels(
+        dendropy.Tree.get(
+            path=str(first_out), schema="newick", preserve_underscores=True
+        )
+    )
+    second_labels = tools._tree_leaf_labels(
+        dendropy.Tree.get(
+            path=str(second_out), schema="newick", preserve_underscores=True
+        )
+    )
+    assert first_labels == ["A", "B"]
+    assert second_labels == ["A"]
+
+    rows = pd.read_csv(report).sort_values("tree").reset_index(drop=True)
+    assert rows["n_renamed"].tolist() == [2, 1]
+    assert rows["n_pruned"].tolist() == [1, 1]
+    assert rows["n_tips_after"].tolist() == [2, 1]
+    assert "Wrote report" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="exists; use --overwrite"):
+        tools.cmd_tree_batch_rename(args)
+
+
 def test_tree_and_sweep_table_helper_edges(tmp_path: Path) -> None:
     t1 = tmp_path / "a.tre"
     t2 = tmp_path / "b.tre"
