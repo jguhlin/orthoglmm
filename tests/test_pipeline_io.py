@@ -250,6 +250,25 @@ def test_load_data_busco_file_and_no_drop_paths(tmp_path, monkeypatch):
     np.testing.assert_array_equal(y, [1])
     np.testing.assert_allclose(busco, [0.0])
 
+    (tmp_path / "pheno_missing_covariate.csv").write_text(
+        "Species,Pheno,GC\nA_a,yes,0.42\nB_b,unknown,0.57\n", encoding="utf-8"
+    )
+    species, cov, y, busco, covariates, cov_names = load_data(
+        str(tmp_path / "species.txt"),
+        str(tmp_path / "cov.txt"),
+        str(tmp_path / "pheno_missing_covariate.csv"),
+        "Pheno",
+        drop_missing_phenotypes=True,
+        covariate_columns=["GC"],
+        return_busco=True,
+    )
+    assert species == ["A_a"]
+    assert cov.shape == (1, 1)
+    np.testing.assert_array_equal(y, [1])
+    assert busco is None
+    np.testing.assert_allclose(covariates, [[0.42]])
+    assert cov_names == ["GC"]
+
 
 def test_load_prep_bundle_normalizes_partial_and_invalid_values(tmp_path):
     prep_path = tmp_path / "prep_partial.npz"
@@ -271,6 +290,17 @@ def test_load_prep_bundle_normalizes_partial_and_invalid_values(tmp_path):
 
     with pytest.raises(ValueError, match="species_list"):
         validate_prep_bundle(prep)
+
+    empty_scalar_path = tmp_path / "prep_empty_scalar.npz"
+    np.savez(
+        empty_scalar_path,
+        species_list=np.array(["A", "B"]),
+        phylo_cov=np.eye(2),
+        phenotype=np.array([1.0, 0.0]),
+        n_eff=np.array([]),
+    )
+    empty_scalar = load_prep_bundle(empty_scalar_path)
+    assert np.isnan(empty_scalar["n_eff"])
 
     prep["species_list"] = ["A", "B"]
     validate_prep_bundle(prep)

@@ -264,13 +264,6 @@ def load_data(
         busco_vec = busco_vec[idx]
         if cov_mat is not None:
             cov_mat = cov_mat[idx]
-    elif busco_vec is None and not keep_mask.all():
-        idx = np.where(keep_mask)[0]
-        species_list = [species_list[i] for i in idx]
-        P_reg = P_reg[np.ix_(idx, idx)]
-        y_phenotype = y_phenotype[idx]
-        if cov_mat is not None:
-            cov_mat = cov_mat[idx]
 
     if return_busco:
         return species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names
