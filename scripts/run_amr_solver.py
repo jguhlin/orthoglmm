@@ -87,8 +87,6 @@ def main(args: argparse.Namespace | None = None) -> None:
     ):
         if args.max_chunks is not None and total_chunks >= args.max_chunks:
             break
-        if not chunk_paths:
-            break
         chunk_csv = chunk_dir / f"chunk_{chunk_id:04d}.csv"
         if chunk_csv.exists() and not args.overwrite:
             print(f"[chunk {chunk_id}] skipping (exists)")

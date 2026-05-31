@@ -151,6 +151,45 @@ def test_main_writes_chunks_summary_and_metadata(
     assert meta["chunks_written"] == 2
 
 
+def test_main_parses_args_when_not_supplied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree_dir = tmp_path / "trees"
+    tree_dir.mkdir()
+    (tree_dir / "OG1_tree.txt").write_text("(A:1,B:1);", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    parsed = argparse.Namespace(
+        prep_npz=str(tmp_path / "prep.npz"),
+        gene_tree_dir=str(tree_dir),
+        output_dir=str(out_dir),
+        chunk_size=2,
+        start_chunk=0,
+        max_chunks=None,
+        ridge_lambda=0.25,
+        neff_threshold=15.0,
+        rho_blend=0.0,
+        pad_length=0,
+        overwrite=False,
+        summary_name="genome_wide_stats.csv",
+    )
+
+    monkeypatch.setattr(amr, "parse_args", lambda: parsed)
+    monkeypatch.setattr(amr, "load_prep", lambda path: {"loaded_from": str(path)})
+    monkeypatch.setattr(
+        amr,
+        "run_chunk",
+        lambda chunk_id, chunk_paths, prep, args: pd.DataFrame(
+            {"orthogroup_id": [chunk_paths[0].stem], "chunk_id": [chunk_id]}
+        ),
+    )
+
+    amr.main()
+
+    combined = pd.read_csv(out_dir / "genome_wide_stats.csv")
+    assert combined["orthogroup_id"].tolist() == ["OG1_tree"]
+
+
 def test_main_handles_missing_and_empty_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
