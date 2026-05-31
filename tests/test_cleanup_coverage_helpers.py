@@ -318,6 +318,11 @@ def test_validate_count_matrix_direct_error_paths(
     assert validate_count_matrix(str(counts), str(empty_species), sep="\t") == 1
     assert "species_list is empty" in capsys.readouterr().out
 
+    one_column = tmp_path / "one_column.tsv"
+    one_column.write_text("OG\nOG1\n")
+    assert validate_count_matrix(str(one_column), str(species), sep="\t") == 1
+    assert "at least 2 columns" in capsys.readouterr().out
+
 
 def test_validate_count_matrix_success_warnings_and_main(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -359,6 +364,20 @@ def test_validate_count_matrix_success_warnings_and_main(
         )
     assert exc.value.code == 0
     assert "Species missing from phenotype table: 1" in capsys.readouterr().out
+
+    clean_counts = tmp_path / "clean_counts.tsv"
+    clean_counts.write_text("OG\tA\tB\tC\nOG1\t1\t0\t2\n")
+    pheno.write_text("Species\tTrait\nA\t1\nB\t0\nC\t1\n")
+    assert (
+        validate_count_matrix(
+            str(clean_counts),
+            str(species),
+            phenotype_file=str(pheno),
+            sep="\t",
+        )
+        == 0
+    )
+    assert "Species missing from phenotype table: 0" in capsys.readouterr().out
 
 
 def test_merge_parquet_helpers_and_summary_script(tmp_path: Path):
