@@ -1,4 +1,5 @@
 import os
+import json
 from argparse import Namespace
 import subprocess
 import sys
@@ -6,12 +7,16 @@ from pathlib import Path
 
 from scripts.run_pipeline import (
     _run,
+    _resolve_pipeline_solver_null_binning,
+    _resolve_pipeline_solver_null_scheme,
     build_calibrate_command,
     build_parser,
     build_prepare_command,
     build_qq_command,
     build_solver_command,
+    load_pipeline_config,
     main as pipeline_main,
+    parse_pipeline_args,
     run_one_trait,
     validate_pipeline_args,
 )
@@ -89,8 +94,6 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
             "--covariate-columns",
             "GC",
             "BUSCO",
-            "--solver-null-scheme",
-            "fixed_trait_clade",
             "--species-tree",
             "species.nwk",
             "--outdir",
@@ -99,8 +102,12 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
     )
 
     validate_pipeline_args(args, parser)
-    assert args.solver_null_scheme == "fixed_trait_clade"
-    assert args.solver_null_binning == "hybrid"
+    assert args.solver_null_scheme == "auto"
+    assert args.solver_null_binning == "auto"
+    assert _resolve_pipeline_solver_null_scheme(args) == "fixed_trait_clade"
+    assert _resolve_pipeline_solver_null_binning(args) == "hybrid"
+    assert args.solver_null_ogs == 400
+    assert args.solver_null_perms == 200
     assert args.phenotype_columns == ["TraitA", "TraitB"]
     assert args.covariate_columns == ["GC", "BUSCO"]
     assert args.count_matrix == "counts.tsv"
@@ -129,6 +136,112 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
         raise AssertionError(
             "expected parser error for clade calibration without species tree"
         )
+
+    no_tree_auto = parse_pipeline_args(
+        [
+            "--species-list",
+            "species.txt",
+            "--cov-matrix",
+            "cov.txt",
+            "--phenotype-file",
+            "traits.tsv",
+            "--phenotype-columns",
+            "TraitA",
+            "--count-matrix",
+            "counts.tsv",
+        ]
+    )
+    assert _resolve_pipeline_solver_null_scheme(no_tree_auto) == "phylo_matched"
+    assert _resolve_pipeline_solver_null_binning(no_tree_auto) == "matched"
+
+
+def test_run_pipeline_config_file_and_presets(tmp_path: Path):
+    config = {
+        "inputs": {
+            "species_list": "species.txt",
+            "cov_matrix": "cov.txt",
+            "phenotype_file": "traits.tsv",
+            "phenotype_columns": ["TraitA", "TraitB"],
+            "species_tree": "species.nwk",
+        },
+        "gene_data": {"count_matrix": "counts.tsv", "count_matrix_sep": "\\t"},
+        "calibration": {"preset": "smoke", "solver_null_ogs": 12},
+        "output": {"outdir": "runs/from_config"},
+    }
+    config_path = tmp_path / "pipeline.json"
+    config_path.write_text(json.dumps(config))
+
+    loaded = load_pipeline_config(config_path)
+    assert loaded["species_list"] == "species.txt"
+    assert loaded["phenotype_columns"] == ["TraitA", "TraitB"]
+
+    args = parse_pipeline_args(
+        [
+            "--config",
+            str(config_path),
+            "--preset",
+            "deep",
+            "--outdir",
+            str(tmp_path / "override"),
+        ]
+    )
+
+    assert args.phenotype_columns == ["TraitA", "TraitB"]
+    assert args.count_matrix == "counts.tsv"
+    assert args.preset == "deep"
+    assert args.solver_null_ogs == 12
+    assert args.solver_null_perms == 1000
+    assert args.solver_reps_per_bin == 10
+    assert args.solver_null_min_pool == 1000
+    assert args.outdir == str(tmp_path / "override")
+
+
+def test_run_pipeline_yaml_config(tmp_path: Path):
+    config_path = tmp_path / "pipeline.yaml"
+    config_path.write_text(
+        """
+species-list: species.txt
+cov-matrix: cov.txt
+phenotype-file: traits.tsv
+phenotype-columns: [TraitA]
+count-matrix: counts.tsv
+preset: smoke
+"""
+    )
+
+    args = parse_pipeline_args(["--config", str(config_path)])
+
+    assert args.species_list == "species.txt"
+    assert args.phenotype_columns == ["TraitA"]
+    assert args.count_matrix == "counts.tsv"
+    assert args.solver_null_perms == 25
+
+
+def test_run_pipeline_config_cli_gene_source_override(tmp_path: Path):
+    config_path = tmp_path / "pipeline.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "species_list": "species.txt",
+                "cov_matrix": "cov.txt",
+                "phenotype_file": "traits.tsv",
+                "phenotype_columns": ["TraitA"],
+                "count_matrix": "counts.tsv",
+            }
+        )
+    )
+
+    args = parse_pipeline_args(
+        [
+            "--config",
+            str(config_path),
+            "--gene-tree-glob",
+            "trees/*.nwk",
+        ]
+    )
+
+    assert args.count_matrix is None
+    assert args.gene_tree_glob == "trees/*.nwk"
 
 
 def _pipeline_args(**overrides):
@@ -213,6 +326,22 @@ def test_run_pipeline_gene_tree_sources_and_non_clade_calibration():
     assert list_solver[list_solver.index("--gene-tree-list") + 1] == "trees.txt"
     assert "--species-tree" not in glob_cal
     assert glob_cal[glob_cal.index("--gene-tree-glob") + 1] == "data/*.nwk"
+
+    auto_args = _pipeline_args(
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_glob="data/*.nwk",
+        gene_tree_list=None,
+        species_tree=None,
+        solver_null_scheme="auto",
+        solver_null_binning="auto",
+    )
+    auto_cal = build_calibrate_command(
+        auto_args, "prep", "stats.csv", "meta.json", "calibrated"
+    )
+    assert auto_cal[auto_cal.index("--solver-null-scheme") + 1] == "phylo_matched"
+    assert auto_cal[auto_cal.index("--solver-null-binning") + 1] == "matched"
+    assert "--species-tree" not in auto_cal
 
 
 def test_run_one_trait_uses_builders_without_executing_subprocesses(

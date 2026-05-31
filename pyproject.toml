@@ -16,6 +16,7 @@ dependencies = [
     "scikit-learn>=1.6.1",
     "arviz>=0.21.0",
     "pyarrow>=22.0.0,<23",
+    "PyYAML>=6.0,<7",
     "scipy>=1.14.1,<1.15",
     "statsmodels>=0.14.4,<0.15", "hypothesis>=6.148.9,<7",
 ]

@@ -215,9 +215,7 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     )
     assert _MODULE._resolve_solver_null_scheme("iid", prep["phenotype"]) == "iid"
     assert _MODULE._resolve_solver_null_binning("auto", "liability") == "matched"
-    assert (
-        _MODULE._resolve_solver_null_binning("auto", "fixed_trait_clade") == "hybrid"
-    )
+    assert _MODULE._resolve_solver_null_binning("auto", "fixed_trait_clade") == "hybrid"
     assert _MODULE._resolve_solver_null_binning("auto", "iid") == "global"
     assert _MODULE._resolve_solver_null_binning("custom", "iid") == "custom"
     assert _MODULE._is_response_null_scheme("fixed_trait_clade")
@@ -1650,6 +1648,122 @@ def test_apply_solver_pools_to_df_hybrid_uses_mode_specific_binning():
     assert set(raw) == {"presence_absence", "copy_number"}
     assert set(cal) == {"presence_absence", "copy_number"}
     assert lam == 0.2
+
+
+def _explicit_mid_p_from_abs(z_value: float, null_pool: list[float]) -> float:
+    abs_z = abs(float(z_value))
+    abs_pool = [abs(float(z)) for z in null_pool]
+    greater = sum(z > abs_z for z in abs_pool)
+    equal = sum(z == abs_z for z in abs_pool)
+    return (1.0 + greater + 0.5 * equal) / (1.0 + len(abs_pool))
+
+
+@given(
+    z_presence_1=st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+    z_presence_2=st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+    z_copy_1=st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+    z_copy_2=st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+    presence_pool_1=st.lists(
+        st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+        min_size=1,
+        max_size=6,
+    ),
+    presence_pool_2=st.lists(
+        st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+        min_size=1,
+        max_size=6,
+    ),
+    copy_pool_1=st.lists(
+        st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+        min_size=1,
+        max_size=6,
+    ),
+    copy_pool_2=st.lists(
+        st.floats(-5, 5, allow_nan=False, allow_infinity=False),
+        min_size=1,
+        max_size=6,
+    ),
+)
+@settings(max_examples=60, deadline=None)
+def test_hybrid_solver_pool_apply_matches_explicit_midp_formula(
+    z_presence_1,
+    z_presence_2,
+    z_copy_1,
+    z_copy_2,
+    presence_pool_1,
+    presence_pool_2,
+    copy_pool_1,
+    copy_pool_2,
+):
+    args = Namespace(
+        solver_null_min_pool=1,
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_perms=3,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.0,
+    )
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG1", "OG2"],
+            "test_mode": [
+                "presence_absence",
+                "presence_absence",
+                "copy_number",
+                "copy_number",
+            ],
+            "z_score": [z_presence_1, z_presence_2, z_copy_1, z_copy_2],
+        }
+    )
+    state = {
+        "resolved_scheme": "fixed_trait_clade",
+        "resolved_binning": "hybrid",
+        "lam_hat": 0.2,
+        "mode_meta": {
+            "presence_absence": {
+                "OG1": {"bin": "p1"},
+                "OG2": {"bin": "p2"},
+            },
+            "copy_number": {
+                "OG1": {"bin": "c1"},
+                "OG2": {"bin": "c2"},
+            },
+        },
+        "bin_payload": {"presence_absence": {}, "copy_number": {}},
+        "selected_by_mode": {
+            "presence_absence": {"p1": ["OG1"], "p2": ["OG2"]},
+            "copy_number": {"c1": ["OG1"], "c2": ["OG2"]},
+        },
+    }
+    pools = {
+        "presence_absence": {"p1": presence_pool_1, "p2": presence_pool_2},
+        "copy_number": {"c1": copy_pool_1, "c2": copy_pool_2},
+    }
+
+    out, payload, _raw, _cal, _lam = _MODULE._apply_solver_pools_to_df(
+        df, args, state, pools
+    )
+
+    expected = [
+        _explicit_mid_p_from_abs(z_presence_1, presence_pool_1),
+        _explicit_mid_p_from_abs(z_presence_2, presence_pool_2),
+        _explicit_mid_p_from_abs(z_copy_1, [*copy_pool_1, *copy_pool_2]),
+        _explicit_mid_p_from_abs(z_copy_2, [*copy_pool_1, *copy_pool_2]),
+    ]
+    np.testing.assert_allclose(out["p_val_calibrated"].to_numpy(float), expected)
+    assert out["calibration_bin"].tolist() == [
+        "presence_absence:p1",
+        "presence_absence:p2",
+        "copy_number:global",
+        "copy_number:global",
+    ]
+    assert out["calibration_null_pool_size"].tolist() == [
+        len(presence_pool_1),
+        len(presence_pool_2),
+        len(copy_pool_1) + len(copy_pool_2),
+        len(copy_pool_1) + len(copy_pool_2),
+    ]
+    assert payload["presence_absence"]["mode_null_binning"] == "matched"
+    assert payload["copy_number"]["mode_null_binning"] == "global"
 
 
 def test_solver_settings_payload_hash_inputs_global_and_matched():

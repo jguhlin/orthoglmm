@@ -17,19 +17,46 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--phenotype-file` | Trait CSV/TSV. |
 | `--phenotype-columns` | One or more phenotype column names (space-separated). |
 | `--gene-tree-glob` / `--gene-tree-list` / `--count-matrix` | Gene data source (pick one). |
+| `--config` | Optional JSON/YAML config file. Keys match CLI option names; CLI flags override config values. |
+| `--preset` | Calibration budget preset: `smoke`, `standard`, or `deep`. |
 | `--outdir` | Output directory (default: `runs/`). |
 | `--covariate-columns` | Extra covariates from phenotype file. |
 | `--busco-column` | BUSCO completeness column. |
 | `--species-tree` | Species tree (Newick) for clade-block calibration. |
 | `--ridge-lambda` | L2 penalty (default: 0.05). |
-| `--solver-null-ogs` | OGs for null pool (default: 400). |
-| `--solver-null-perms` | Permutations per OG (default: 200). |
-| `--solver-null-scheme` | Null scheme. The one-command default is `fixed_trait_clade`; other options include `phylo_matched`, `iid`, `clade`, `liability`, and `rank_match`. |
-| `--solver-null-binning` | `hybrid` by default in the one-command pipeline: matched bins for presence/absence and global pooling for copy-number. |
-| `--top-n` | Top candidates to report (default: 2000). |
+| `--solver-null-ogs` | OGs for null pool (default from preset). |
+| `--solver-null-perms` | Permutations per OG (default from preset). |
+| `--solver-null-scheme` | Null scheme. The one-command default is `auto`, which uses `fixed_trait_clade` when `--species-tree` is present and `phylo_matched` otherwise. |
+| `--solver-null-binning` | Default is `auto`, resolving to hybrid for `fixed_trait_clade`, matched for `phylo_matched`, and global for iid/clade. |
+| `--top-n` | Top candidates to report (default from preset). |
 | `--seed` | Random seed (default: 42). |
 
-Auto-rho and solver-permutation calibration are enabled by default. Because the default null scheme is `fixed_trait_clade`, pass `--species-tree` unless you explicitly choose a non-clade scheme.
+Auto-rho and solver-permutation calibration are enabled by default. For structured binary traits, pass `--species-tree` so automatic calibration selects `fixed_trait_clade` plus hybrid binning. Without a species tree, automatic calibration falls back to `phylo_matched` rather than failing.
+
+Preset budgets:
+
+| Preset | Intended use | Null OGs | Permutations | Reps/bin | Min pool |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `smoke` | Fast command and wiring checks | 40 | 25 | 1 | 10 |
+| `standard` | Routine exploratory runs | 400 | 200 | 3 | 10 |
+| `deep` | Production validation depth | 400 | 1000 | 10 | 1000 |
+
+Config files can be flat or grouped by section; leaf keys are normal CLI option names:
+
+```yaml
+inputs:
+  species_list: species.txt
+  cov_matrix: cov.txt
+  phenotype_file: traits.tsv
+  phenotype_columns: [TraitA, TraitB]
+gene_data:
+  count_matrix: gene_counts.tsv
+calibration:
+  preset: deep
+  solver_null_scheme: auto
+output:
+  outdir: runs/mammals
+```
 
 ## `scripts/prepare_data.py`
 | Flag | Purpose |

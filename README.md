@@ -31,10 +31,30 @@ pixi run pipeline \
   --phenotype-columns Eusocial Sociality \
   --species-tree SpeciesTree.tre \
   --gene-tree-glob 'data/OG*_tree.txt' \
+  --preset standard \
   --outdir runs/my_analysis
 ```
 
-This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, `--solver-null-scheme fixed_trait_clade`, hybrid binning). Results in `runs/my_analysis/{trait}/`.
+This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, automatic null scheme selection, and automatic null binning). With `--species-tree`, the automatic calibration path resolves to `fixed_trait_clade` plus hybrid binning. Results in `runs/my_analysis/{trait}/`.
+
+For repeatable runs, put the same options in JSON or YAML and override only what changes:
+
+```yaml
+species_list: species_list.txt
+cov_matrix: covariance_matrix.txt
+phenotype_file: phenotypes.tsv
+phenotype_columns: [Eusocial, Sociality]
+species_tree: SpeciesTree.tre
+gene_tree_glob: "data/OG*_tree.txt"
+preset: deep
+outdir: runs/my_analysis
+```
+
+```bash
+pixi run pipeline --config run.yaml --outdir runs/my_analysis_retry
+```
+
+Presets are `smoke` for quick checks, `standard` for routine runs, and `deep` for production validation depth. Any explicit CLI flag overrides the config file and preset-derived defaults.
 
 ### Step-by-step (for HPC sharding or fine control)
 

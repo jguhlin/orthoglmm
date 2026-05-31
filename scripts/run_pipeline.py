@@ -22,10 +22,39 @@ For each phenotype this runs:
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+_PIPELINE_PRESETS: dict[str, dict[str, int]] = {
+    "smoke": {
+        "solver_null_ogs": 40,
+        "solver_null_perms": 25,
+        "solver_null_min_pool": 10,
+        "solver_reps_per_bin": 1,
+        "top_n": 200,
+    },
+    "standard": {
+        "solver_null_ogs": 400,
+        "solver_null_perms": 200,
+        "solver_null_min_pool": 10,
+        "solver_reps_per_bin": 3,
+        "top_n": 2000,
+    },
+    "deep": {
+        "solver_null_ogs": 400,
+        "solver_null_perms": 1000,
+        "solver_null_min_pool": 1000,
+        "solver_reps_per_bin": 10,
+        "top_n": 2000,
+    },
+}
+
+
+_GENE_SOURCE_DESTS = {"gene_tree_glob", "gene_tree_list", "count_matrix"}
 
 
 def _run(cmd: list[str], label: str) -> None:
@@ -55,6 +84,27 @@ def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
     else:
         cmd += ["--gene-tree-glob", args.gene_tree_glob]
     return cmd
+
+
+def _resolve_pipeline_solver_null_scheme(args: argparse.Namespace) -> str:
+    """Resolve pipeline-level automatic calibration scheme selection."""
+
+    if args.solver_null_scheme != "auto":
+        return args.solver_null_scheme
+    return "fixed_trait_clade" if args.species_tree else "phylo_matched"
+
+
+def _resolve_pipeline_solver_null_binning(args: argparse.Namespace) -> str:
+    """Resolve pipeline-level automatic null-pooling selection."""
+
+    if args.solver_null_binning != "auto":
+        return args.solver_null_binning
+    scheme = _resolve_pipeline_solver_null_scheme(args)
+    if scheme == "fixed_trait_clade":
+        return "hybrid"
+    if scheme in {"phylo_matched", "liability", "rank_match"}:
+        return "matched"
+    return "global"
 
 
 def build_prepare_command(
@@ -128,9 +178,9 @@ def build_calibrate_command(
         "--solver-null-perms",
         str(args.solver_null_perms),
         "--solver-null-scheme",
-        args.solver_null_scheme,
+        _resolve_pipeline_solver_null_scheme(args),
         "--solver-null-binning",
-        args.solver_null_binning,
+        _resolve_pipeline_solver_null_binning(args),
         "--solver-null-min-pool",
         str(args.solver_null_min_pool),
         "--solver-presence-bins",
@@ -151,9 +201,138 @@ def build_calibrate_command(
         cal_prefix,
     ]
     _append_gene_source(cmd, args)
-    if args.species_tree and args.solver_null_scheme in {"clade", "fixed_trait_clade"}:
+    resolved_scheme = _resolve_pipeline_solver_null_scheme(args)
+    if args.species_tree and resolved_scheme in {"clade", "fixed_trait_clade"}:
         cmd += ["--species-tree", args.species_tree]
     return cmd
+
+
+def _normalize_config_key(key: str) -> str:
+    return str(key).strip().replace("-", "_")
+
+
+def _flatten_config_mapping(
+    config: dict, *, prefix: tuple[str, ...] = ()
+) -> dict[str, object]:
+    flat: dict[str, object] = {}
+    for key, value in config.items():
+        norm_key = _normalize_config_key(key)
+        if isinstance(value, dict):
+            nested = _flatten_config_mapping(value, prefix=(*prefix, norm_key))
+            for nested_key, nested_value in nested.items():
+                if nested_key in flat:
+                    dotted = ".".join((*prefix, norm_key, nested_key))
+                    raise ValueError(f"Duplicate pipeline config key: {dotted}")
+                flat[nested_key] = nested_value
+            continue
+        if norm_key in flat:
+            dotted = ".".join((*prefix, norm_key))
+            raise ValueError(f"Duplicate pipeline config key: {dotted}")
+        flat[norm_key] = value
+    return flat
+
+
+def load_pipeline_config(path: str | Path) -> dict[str, object]:
+    """Load a flat pipeline config from JSON or YAML.
+
+    Config keys use argparse destinations, so both `species_list` and
+    `species-list` are accepted. Nested sections are only organizational; the
+    leaf keys are flattened into normal CLI option names.
+    """
+
+    config_path = Path(path)
+    try:
+        text = config_path.read_text()
+    except OSError as exc:
+        raise ValueError(
+            f"Could not read pipeline config {config_path}: {exc}"
+        ) from exc
+
+    if config_path.suffix.lower() == ".json":
+        data = json.loads(text)
+    else:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ValueError(
+                "YAML pipeline configs require PyYAML; use .json or install PyYAML"
+            ) from exc
+        data = yaml.safe_load(text)
+
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Pipeline config must be a mapping/object")
+    return _flatten_config_mapping(data)
+
+
+def _parser_destinations(parser: argparse.ArgumentParser) -> set[str]:
+    return {
+        action.dest
+        for action in parser._actions
+        if action.dest not in {"help", "config"} and action.option_strings
+    }
+
+
+def _argv_explicit_dests(argv: list[str], parser: argparse.ArgumentParser) -> set[str]:
+    option_to_dest = {
+        option: action.dest
+        for action in parser._actions
+        for option in action.option_strings
+    }
+    explicit: set[str] = set()
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        option = token.split("=", 1)[0]
+        dest = option_to_dest.get(option)
+        if dest:
+            explicit.add(dest)
+    if explicit.intersection(_GENE_SOURCE_DESTS):
+        explicit.update(_GENE_SOURCE_DESTS)
+    return explicit
+
+
+def _config_defaults_argv(
+    config: dict[str, object],
+    *,
+    parser: argparse.ArgumentParser,
+    user_argv: list[str],
+) -> list[str]:
+    valid_dests = _parser_destinations(parser)
+    explicit_dests = _argv_explicit_dests(user_argv, parser)
+    out: list[str] = []
+    for key, value in config.items():
+        dest = _normalize_config_key(key)
+        if dest not in valid_dests:
+            raise ValueError(f"Unknown pipeline config key: {key}")
+        if dest in explicit_dests or value is None:
+            continue
+        flag = f"--{dest.replace('_', '-')}"
+        if isinstance(value, bool):
+            if value:
+                out.append(flag)
+            continue
+        if isinstance(value, (list, tuple)):
+            out.append(flag)
+            out.extend(str(item) for item in value)
+            continue
+        out.extend([flag, str(value)])
+    return out
+
+
+def apply_pipeline_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Fill preset-driven defaults after CLI/config parsing."""
+
+    preset = args.preset
+    if preset not in _PIPELINE_PRESETS:
+        raise ValueError(
+            f"Unsupported pipeline preset {preset!r}; choose from {sorted(_PIPELINE_PRESETS)}"
+        )
+    for dest, value in _PIPELINE_PRESETS[preset].items():
+        if getattr(args, dest, None) is None:
+            setattr(args, dest, value)
+    return args
 
 
 def build_qq_command(cal_prefix: str, qq_dir: str) -> list[str]:
@@ -228,7 +407,19 @@ Examples:
     --gene-tree-glob 'data/OG*_tree.txt' \\
     --covariate-columns GC --busco-column BUSCO \\
     --solver-null-scheme fixed_trait_clade --species-tree species.tre
+
+  # Config file with CLI override:
+  pixi run pipeline --config runs/marine.yaml --preset deep --outdir runs/marine_deep
 """,
+    )
+
+    p.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Optional JSON/YAML config file. Keys match CLI option names; "
+            "CLI flags override config values."
+        ),
     )
 
     # ── Required inputs ──────────────────────────────────────────
@@ -307,20 +498,30 @@ Examples:
     # ── Calibration tuning ───────────────────────────────────────
     cal = p.add_argument_group("calibration tuning")
     cal.add_argument(
+        "--preset",
+        choices=sorted(_PIPELINE_PRESETS),
+        default="standard",
+        help=(
+            "Calibration budget preset: smoke for quick checks, standard for "
+            "routine runs, deep for production validation (default: standard)"
+        ),
+    )
+    cal.add_argument(
         "--solver-null-ogs",
         type=int,
-        default=400,
-        help="Number of orthogroups for null pool (default: 400)",
+        default=None,
+        help="Number of orthogroups for null pool (default from --preset)",
     )
     cal.add_argument(
         "--solver-null-perms",
         type=int,
-        default=200,
-        help="Permutations per null orthogroup (default: 200)",
+        default=None,
+        help="Permutations per null orthogroup (default from --preset)",
     )
     cal.add_argument(
         "--solver-null-scheme",
         choices=[
+            "auto",
             "iid",
             "clade",
             "fixed_trait_clade",
@@ -328,23 +529,26 @@ Examples:
             "liability",
             "rank_match",
         ],
-        default="fixed_trait_clade",
-        help="Solver null scheme (default: fixed_trait_clade; clade/fixed_trait_clade require --species-tree)",
+        default="auto",
+        help=(
+            "Solver null scheme (default: auto; uses fixed_trait_clade when "
+            "--species-tree is provided, otherwise phylo_matched)"
+        ),
     )
     cal.add_argument(
         "--solver-null-binning",
         choices=["auto", "global", "matched", "hybrid"],
-        default="hybrid",
+        default="auto",
         help=(
-            "Null pooling strategy (default: hybrid; matched presence/absence "
-            "and global copy-number)"
+            "Null pooling strategy (default: auto; hybrid for fixed_trait_clade, "
+            "matched for phylo_matched, global for iid/clade)"
         ),
     )
     cal.add_argument(
         "--solver-null-min-pool",
         type=int,
-        default=10,
-        help="Min null z-scores for isotonic fit (default: 10)",
+        default=None,
+        help="Min null z-scores for isotonic fit (default from --preset)",
     )
     cal.add_argument(
         "--solver-presence-bins",
@@ -361,14 +565,14 @@ Examples:
     cal.add_argument(
         "--solver-reps-per-bin",
         type=int,
-        default=3,
-        help="Representatives per non-empty calibration bin (default: 3)",
+        default=None,
+        help="Representatives per non-empty calibration bin (default from --preset)",
     )
     cal.add_argument(
         "--top-n",
         type=int,
-        default=2000,
-        help="Number of top candidates to report (default: 2000)",
+        default=None,
+        help="Number of top candidates to report (default from --preset)",
     )
     cal.add_argument(
         "--seed", type=int, default=42, help="Random seed for calibration (default: 42)"
@@ -388,23 +592,53 @@ def validate_pipeline_args(
 ) -> None:
     """Validate cross-argument requirements not expressible in argparse groups."""
 
+    apply_pipeline_defaults(args)
+    resolved_scheme = _resolve_pipeline_solver_null_scheme(args)
     if (
-        args.solver_null_scheme in {"clade", "fixed_trait_clade"}
+        resolved_scheme in {"clade", "fixed_trait_clade"}
         and not args.species_tree
+        and args.solver_null_scheme != "auto"
     ):
         parser.error(
             f"--species-tree is required when using --solver-null-scheme {args.solver_null_scheme}"
         )
 
 
-def main(argv: list[str] | None = None) -> None:
+def parse_pipeline_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse pipeline args with optional config-file defaults."""
+
+    user_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default=None)
+    config_args, _ = pre.parse_known_args(user_argv)
+    config_argv: list[str] = []
+    if config_args.config:
+        try:
+            config_argv = _config_defaults_argv(
+                load_pipeline_config(config_args.config),
+                parser=parser,
+                user_argv=user_argv,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    args = parser.parse_args([*config_argv, *user_argv])
     validate_pipeline_args(args, parser)
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_pipeline_args(argv)
 
     print(f"OrthoGLMM Pipeline")
     print(f"  Phenotypes: {', '.join(args.phenotype_columns)}")
     print(f"  Output:     {args.outdir}/")
+    print(
+        "  Calibration: "
+        f"{_resolve_pipeline_solver_null_scheme(args)} / "
+        f"{_resolve_pipeline_solver_null_binning(args)} "
+        f"({args.preset} preset)"
+    )
 
     t_total = time.time()
     results = {}
