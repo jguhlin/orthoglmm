@@ -172,7 +172,9 @@ def test_main_orchestrates_load_analyze_and_write(
 
     def fake_date_trait_origin(**kwargs: object) -> DatingResult:
         calls.append(kwargs)
-        return _result()
+        result = _result()
+        result.ancestral_states["internal_scalar"] = {"state": 0.25}
+        return result
 
     monkeypatch.setattr(dto, "date_trait_origin", fake_date_trait_origin)
 
@@ -203,6 +205,7 @@ def test_main_orchestrates_load_analyze_and_write(
     assert "Species with trait: 1/2" in captured
     assert "Scaling: age = N/A * distance + N/A" in captured
     assert "node_A: [0,1]" in captured
+    assert "internal_scalar: 0.25" in captured
 
 
 def test_main_minimal_relative_run_omits_optional_sections(
