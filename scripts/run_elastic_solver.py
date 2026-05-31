@@ -101,7 +101,10 @@ def _solve_for_predictors_elastic(
         except Exception as e:
             # Log error but continue processing
             import warnings
-            warnings.warn(f"Failed to fit elastic model for {orthogroup_id} {test_mode}: {e}")
+
+            warnings.warn(
+                f"Failed to fit elastic model for {orthogroup_id} {test_mode}: {e}"
+            )
             rows.append(
                 {
                     "orthogroup_id": orthogroup_id,
@@ -130,9 +133,16 @@ def _solve_for_predictors_elastic(
     return rows
 
 
-def run_on_tree(tree_path: Path, prep: dict, elastic_kernel: ElasticPhyloKernel, branch_penalty_weight: float):
+def run_on_tree(
+    tree_path: Path,
+    prep: dict,
+    elastic_kernel: ElasticPhyloKernel,
+    branch_penalty_weight: float,
+):
     """Run elastic solver on a single gene tree."""
-    t = dendropy.Tree.get(path=str(tree_path), schema="newick", preserve_underscores=True)
+    t = dendropy.Tree.get(
+        path=str(tree_path), schema="newick", preserve_underscores=True
+    )
     species_list = list(prep["species_list"])
     predictors = generate_predictors_from_tree(t, species_list)
 
@@ -163,7 +173,9 @@ def main(args: argparse.Namespace) -> None:
     # Create elastic kernel from species tree
     print(f"Creating elastic kernel from species tree: {args.species_tree}")
     elastic_kernel = ElasticPhyloKernel(args.species_tree, preserve_underscores=True)
-    print(f"  Loaded tree with {elastic_kernel.n_nodes} nodes and {elastic_kernel.n_branches} branches")
+    print(
+        f"  Loaded tree with {elastic_kernel.n_nodes} nodes and {elastic_kernel.n_branches} branches"
+    )
 
     # Get gene tree paths
     tree_paths = []
@@ -174,7 +186,9 @@ def main(args: argparse.Namespace) -> None:
             tree_paths = [Path(line.strip()) for line in f if line.strip()]
     elif args.count_matrix:
         # Count matrix mode: process all genes from the matrix
-        count_df, gene_ids, _ = load_count_matrix(args.count_matrix, sep=args.count_matrix_sep)
+        count_df, gene_ids, _ = load_count_matrix(
+            args.count_matrix, sep=args.count_matrix_sep
+        )
         # In this mode, we need trees for each gene - for now, require tree glob/list
         raise NotImplementedError(
             "Count matrix mode not yet supported for elastic solver. "
@@ -196,6 +210,7 @@ def main(args: argparse.Namespace) -> None:
             all_rows.extend(rows)
         except Exception as e:
             import warnings
+
             warnings.warn(f"Failed to process {tree_path}: {e}")
             continue
 
@@ -212,12 +227,14 @@ def main(args: argparse.Namespace) -> None:
         branch_data = []
         for row in all_rows:
             if "branch_scalars" in row and row.get("converged"):
-                branch_data.append({
-                    "orthogroup_id": row["orthogroup_id"],
-                    "test_mode": row["test_mode"],
-                    "branch_scalars": row.get("branch_scalars", []),
-                    "branch_stretch_factors": row.get("branch_stretch_factors", []),
-                })
+                branch_data.append(
+                    {
+                        "orthogroup_id": row["orthogroup_id"],
+                        "test_mode": row["test_mode"],
+                        "branch_scalars": row.get("branch_scalars", []),
+                        "branch_stretch_factors": row.get("branch_stretch_factors", []),
+                    }
+                )
         if branch_data:
             branch_df = pd.DataFrame(branch_data)
             branch_path = out_csv.parent / "branch_scalars.parquet"
@@ -230,7 +247,9 @@ def main(args: argparse.Namespace) -> None:
         df.to_csv(out_csv, index=False)
         written.append(str(out_csv))
     if fmt in ("parquet", "both"):
-        pq_path = out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
+        pq_path = (
+            out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
+        )
         df.to_parquet(pq_path, index=False)
         written.append(str(pq_path))
 
@@ -253,10 +272,16 @@ def main(args: argparse.Namespace) -> None:
         converged_count = sum(1 for r in all_rows if r.get("converged"))
         print(f"\nSummary:")
         print(f"  Total models fit: {len(all_rows)}")
-        print(f"  Converged: {converged_count} ({100*converged_count/len(all_rows):.1f}%)")
+        print(
+            f"  Converged: {converged_count} ({100*converged_count/len(all_rows):.1f}%)"
+        )
         if args.save_branch_scalars:
-            total_stretched = sum(r.get("n_branches_stretched", 0) for r in all_rows if r.get("converged"))
-            total_shrunk = sum(r.get("n_branches_shrunk", 0) for r in all_rows if r.get("converged"))
+            total_stretched = sum(
+                r.get("n_branches_stretched", 0) for r in all_rows if r.get("converged")
+            )
+            total_shrunk = sum(
+                r.get("n_branches_shrunk", 0) for r in all_rows if r.get("converged")
+            )
             print(f"  Total branches stretched: {total_stretched}")
             print(f"  Total branches shrunk: {total_shrunk}")
 
@@ -267,12 +292,18 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run elastic branch length solver across gene trees (EXPERIMENTAL)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--prep-npz", required=True, help="Prep NPZ bundle from prepare_data.py")
-    p.add_argument("--species-tree", required=True, help="Species tree in Newick format")
+    p.add_argument(
+        "--prep-npz", required=True, help="Prep NPZ bundle from prepare_data.py"
+    )
+    p.add_argument(
+        "--species-tree", required=True, help="Species tree in Newick format"
+    )
 
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--tree-glob", help="Glob for *_tree.txt files")
-    group.add_argument("--tree-list", help="Text file listing gene tree paths (one per line)")
+    group.add_argument(
+        "--tree-list", help="Text file listing gene tree paths (one per line)"
+    )
 
     p.add_argument(
         "--branch-penalty",
@@ -285,14 +316,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Save learned branch scalars to separate parquet file",
     )
-    p.add_argument("--out-csv", default="genome_wide_elastic_stats.csv", help="Output CSV path")
+    p.add_argument(
+        "--out-csv", default="genome_wide_elastic_stats.csv", help="Output CSV path"
+    )
     p.add_argument(
         "--out-format",
         choices=["csv", "parquet", "both"],
         default="csv",
         help="Choose CSV, Parquet, or both for the genome-wide stats output",
     )
-    p.add_argument("--out-meta", default="elastic_solver_meta.json", help="Metadata output path")
+    p.add_argument(
+        "--out-meta", default="elastic_solver_meta.json", help="Metadata output path"
+    )
 
     return p
 
