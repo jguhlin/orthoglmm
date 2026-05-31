@@ -21,6 +21,7 @@ from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from orthoglmm.pipeline_io import load_prep_bundle
 from orthoglmm.statistics import bh_fdr, mannwhitneyu_greater
 
 
@@ -324,7 +325,7 @@ def _load_trait_and_meta(
 
     species_subset = None
     if prep_npz is not None:
-        prep = np.load(prep_npz, allow_pickle=True)
+        prep = load_prep_bundle(prep_npz)
         species_subset = _clean_species(prep["species_list"])
         trait = pd.Series(
             prep["phenotype"].astype(float), index=species_subset, name=phenotype_column
