@@ -27,7 +27,9 @@ def load_prep(npz_path: Path) -> dict:
     for key in ("covariates", "busco", "pc_covariates"):
         if key in prep and prep[key].size == 0:
             prep[key] = None
-    prep["n_eff"] = float(prep.get("n_eff", [math.nan])[0]) if "n_eff" in prep else math.nan
+    prep["n_eff"] = (
+        float(prep.get("n_eff", [math.nan])[0]) if "n_eff" in prep else math.nan
+    )
     return prep
 
 
@@ -57,7 +59,7 @@ def run_chunk(chunk_id: int, chunk_paths: list[Path], prep: dict, args) -> pd.Da
     return pd.DataFrame(rows)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Chunked runner for AMR ridge analyses")
     p.add_argument("--prep-npz", required=True)
     p.add_argument("--gene-tree-dir", required=True)
@@ -71,11 +73,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pad-length", type=int, default=0)
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--summary-name", default="genome_wide_stats.csv")
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(args: argparse.Namespace | None = None) -> None:
+    if args is None:
+        args = parse_args()
     prep = load_prep(Path(args.prep_npz))
 
     tree_dir = Path(args.gene_tree_dir)
@@ -89,7 +92,9 @@ def main() -> None:
 
     processed = []
     total_chunks = 0
-    for chunk_id, chunk_paths in iter_chunks(tree_paths, args.chunk_size, args.start_chunk):
+    for chunk_id, chunk_paths in iter_chunks(
+        tree_paths, args.chunk_size, args.start_chunk
+    ):
         if args.max_chunks is not None and total_chunks >= args.max_chunks:
             break
         if not chunk_paths:
@@ -125,8 +130,12 @@ def main() -> None:
         "rho_blend": args.rho_blend,
         "pad_length": args.pad_length,
     }
-    (out_dir / "solver_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"Wrote {summary_path} ({len(combined)} rows) and chunk outputs under {chunk_dir}")
+    (out_dir / "solver_meta.json").write_text(
+        json.dumps(meta, indent=2), encoding="utf-8"
+    )
+    print(
+        f"Wrote {summary_path} ({len(combined)} rows) and chunk outputs under {chunk_dir}"
+    )
 
 
 if __name__ == "__main__":
