@@ -170,6 +170,79 @@ def test_main_prepares_synthetic_amr_dataset(
     assert "--- AMR prep complete ---" in capsys.readouterr().out
 
 
+def test_main_overwrites_existing_output_and_skips_empty_and_max_carrier_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples = [f"S{i}" for i in range(10)]
+    tree_path = tmp_path / "core.nwk"
+    tree_path.write_text(
+        "(" + ",".join(f"{sample}:1" for sample in samples) + ");\n",
+        encoding="utf-8",
+    )
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    pd.DataFrame({"samples": samples, "drug": [0, 1] * 5}).to_csv(
+        phenotype_path,
+        sep="\t",
+        index=False,
+    )
+    matrix_path = tmp_path / "matrix.tsv"
+    matrix_path.write_text(
+        "\n".join(
+            [
+                "\t".join(["Gene", *samples]),
+                "",
+                "\t".join(["too-many", *["1"] * 10]),
+                "\t".join(["kept", *["1"] * 3, *["0"] * 7]),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "prepared"
+    out_dir.mkdir()
+    stale = out_dir / "stale.txt"
+    stale.write_text("remove me", encoding="utf-8")
+
+    def fake_create_relatedness_matrix(tree_input, cov_output, species_output):
+        Path(cov_output).write_text("1 0\n0 1\n", encoding="utf-8")
+        Path(species_output).write_text("\n".join(samples) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        prep_amr,
+        "create_relatedness_matrix",
+        fake_create_relatedness_matrix,
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "prep_amr_data.py",
+            "--gene-matrix",
+            str(matrix_path),
+            "--phenotype-file",
+            str(phenotype_path),
+            "--species-tree",
+            str(tree_path),
+            "--phenotype-columns",
+            "drug",
+            "--output-dir",
+            str(out_dir),
+            "--min-carriers",
+            "2",
+            "--max-carriers",
+            "9",
+            "--overwrite",
+        ],
+    )
+
+    prep_amr.main()
+
+    manifest = pd.read_csv(out_dir / "gene_manifest.csv")
+    assert manifest["orthogroup_id"].tolist() == ["kept"]
+    assert manifest["carriers"].tolist() == [3]
+    assert not stale.exists()
+
+
 def test_main_validates_required_phenotype_columns(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
