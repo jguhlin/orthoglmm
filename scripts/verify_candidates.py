@@ -126,9 +126,12 @@ def load_genotypes(
         return melted
     # ensure presence/copy columns exist
     if presence_col not in df.columns:
-        df[presence_col] = (
-            df[copy_col] if copy_col in df.columns else df.iloc[:, 0] * 0 + 1
-        ) > 0
+        if copy_col in df.columns:
+            df[presence_col] = (
+                pd.to_numeric(df[copy_col], errors="coerce").fillna(0) > 0
+            )
+        else:
+            df[presence_col] = 1
     if copy_col not in df.columns:
         df[copy_col] = df[presence_col]
     return df

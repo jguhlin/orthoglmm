@@ -23,6 +23,9 @@ def test_load_trait_binary_and_missing(tmp_path: Path):
     assert sr.loc["B"] == 0.0
     assert np.isnan(sr.loc["C"])  # missing should map to NaN
 
+    with pytest.raises(ValueError, match="Phenotype file must contain"):
+        vc.load_trait(str(pheno), value_col="missing")
+
 
 def test_load_genotypes_wide_to_long(tmp_path: Path):
     geno = tmp_path / "geno.tsv"
@@ -66,6 +69,19 @@ def test_load_genotypes_long_defaults_and_lookup_builder(tmp_path: Path):
     assert copy_lookup["OG2"].loc["A"] == 1
 
 
+def test_load_genotypes_long_defaults_presence_and_copy(tmp_path: Path):
+    geno = tmp_path / "geno.tsv"
+    geno.write_text(
+        "Species\torthogroup_id\nA\tOG1\nB\tOG1\n",
+        encoding="utf-8",
+    )
+
+    df = vc.load_genotypes(str(geno))
+
+    assert df["presence"].tolist() == [1, 1]
+    assert df["copy_number"].tolist() == [1, 1]
+
+
 def test_load_candidate_lookups_from_genotypes(tmp_path: Path):
     geno = tmp_path / "geno.tsv"
     geno.write_text(
@@ -102,6 +118,87 @@ def test_load_candidate_lookups_from_genotypes(tmp_path: Path):
     assert presence_lookup["OG1"].loc["A"] == 1
     assert presence_lookup["OG1"].loc["B"] == 0
     assert copy_lookup["OG2"].loc["A"] == 1
+
+
+def test_build_lookup_from_gene_trees_handles_missing_and_bad_trees(
+    tmp_path: Path, monkeypatch
+):
+    tree_dir = tmp_path / "trees"
+    tree_dir.mkdir()
+    species_list = tmp_path / "species.txt"
+    species_list.write_text("A\nB\nC\n", encoding="utf-8")
+    (tree_dir / "OG1_tree.txt").write_text("(A:1,B:1,C:1);", encoding="utf-8")
+    (tree_dir / "OG_BAD_tree.txt").write_text("not a tree", encoding="utf-8")
+
+    monkeypatch.setattr(
+        vc,
+        "generate_predictors_from_tree",
+        lambda _tree, species: (
+            np.array([1, 0, 1], dtype=int),
+            np.array([2, 0, 1], dtype=int),
+        ),
+    )
+
+    with pytest.warns(RuntimeWarning, match="Skipping gene tree for OG_BAD"):
+        presence_lookup, copy_lookup = vc.build_lookup_from_gene_trees(
+            ["OG1", "OG_BAD", "MISSING"],
+            str(tree_dir),
+            str(species_list),
+            "presence",
+            "copy_number",
+        )
+
+    assert sorted(presence_lookup) == ["OG1"]
+    assert presence_lookup["OG1"].tolist() == [1, 0, 1]
+    assert presence_lookup["OG1"].index.tolist() == ["A", "B", "C"]
+    assert copy_lookup["OG1"].tolist() == [2, 0, 1]
+
+
+def test_load_candidate_lookups_from_gene_trees(monkeypatch):
+    args = namedtuple(
+        "Args",
+        [
+            "genotypes",
+            "species_column",
+            "og_column",
+            "presence_column",
+            "copy_column",
+            "gene_tree_dir",
+            "species_list",
+        ],
+    )(
+        None,
+        "Species",
+        "orthogroup_id",
+        "presence",
+        "copy_number",
+        "trees",
+        "species.txt",
+    )
+    hits = pd.DataFrame({"orthogroup_id": ["OG1", "OG2", "OG1"]})
+    captured = {}
+
+    def fake_build_lookup(og_ids, gene_tree_dir, species_list, presence_col, copy_col):
+        captured["og_ids"] = list(og_ids)
+        captured["gene_tree_dir"] = gene_tree_dir
+        captured["species_list"] = species_list
+        captured["presence_col"] = presence_col
+        captured["copy_col"] = copy_col
+        return {"OG1": pd.Series([1])}, {"OG1": pd.Series([2])}
+
+    monkeypatch.setattr(vc, "build_lookup_from_gene_trees", fake_build_lookup)
+
+    presence_lookup, copy_lookup = vc.load_candidate_lookups(args, hits)
+
+    assert captured == {
+        "og_ids": ["OG1", "OG2"],
+        "gene_tree_dir": "trees",
+        "species_list": "species.txt",
+        "presence_col": "presence",
+        "copy_col": "copy_number",
+    }
+    assert presence_lookup["OG1"].iloc[0] == 1
+    assert copy_lookup["OG1"].iloc[0] == 2
 
 
 def test_load_genotypes_rejects_unusable_shape(tmp_path: Path):
@@ -192,6 +289,22 @@ def test_calibrator_and_target_branch_helpers(tmp_path: Path):
         "p": [0.2],
     }
     assert vc._extract_calibrator_for_mode(None, "presence_absence") is None
+
+    assert np.isnan(vc.lambda_quantile_from_calibrator(1.0, {"calibrator": {}}, None))
+
+
+def test_optional_ete_paths_warn_or_raise_when_dependency_missing(monkeypatch):
+    monkeypatch.setattr(vc, "Tree", None)
+
+    with pytest.raises(RuntimeError, match="ete3 is required"):
+        vc._load_tree("tree.nwk")
+    with pytest.warns(RuntimeWarning, match="ete3 not installed"):
+        assert np.isnan(vc.count_convergence("tree.nwk", {}, {}))
+    assert np.isnan(
+        vc.calculate_loco_stability(
+            "tree.nwk", pd.Series(dtype=float), pd.Series(dtype=float)
+        )
+    )
 
 
 def test_load_dating_calibrations_json_and_csv(tmp_path: Path):
@@ -549,6 +662,12 @@ def test_temporal_concordance_classes(tmp_path: Path):
     tree.write_text("((A:1,B:1)AB:1,C:1)ROOT;")
     trait_map = {"A": 1, "B": 1, "C": 0}
 
+    no_target_score, no_target_class = vc.evaluate_temporal_concordance(
+        str(tree), trait_map, {"A": 1, "B": 1, "C": 0}, []
+    )
+    assert np.isnan(no_target_score)
+    assert no_target_class == "NA"
+
     sync_score, sync_class = vc.evaluate_temporal_concordance(
         str(tree), trait_map, {"A": 1, "B": 1, "C": 0}, ["AB"]
     )
@@ -566,3 +685,34 @@ def test_temporal_concordance_classes(tmp_path: Path):
     )
     assert np.isnan(missing_score)
     assert missing_class == "Clade-Linked"
+
+
+def test_build_parser_accepts_verification_options():
+    args = vc.build_parser().parse_args(
+        [
+            "--top-hits",
+            "hits.csv",
+            "--tree",
+            "species.nwk",
+            "--phenotype",
+            "phenotypes.tsv",
+            "--phenotype-column",
+            "trait",
+            "--genotypes",
+            "genotypes.tsv",
+            "--target-branches",
+            "node1,node2",
+            "--calculate-dating",
+            "--calibrations",
+            "cal.csv",
+            "--out",
+            "verified.csv",
+        ]
+    )
+
+    assert args.top_hits == "hits.csv"
+    assert args.genotypes == "genotypes.tsv"
+    assert args.target_branches == "node1,node2"
+    assert args.calculate_dating is True
+    assert args.calibrations == "cal.csv"
+    assert args.out == "verified.csv"
