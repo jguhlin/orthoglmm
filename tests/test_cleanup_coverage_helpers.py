@@ -106,6 +106,39 @@ def test_scan_fingerprints_main_writes_csv_and_handles_empty_glob(
     assert "No files matched" in capsys.readouterr().out
 
 
+def test_scan_fingerprints_main_reports_duplicate_hashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    out = tmp_path / "scan_dups.csv"
+    for og in ("OG1", "OG2"):
+        (tmp_path / f"{og}.json").write_text(
+            json.dumps(
+                {
+                    "orthogroup_id": og,
+                    "input_fingerprint": {"sha256": "same"},
+                    "environment": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scan_fingerprints",
+            "--glob",
+            str(tmp_path / "OG*.json"),
+            "--out",
+            str(out),
+        ],
+    )
+
+    scan_fingerprints_main()
+
+    assert pd.read_csv(out)["dup_count"].tolist() == [2, 2]
+    assert "duplicate input fingerprints across 1 hashes" in capsys.readouterr().out
+
+
 def test_top_candidates_selects_present_columns_and_validates_priority(tmp_path: Path):
     df = pd.DataFrame(
         {
