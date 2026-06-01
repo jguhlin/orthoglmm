@@ -116,6 +116,10 @@ def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
             "--hog-prune-similarity",
             str(getattr(args, "hog_prune_similarity", 0.95)),
         ]
+        cmd += ["--hog-max-per-parent", str(getattr(args, "hog_max_per_parent", 0))]
+        cmd += ["--hog-levels", str(getattr(args, "hog_levels", "auto"))]
+        if not getattr(args, "include_orthogroups", True):
+            cmd += ["--no-include-orthogroups"]
         if not getattr(args, "include_hogs", True):
             cmd += ["--no-include-hogs"]
         if not getattr(args, "include_duplications", True):
@@ -423,10 +427,13 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
             # count_matrix_sep = "\\t"
 
             [features]
+            include_orthogroups = true
             include_hogs = true
             include_duplications = true
             include_xenologs = true
             hog_prune_similarity = 0.95
+            hog_max_per_parent = 0
+            hog_levels = "auto"
 
             [covariates]
             # covariate_columns = ["GC"]
@@ -462,10 +469,13 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
         # count_matrix_sep: "\\t"
 
         # OrthoFinder feature defaults.
+        include_orthogroups: true
         include_hogs: true
         include_duplications: true
         include_xenologs: true
         hog_prune_similarity: 0.95
+        hog_max_per_parent: 0
+        hog_levels: auto
 
         # Recommended for structured binary traits. If omitted, auto calibration
         # falls back to phylo_matched instead of requiring a species tree.
@@ -654,6 +664,12 @@ Examples:
         help="Optional feature metadata TSV for --feature-matrix",
     )
     genes.add_argument(
+        "--include-orthogroups",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include flat OrthoFinder orthogroup count features",
+    )
+    genes.add_argument(
         "--include-hogs",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -676,6 +692,17 @@ Examples:
         type=float,
         default=0.95,
         help="Jaccard threshold for phenotype-blind HOG pruning",
+    )
+    genes.add_argument(
+        "--hog-max-per-parent",
+        type=int,
+        default=0,
+        help="Maximum HOG representatives per parent orthogroup after pruning (0=unlimited)",
+    )
+    genes.add_argument(
+        "--hog-levels",
+        default="auto",
+        help="HOG levels to scan: auto, all, or comma-separated levels such as N1,N25",
     )
 
     # ── Optional inputs ──────────────────────────────────────────

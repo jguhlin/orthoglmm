@@ -126,9 +126,32 @@ def test_global_and_toolkit_row_helpers():
     row = rows[0]
     assert row["orthogroup_id"] == "OG1"
     assert row["global_pa_z_score"] == 4.0
+    assert row["global_presence_z_score"] == 4.0
     assert row["node_significant_count"] == 1
     assert row["node_labels"] == "n1"
     assert row["formicidae_n"] == 4
+
+
+def test_global_stats_handles_dynamic_modes():
+    mod = _load_module()
+    stats_df = pd.DataFrame(
+        {
+            "orthogroup_id": ["D1", "D1", "D1"],
+            "test_mode": [
+                "duplication_presence",
+                "duplication_count",
+                "xenolog_count",
+            ],
+            "z_score": [2.0, -4.0, 1.0],
+            "fdr": [0.2, 0.01, 0.5],
+        }
+    )
+
+    out = mod._global_stats(stats_df, "D1")
+
+    assert out["global_duplication_presence_z_score"] == 2.0
+    assert out["global_duplication_count_z_score"] == -4.0
+    assert out["global_xenolog_count_fdr"] == 0.5
 
 
 def test_top_ogs_and_trait_loading_edges(tmp_path):

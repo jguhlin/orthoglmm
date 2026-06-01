@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import csv
 import re
 from pathlib import Path
 
@@ -44,6 +45,16 @@ def orthogroups_table_path(results_dir: str | Path) -> Path | None:
     )
 
 
+def orthogroup_counts_path(results_dir: str | Path) -> Path | None:
+    base = Path(results_dir)
+    return _find_first_existing(
+        [
+            base / "Orthogroups" / "Orthogroups.GeneCount.tsv",
+            base / "Orthogroups.GeneCount.tsv",
+        ]
+    )
+
+
 def duplication_table_path(results_dir: str | Path) -> Path | None:
     base = Path(results_dir)
     return _find_first_existing(
@@ -54,7 +65,14 @@ def duplication_table_path(results_dir: str | Path) -> Path | None:
     )
 
 
-def hog_table_paths(results_dir: str | Path) -> list[Path]:
+def _natural_hog_key(path: Path) -> tuple[int, str]:
+    match = re.search(r"N(\d+)$", path.stem)
+    return (int(match.group(1)) if match else 10**9, path.name)
+
+
+def hog_table_paths(
+    results_dir: str | Path, levels: str | list[str] | None = None
+) -> list[Path]:
     base = Path(results_dir)
     candidates = [
         base / "Phylogenetic_Hierarchical_Orthogroups",
@@ -66,7 +84,17 @@ def hog_table_paths(results_dir: str | Path) -> list[Path]:
             paths.extend(sorted(candidate.glob("N*.tsv")))
         elif candidate.exists():
             paths.append(candidate)
-    return sorted(set(paths))
+    paths = sorted(set(paths), key=_natural_hog_key)
+    if levels is None or levels == "all":
+        return paths
+    if levels == "auto":
+        return paths[:1]
+    wanted = {
+        str(level).strip().removesuffix(".tsv")
+        for level in (levels.split(",") if isinstance(levels, str) else levels)
+        if str(level).strip()
+    }
+    return [path for path in paths if path.stem in wanted]
 
 
 def xenolog_paths(results_dir: str | Path) -> list[Path]:
@@ -103,43 +131,109 @@ def build_gene_maps(
     return gene_to_species, gene_to_og
 
 
+def parse_orthogroups(
+    results_dir: str | Path, species_list: list[str]
+) -> FeatureMatrixBundle:
+    """Parse OrthoFinder flat orthogroup gene counts."""
+
+    path = orthogroup_counts_path(results_dir)
+    if path is None:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+    df = pd.read_csv(path, sep="\t")
+    if df.empty:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+    first_col = df.columns[0]
+    counts = df.rename(columns={first_col: "feature_id"})
+    metadata = pd.DataFrame(
+        {
+            "feature_id": counts["feature_id"].astype(str),
+            "feature_type": "orthogroup",
+            "parent_orthogroup_id": counts["feature_id"].astype(str),
+            "source_file": str(path),
+        }
+    )
+    return bundle_from_count_dataframe(counts, species_list, metadata=metadata)
+
+
 def parse_hogs(
     results_dir: str | Path,
     species_list: list[str],
     *,
     prune_similarity: float = 0.95,
+    max_per_parent: int = 0,
+    levels: str | list[str] | None = None,
 ) -> FeatureMatrixBundle:
     """Parse OrthoFinder HOG tables into species count features."""
 
-    rows: list[dict] = []
-    meta_rows: list[dict] = []
-    for path in hog_table_paths(results_dir):
-        df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
-        if df.empty:
-            continue
-        id_col = "HOG" if "HOG" in df.columns else df.columns[0]
-        og_col = "OG" if "OG" in df.columns else None
-        species_cols = [sp for sp in species_list if sp in df.columns]
-        level = path.stem
-        for _, row in df.iterrows():
-            feature_id = _standard_id(row[id_col])
-            if not feature_id:
-                continue
-            count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
-            for species in species_list:
-                count_row[species] = len(_split_genes(row[species])) if species in species_cols else 0
-            rows.append(count_row)
-            parent = _standard_id(row[og_col]) if og_col else feature_id.split(".")[0]
-            meta_rows.append(
-                {
-                    "feature_id": count_row["feature_id"],
-                    "feature_type": "hog",
-                    "parent_orthogroup_id": parent,
-                    "source_level": level,
-                    "source_file": str(path),
-                }
-            )
+    selected: dict[str, list[tuple[set[str], dict, dict]]] = defaultdict(list)
 
+    def _jaccard(a: set[str], b: set[str]) -> float:
+        union = len(a | b)
+        return 1.0 if union == 0 else len(a & b) / union
+
+    def _maybe_add(parent: str, mask: set[str], count_row: dict, meta_row: dict) -> None:
+        group = selected[parent]
+        for idx, (old_mask, old_row, old_meta) in enumerate(group):
+            if _jaccard(mask, old_mask) < prune_similarity:
+                continue
+            if len(mask) > len(old_mask) or (
+                len(mask) == len(old_mask)
+                and str(meta_row["feature_id"]) < str(old_meta["feature_id"])
+            ):
+                group[idx] = (mask, count_row, meta_row)
+            return
+        group.append((mask, count_row, meta_row))
+        if max_per_parent and len(group) > int(max_per_parent):
+            group.sort(key=lambda item: (-len(item[0]), str(item[2]["feature_id"])))
+            del group[int(max_per_parent) :]
+
+    for path in hog_table_paths(results_dir, levels=levels):
+        with path.open("r", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter="\t")
+            if not reader.fieldnames:
+                continue
+            id_col = "HOG" if "HOG" in reader.fieldnames else reader.fieldnames[0]
+            og_col = "OG" if "OG" in reader.fieldnames else None
+            species_cols = [sp for sp in species_list if sp in reader.fieldnames]
+            level = path.stem
+            for row in reader:
+                feature_id = _standard_id(row.get(id_col, ""))
+                if not feature_id:
+                    continue
+                count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
+                for species in species_list:
+                    count_row[species] = (
+                        len(_split_genes(row.get(species, "")))
+                        if species in species_cols
+                        else 0
+                    )
+                mask = {sp for sp in species_list if int(count_row[sp]) > 0}
+                parent = (
+                    _standard_id(row.get(og_col, ""))
+                    if og_col
+                    else feature_id.split(".")[0]
+                )
+                meta_row = (
+                    {
+                        "feature_id": count_row["feature_id"],
+                        "feature_type": "hog",
+                        "parent_orthogroup_id": parent,
+                        "source_level": level,
+                        "source_file": str(path),
+                    }
+                )
+                _maybe_add(parent, mask, count_row, meta_row)
+
+    rows = [row for entries in selected.values() for _, row, _ in entries]
+    meta_rows = [meta for entries in selected.values() for _, _, meta in entries]
     if not rows:
         return bundle_from_count_dataframe(
             pd.DataFrame(columns=["feature_id", *species_list]),
@@ -148,7 +242,7 @@ def parse_hogs(
         )
     counts = pd.DataFrame(rows)
     metadata = pd.DataFrame(meta_rows)
-    if prune_similarity < 1.0:
+    if prune_similarity < 1.0 and not max_per_parent:
         counts, metadata = prune_redundant_hogs(
             counts, metadata, species_list, similarity=float(prune_similarity)
         )
@@ -334,18 +428,27 @@ def load_orthofinder_features(
     results_dir: str | Path,
     species_list: list[str],
     *,
+    include_orthogroups: bool = True,
     include_hogs: bool = True,
     include_duplications: bool = True,
     include_xenologs: bool = True,
     hog_prune_similarity: float = 0.95,
+    hog_max_per_parent: int = 0,
+    hog_levels: str | list[str] | None = "auto",
 ) -> FeatureMatrixBundle:
     """Load all requested OrthoFinder-derived feature classes."""
 
     bundles: list[FeatureMatrixBundle] = []
+    if include_orthogroups:
+        bundles.append(parse_orthogroups(results_dir, species_list))
     if include_hogs:
         bundles.append(
             parse_hogs(
-                results_dir, species_list, prune_similarity=hog_prune_similarity
+                results_dir,
+                species_list,
+                prune_similarity=hog_prune_similarity,
+                max_per_parent=int(hog_max_per_parent or 0),
+                levels=hog_levels,
             )
         )
     if include_duplications:
@@ -366,4 +469,3 @@ def load_orthofinder_features(
         metadata=pd.concat(meta_parts, ignore_index=True),
         species_list=species_list,
     )
-

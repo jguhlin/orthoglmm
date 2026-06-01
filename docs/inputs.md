@@ -47,8 +47,14 @@ then reuses those exact normalized files through `solver_meta.json`.
 
 Supported feature classes:
 
+- Flat orthogroups from `Orthogroups/Orthogroups.GeneCount.tsv`.
 - HOGs from `Phylogenetic_Hierarchical_Orthogroups/N*.tsv`. Nested HOGs are
   pruned by default with a phenotype-blind Jaccard mask threshold of `0.95`.
+  Large datasets can also set `hog_max_per_parent` /
+  `--hog-max-per-parent` to cap representatives per parent orthogroup.
+  `hog_levels = "auto"` scans the first representative HOG level; set
+  `hog_levels = "all"` or a comma-separated list such as `"N1,N25"` for
+  broader scans.
 - Duplication events from `Gene_Duplication_Events/Duplications.tsv`. The
   solver emits both event-level features and parent-orthogroup aggregate
   duplication burden features.

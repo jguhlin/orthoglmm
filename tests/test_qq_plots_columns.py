@@ -28,6 +28,29 @@ def test_qq_plots_accepts_solver_column_names(tmp_path):
     assert (out / "qq_copynumber_iso.png").exists()
 
 
+def test_qq_plots_discovers_dynamic_solver_modes(tmp_path):
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["D1", "D2", "X1"],
+            "test_mode": [
+                "duplication_presence",
+                "duplication_count",
+                "xenolog_count",
+            ],
+            "p_val_calibrated": [0.5, 0.8, 0.2],
+        }
+    )
+    summary = tmp_path / "summary.csv"
+    df.to_csv(summary, index=False)
+
+    out = tmp_path / "qq"
+    qp.main(argv=["--summary_csv", str(summary), "--outdir", str(out)])
+
+    assert (out / "qq_duplication_presence_iso.png").exists()
+    assert (out / "qq_duplication_count_iso.png").exists()
+    assert (out / "qq_xenolog_count_iso.png").exists()
+
+
 def test_lambda_gc_computes_and_handles_nan():
     p = np.array([0.5, 0.6, 0.9])
     lam = qp._lambda_gc_from_p(p)
@@ -68,10 +91,11 @@ def test_summary_test_mapping_accepts_legacy_and_solver_columns():
     assert mapping["gene_presence_enrichment"] == "presence"
 
     test_col, mapping = qp._summary_test_mapping(
-        pd.DataFrame({"test_mode": ["copy_number"]})
+        pd.DataFrame({"test_mode": ["copy_number", "duplication_count"]})
     )
     assert test_col == "test_mode"
     assert mapping["copy_number"] == "copynumber"
+    assert mapping["duplication_count"] == "duplication_count"
 
     with pytest.raises(KeyError, match="test_mode"):
         qp._summary_test_mapping(pd.DataFrame({"p": [0.1]}))

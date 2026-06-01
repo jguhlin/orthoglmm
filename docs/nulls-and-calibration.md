@@ -11,7 +11,7 @@ For highly structured binary traits, evaluate calibration with the tail-centric 
 1. Estimate the trait null model or choose a permutation scheme that preserves the required phylogenetic structure.
 2. Generate matched null inputs. For ordinary traits this may mean null phenotypes. For highly structured binary traits, the preferred scheme is `fixed_trait_clade`: hold the observed phenotype fixed and clade-shuffle orthogroup predictors.
 3. Rerun the same deterministic solver used for screening and collect null `z_beta` values separately for each `test_mode`.
-4. For each mode (`presence_absence`, `copy_number`), compare observed `|z|` to the relevant solver-null `|z|` distribution and compute empirical mid-p values. The preferred high-throughput path uses representative orthogroup bins; the legacy global path may fit an isotonic decreasing mapping only when the pooled null is large enough.
+4. For each `test_mode`, compare observed `|z|` to the relevant solver-null `|z|` distribution and compute empirical mid-p values. Standard OG/HOG rows emit `presence_absence` and `copy_number`; duplication rows emit `duplication_presence` and `duplication_count`; putative xenolog burden rows emit `xenolog_presence` and `xenolog_count`. The preferred high-throughput path uses representative feature bins; the legacy global path may fit an isotonic decreasing mapping only when the pooled null is large enough.
 5. Validate the fitted calibrator on held-out null runs with QQ, `lambda_gc`, and uniform-p diagnostics before treating the resulting p-values as inferential.
 
 ## MathJax form
@@ -82,6 +82,14 @@ The calibrator JSON now records every test mode independently:
       "lambda_gc_calibrated": 1.04,
       "z": [...],
       "p": [...]
+    },
+    "duplication_presence": {
+      "mode": "solver_permutation_pooled_isotonic",
+      "z_input": "abs_z_score",
+      "solver_null_scheme": "fixed_trait_clade",
+      "solver_null_binning": "matched",
+      "z": [...],
+      "p": [...]
     }
   },
   "presence": {"$ref": "modes.presence_absence"},
@@ -89,7 +97,7 @@ The calibrator JSON now records every test mode independently:
 }
 ```
 
-The top-level `presence` / `copynumber` aliases keep legacy tooling working, while `modes{}` exposes every raw block for downstream QC. Any fallback path should be treated as a diagnostic aid unless it has been validated against held-out null runs.
+The top-level `presence` / `copynumber` aliases keep legacy tooling working, while `modes{}` exposes every raw block for downstream QC. New feature modes are recorded by their exact `test_mode` names. Any fallback path should be treated as a diagnostic aid unless it has been validated against held-out null runs.
 
 ## Alternative null modes
 - `solver_permutation`: rerun the solver on matched null inputs and calibrate on pooled null solver statistics. This is the preferred current backend.
@@ -102,10 +110,10 @@ The top-level `presence` / `copynumber` aliases keep legacy tooling working, whi
 - `clade`: block-wise nulls respecting monophyletic partitions (requires `--species-tree`, `--clade-blocks`).
 
 ## Representative OG bins
-Matched solver calibration assigns observed OGs and representative null OGs to bins before computing empirical mid-p values. Hybrid calibration uses those bins for presence/absence and pools copy-number null z-scores globally:
+Matched solver calibration assigns observed features and representative null features to bins before computing empirical mid-p values. Hybrid calibration uses those bins for presence-like modes and pools count-like null z-scores globally:
 
-- `presence_absence`: fixed prevalence bins, controlled by `--solver-presence-bins`.
-- `copy_number`: a mean-count by zero-fraction grid, controlled by `--solver-copy-bins`.
+- Presence-like modes (`presence_absence`, `duplication_presence`, `xenolog_presence`): fixed prevalence bins, controlled by `--solver-presence-bins`.
+- Count-like modes (`copy_number`, `duplication_count`, `xenolog_count`): a mean-count by zero-fraction grid, controlled by `--solver-copy-bins`.
 
 Each non-empty bin contributes up to `--solver-reps-per-bin` representative OGs, capped by `--solver-null-ogs`. Per-row output records `calibration_bin`, `calibration_null_pool_size`, `calibration_null_scheme`, and `calibration_null_binning` so downstream QC can find global fallbacks or thin bins.
 
@@ -121,4 +129,4 @@ where \(P\) maps species to their monophyletic block index. Optional iid noise w
     Pooling presence and copy-number nulls leads to QQ distortion. Always calibrate per mode.
 
 !!! note
-    Matrix mode (no gene trees) uses the same test modes (`presence_absence`, `copy_number`) and species covariance as the tree-based solver. The same solver-statistic calibration design applies as long as the null reruns match the screening solver path.
+    Matrix mode (no gene trees) uses the same solver-statistic calibration design as tree and OrthoFinder feature mode, as long as the null reruns match the screening solver path and calibrate each `test_mode` separately.

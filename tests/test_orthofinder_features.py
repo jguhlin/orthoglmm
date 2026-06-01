@@ -12,9 +12,11 @@ from orthoglmm.feature_matrix import (
     write_feature_bundle,
 )
 from orthoglmm.orthofinder_features import (
+    hog_table_paths,
     load_orthofinder_features,
     parse_duplications,
     parse_hogs,
+    parse_orthogroups,
     parse_xenologs,
 )
 from scripts.run_ridge_solver import _solve_for_feature_row
@@ -63,6 +65,54 @@ def test_hog_parser_counts_and_prunes_redundant_masks(tmp_path: Path):
     assert set(bundle.metadata["feature_type"]) == {"hog"}
 
 
+def test_hog_parser_can_cap_representatives_per_parent(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path)
+    (tmp_path / "Phylogenetic_Hierarchical_Orthogroups" / "N1.tsv").write_text(
+        "HOG\tOG\tA\tB\tC\n"
+        "HOG0001_a\tOG0001\tA_g1\t\t\n"
+        "HOG0001_b\tOG0001\t\tB_g1\t\n"
+        "HOG0001_c\tOG0001\t\t\tC_g1\n"
+    )
+
+    bundle = parse_hogs(
+        tmp_path, ["A", "B", "C"], prune_similarity=0.95, max_per_parent=2
+    )
+
+    og1 = bundle.metadata.loc[
+        bundle.metadata["parent_orthogroup_id"].eq("OG0001"), "feature_id"
+    ].tolist()
+    assert len(og1) == 2
+
+
+def test_hog_level_selection_auto_all_and_explicit(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path)
+    (tmp_path / "Phylogenetic_Hierarchical_Orthogroups" / "N2.tsv").write_text(
+        "HOG\tOG\tA\tB\tC\nHOG0003\tOG0003\tA_g1\t\t\n"
+    )
+
+    assert [p.stem for p in hog_table_paths(tmp_path, levels="auto")] == ["N0"]
+    assert [p.stem for p in hog_table_paths(tmp_path, levels="N2")] == ["N2"]
+    assert [p.stem for p in hog_table_paths(tmp_path, levels="all")] == ["N0", "N2"]
+
+
+def test_orthogroup_parser_reads_flat_gene_counts(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path)
+    (tmp_path / "Orthogroups" / "Orthogroups.GeneCount.tsv").write_text(
+        "Orthogroup\tA\tB\tC\tTotal\n"
+        "OG0001\t2\t1\t1\t4\n"
+        "OG0002\t1\t0\t1\t2\n"
+    )
+
+    bundle = parse_orthogroups(tmp_path, ["A", "B", "C"])
+
+    assert bundle.counts["feature_id"].tolist() == ["OG0001", "OG0002"]
+    assert bundle.counts[["A", "B", "C"]].to_numpy().tolist() == [
+        [2.0, 1.0, 1.0],
+        [1.0, 0.0, 1.0],
+    ]
+    assert set(bundle.metadata["feature_type"]) == {"orthogroup"}
+
+
 def test_duplication_parser_emits_event_and_orthogroup_burden(tmp_path: Path):
     _write_orthofinder_fixture(tmp_path)
 
@@ -89,6 +139,9 @@ def test_xenolog_parser_aggregates_putative_burdens(tmp_path: Path):
 
 def test_orthofinder_feature_bundle_round_trips(tmp_path: Path):
     _write_orthofinder_fixture(tmp_path / "Results")
+    (tmp_path / "Results" / "Orthogroups" / "Orthogroups.GeneCount.tsv").write_text(
+        "Orthogroup\tA\tB\tC\tTotal\nOG0001\t2\t1\t1\t4\n"
+    )
     bundle = load_orthofinder_features(tmp_path / "Results", ["A", "B", "C"])
 
     paths = write_feature_bundle(bundle, tmp_path / "out", source={"kind": "test"})
@@ -100,6 +153,7 @@ def test_orthofinder_feature_bundle_round_trips(tmp_path: Path):
 
     assert len(feature_ids) == len(bundle.counts)
     assert counts.shape == (len(bundle.counts), 3)
+    assert "OG0001" in feature_ids
     assert any(meta["feature_type"] == "duplication_event" for meta in metadata.values())
     assert Path(paths["feature_manifest"]).exists()
 
@@ -158,4 +212,3 @@ def test_solve_for_feature_row_emits_dynamic_modes_without_refitting_shapes():
     ]
     assert {row["feature_type"] for row in rows} == {"duplication_event"}
     assert {row["parent_orthogroup_id"] for row in rows} == {"OG1"}
-

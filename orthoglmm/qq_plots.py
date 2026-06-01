@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -92,19 +93,45 @@ def _summary_test_mapping(df: pd.DataFrame) -> tuple[str, dict[str, str]]:
             "gene_copynumber_enrichment": "copynumber",
         }
     if "test_mode" in df.columns:
-        return "test_mode", {
+        mapping = {
             "presence_absence": "presence",
             "copy_number": "copynumber",
         }
+        for mode in sorted(df["test_mode"].dropna().astype(str).unique()):
+            mapping.setdefault(mode, _mode_label(mode))
+        return "test_mode", mapping
     raise KeyError("summary_csv must have `test` or `test_mode` column")
+
+
+def _mode_label(mode: str) -> str:
+    """Return a stable, filename-safe label for a solver test mode."""
+
+    aliases = {
+        "presence_absence": "presence",
+        "copy_number": "copynumber",
+    }
+    mode = str(mode)
+    if mode in aliases:
+        return aliases[mode]
+    label = re.sub(r"[^A-Za-z0-9]+", "_", mode.strip().lower()).strip("_")
+    return label or "mode"
+
+
+def _summary_mode_groups(test_map: dict[str, str]) -> list[tuple[str, list[str]]]:
+    """Return canonical QQ groups in deterministic order."""
+
+    grouped: dict[str, list[str]] = {}
+    for key, label in test_map.items():
+        grouped.setdefault(str(label), []).append(str(key))
+    preferred = ["presence", "copynumber"]
+    labels = [label for label in preferred if label in grouped]
+    labels.extend(sorted(label for label in grouped if label not in set(preferred)))
+    return [(label, sorted(grouped[label])) for label in labels]
 
 
 def _plot_summary_qq(df: pd.DataFrame, outdir: Path) -> None:
     test_col, test_map = _summary_test_mapping(df)
-    for label, test_key in [
-        ("presence", [k for k, v in test_map.items() if v == "presence"]),
-        ("copynumber", [k for k, v in test_map.items() if v == "copynumber"]),
-    ]:
+    for label, test_key in _summary_mode_groups(test_map):
         sub = df[df[test_col].isin(test_key)].copy()
         # Bayesian p
         if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():

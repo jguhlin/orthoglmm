@@ -641,10 +641,13 @@ def _feature_paths_from_orthofinder(args: argparse.Namespace, prep: dict) -> dic
     bundle = load_orthofinder_features(
         args.orthofinder_results,
         list(prep["species_list"]),
+        include_orthogroups=bool(args.include_orthogroups),
         include_hogs=bool(args.include_hogs),
         include_duplications=bool(args.include_duplications),
         include_xenologs=bool(args.include_xenologs),
         hog_prune_similarity=float(args.hog_prune_similarity),
+        hog_max_per_parent=int(args.hog_max_per_parent),
+        hog_levels=args.hog_levels,
     )
     return write_feature_bundle(
         bundle,
@@ -652,10 +655,13 @@ def _feature_paths_from_orthofinder(args: argparse.Namespace, prep: dict) -> dic
         prefix="orthofinder_features",
         source={
             "orthofinder_results": args.orthofinder_results,
+            "include_orthogroups": bool(args.include_orthogroups),
             "include_hogs": bool(args.include_hogs),
             "include_duplications": bool(args.include_duplications),
             "include_xenologs": bool(args.include_xenologs),
             "hog_prune_similarity": float(args.hog_prune_similarity),
+            "hog_max_per_parent": int(args.hog_max_per_parent),
+            "hog_levels": args.hog_levels,
         },
     )
 
@@ -832,6 +838,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional metadata TSV for --feature-matrix",
     )
     p.add_argument(
+        "--include-orthogroups",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include flat OrthoFinder orthogroup count features",
+    )
+    p.add_argument(
         "--include-hogs",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -854,6 +866,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.95,
         help="Jaccard similarity threshold for phenotype-blind HOG pruning",
+    )
+    p.add_argument(
+        "--hog-max-per-parent",
+        type=int,
+        default=0,
+        help="Maximum HOG representatives per parent orthogroup after pruning (0=unlimited)",
+    )
+    p.add_argument(
+        "--hog-levels",
+        default="auto",
+        help="HOG levels to scan: auto (first/root-level file), all, or comma-separated levels such as N1,N25",
     )
     p.add_argument("--ridge-lambda", type=float, default=0.25)
     p.add_argument("--neff-threshold", type=float, default=15.0)

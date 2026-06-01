@@ -450,7 +450,12 @@ def assign_modules(
     signatures = {}
     module_ids = []
     next_id = 1
-    for og in top_hits["orthogroup_id"]:
+    og_values = (
+        top_hits["parent_orthogroup_id"]
+        if "parent_orthogroup_id" in top_hits.columns
+        else top_hits["orthogroup_id"]
+    )
+    for og in og_values:
         vec = tuple(presence_lookup.get(og, []))
         if vec in signatures:
             module_ids.append(signatures[vec])
@@ -504,6 +509,29 @@ def row_orthogroup(row, fallback_col: str = "OG") -> str | None:
     return getattr(row, fallback_col, None)
 
 
+def row_lookup_orthogroup(row, fallback_col: str = "OG") -> str | None:
+    """Return the parent OG used for genotype/gene-tree lookups."""
+
+    parent = getattr(row, "parent_orthogroup_id", None)
+    if parent is not None and pd.notna(parent) and str(parent).strip():
+        return str(parent)
+    return row_orthogroup(row, fallback_col)
+
+
+def is_presence_like_mode(test_mode: str | None) -> bool:
+    mode = str(test_mode or "")
+    return mode == "presence_absence" or mode.endswith("_presence")
+
+
+def is_count_like_mode(test_mode: str | None) -> bool:
+    mode = str(test_mode or "")
+    return mode == "copy_number" or mode.endswith("_count")
+
+
+def is_content_feature_mode(test_mode: str | None) -> bool:
+    return is_presence_like_mode(test_mode) or is_count_like_mode(test_mode)
+
+
 def calculate_candidate_metrics(
     *,
     row,
@@ -530,13 +558,13 @@ def calculate_candidate_metrics(
     if gene_presence is not None:
         t_vec, g_vec, _ = _align_vectors(trait, gene_presence)
         if t_vec is not None:
-            if test_mode in ("presence_absence", "copy_number"):
+            if is_content_feature_mode(test_mode):
                 spec_val = calculate_specificity(t_vec, g_vec)
                 conv_val = count_convergence(
                     tree_path, trait.to_dict(), gene_presence.to_dict()
                 )
             loco_val = calculate_loco_stability(tree_path, trait, gene_presence)
-            if target_branches and test_mode in ("presence_absence", "copy_number"):
+            if target_branches and is_content_feature_mode(test_mode):
                 temp_score, temp_class = evaluate_temporal_concordance(
                     tree_path,
                     trait.to_dict(),
@@ -544,7 +572,7 @@ def calculate_candidate_metrics(
                     target_branches,
                 )
 
-    if gene_copy is not None and test_mode == "presence_absence":
+    if gene_copy is not None and is_presence_like_mode(test_mode):
         t_vec, c_vec, _ = _align_vectors(trait, gene_copy)
         dosage_val = calculate_dosage_z_score(c_vec, t_vec)
 
@@ -676,11 +704,13 @@ def build_verified_candidates_df(
     out_rows = []
     for row in hits.itertuples(index=False):
         og = row_orthogroup(row, args.og_column)
+        lookup_og = row_lookup_orthogroup(row, args.og_column)
         test_mode = getattr(row, "test_mode", "presence_absence")
-        gene_presence = presence_lookup.get(og)
-        gene_copy = copy_lookup.get(og)
+        gene_presence = presence_lookup.get(lookup_og)
+        gene_copy = copy_lookup.get(lookup_og)
 
         rec = row._asdict() if hasattr(row, "_asdict") else dict(row)
+        rec.setdefault("lookup_orthogroup_id", lookup_og)
         rec.update(
             calculate_candidate_metrics(
                 row=row,
@@ -696,7 +726,9 @@ def build_verified_candidates_df(
         )
         rec.update(
             {
-                "rf_importance_rank": (rf_rank_map.get(og) if rf_rank_map else np.nan),
+                "rf_importance_rank": (
+                    rf_rank_map.get(lookup_og) if rf_rank_map else np.nan
+                ),
                 "trait_origin_node": dating_data.get("trait_origin_node"),
                 "trait_origin_age": dating_data.get("trait_origin_age"),
                 "trait_origin_age_unit": dating_data.get("trait_origin_age_unit"),
@@ -727,8 +759,13 @@ def prepare_verified_candidates(args: argparse.Namespace) -> pd.DataFrame:
     presence_lookup, copy_lookup = load_candidate_lookups(args, hits)
     calibrator_obj = load_optional_calibrator(args.calibrator)
     target_branches = parse_target_branches(args.target_branches)
+    rf_ogs = (
+        hits["parent_orthogroup_id"].dropna().astype(str).unique().tolist()
+        if "parent_orthogroup_id" in hits.columns
+        else list(hits[args.og_column].unique())
+    )
     rf_rank_map = compute_rf_importance(
-        trait, presence_lookup, list(hits[args.og_column].unique())
+        trait, presence_lookup, rf_ogs
     )
     dating_data = calculate_dating_summary(args, tree_path, trait)
     return build_verified_candidates_df(

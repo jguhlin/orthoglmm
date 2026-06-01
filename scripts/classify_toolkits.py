@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -74,10 +75,14 @@ def _top_ogs(
 def _global_stats(df: pd.DataFrame, og: str) -> dict[str, object]:
     out: dict[str, object] = {}
     sub = df.loc[df["orthogroup_id"].astype(str).eq(str(og))]
-    for mode, prefix in [
-        ("presence_absence", "global_pa_"),
-        ("copy_number", "global_cn_"),
-    ]:
+    if sub.empty or "test_mode" not in sub.columns:
+        return out
+    alias_prefix = {
+        "presence_absence": "global_pa_",
+        "copy_number": "global_cn_",
+    }
+    for mode in sorted(sub["test_mode"].dropna().astype(str).unique()):
+        prefix = f"global_{_mode_prefix(mode)}_"
         m = sub.loc[sub["test_mode"].astype(str).eq(mode)]
         if m.empty:
             continue
@@ -92,7 +97,23 @@ def _global_stats(df: pd.DataFrame, og: str) -> dict[str, object]:
             "calibration_bin",
         ]:
             out[prefix + col] = row[col] if col in row.index else np.nan
+            if mode in alias_prefix:
+                out[alias_prefix[mode] + col] = out[prefix + col]
     return out
+
+
+def _mode_prefix(mode: str) -> str:
+    """Return a stable prefix for mode-specific output columns."""
+
+    aliases = {
+        "presence_absence": "presence",
+        "copy_number": "copynumber",
+    }
+    mode = str(mode)
+    if mode in aliases:
+        return aliases[mode]
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", mode.strip().lower()).strip("_")
+    return prefix or "mode"
 
 
 def _clade_stats(

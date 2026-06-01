@@ -477,6 +477,98 @@ def test_calculate_candidate_metrics_warns_on_bad_calibrator():
     assert np.isnan(metrics["lambda_null_quantile"])
 
 
+def test_dynamic_modes_use_content_metrics_and_presence_dosage(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(vc, "count_convergence", lambda *args: 3)
+    monkeypatch.setattr(vc, "calculate_loco_stability", lambda *args: 0.8)
+    monkeypatch.setattr(
+        vc,
+        "evaluate_temporal_concordance",
+        lambda *args: calls.setdefault("temporal", (0.7, "Concordant")),
+    )
+    Row = namedtuple("Row", ["z_score"])
+    trait = pd.Series([1.0, 0.0, 0.0, 1.0, 0.0, 1.0], index=list("ABCDEF"))
+    gene_presence = pd.Series([1, 0, 1, 1, 0, 0], index=list("ABCDEF"))
+    gene_copy = pd.Series([3, 3, 3, 3, 3, 1], index=list("ABCDEF"))
+
+    presence_metrics = vc.calculate_candidate_metrics(
+        row=Row(1.0),
+        og="DUP:OG1:1",
+        test_mode="duplication_presence",
+        trait=trait,
+        tree_path="unused.nwk",
+        gene_presence=gene_presence,
+        gene_copy=gene_copy,
+        calibrator_obj=None,
+        target_branches=["node"],
+    )
+    count_metrics = vc.calculate_candidate_metrics(
+        row=Row(1.0),
+        og="XENOLOG_OG:OG1",
+        test_mode="xenolog_count",
+        trait=trait,
+        tree_path="unused.nwk",
+        gene_presence=gene_presence,
+        gene_copy=gene_copy,
+        calibrator_obj=None,
+        target_branches=["node"],
+    )
+
+    assert presence_metrics["n_independent_events"] == 3
+    assert presence_metrics["temporal_concordance"] == 0.7
+    assert np.isfinite(presence_metrics["dosage_z_score"])
+    assert count_metrics["n_independent_events"] == 3
+    assert np.isnan(count_metrics["dosage_z_score"])
+
+
+def test_verified_candidates_use_parent_orthogroup_for_feature_rows(monkeypatch):
+    args = namedtuple("Args", ["og_column"])("orthogroup_id")
+    hits = pd.DataFrame(
+        {
+            "orthogroup_id": ["DUP:OG1:1"],
+            "parent_orthogroup_id": ["OG1"],
+            "test_mode": ["duplication_presence"],
+            "z_score": [3.0],
+            "p_val_calibrated": [0.01],
+        }
+    )
+    presence_lookup = {"OG1": pd.Series([1, 0], index=["A", "B"])}
+    copy_lookup = {"OG1": pd.Series([2, 0], index=["A", "B"])}
+    captured = {}
+
+    def fake_metrics(**kwargs):
+        captured.update(kwargs)
+        return {
+            "n_independent_events": 1,
+            "specificity": 0.5,
+            "bridge_weight_impact": np.nan,
+            "loco_stability": 1.0,
+            "lambda_null_quantile": np.nan,
+            "dosage_z_score": 0.0,
+            "temporal_concordance": np.nan,
+            "event_classification": "NA",
+        }
+
+    monkeypatch.setattr(vc, "calculate_candidate_metrics", fake_metrics)
+    out = vc.build_verified_candidates_df(
+        hits=hits,
+        args=args,
+        trait=pd.Series([1.0, 0.0], index=["A", "B"]),
+        tree_path="tree.nwk",
+        presence_lookup=presence_lookup,
+        copy_lookup=copy_lookup,
+        calibrator_obj=None,
+        target_branches=[],
+        rf_rank_map={"OG1": 4},
+        dating_data={},
+    )
+
+    assert captured["og"] == "DUP:OG1:1"
+    assert captured["gene_presence"].equals(presence_lookup["OG1"])
+    assert out.loc[0, "lookup_orthogroup_id"] == "OG1"
+    assert out.loc[0, "rf_importance_rank"] == 4
+
+
 def test_build_verified_candidates_df_ranks_and_adds_optional_metadata(monkeypatch):
     args = namedtuple("Args", ["og_column"])("orthogroup_id")
     hits = pd.DataFrame(
