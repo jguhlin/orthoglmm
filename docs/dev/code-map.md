@@ -6,6 +6,7 @@ This page walks through every top-level module/script so you can find the right 
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
+| `orthoglmm/solver_core.py` | Core fixed-covariance PQL/Laplace GLMM fit orchestration. |
 | `orthoglmm/solver_elastic.py` | Experimental elastic branch-length GLMM solver and optional elastic kernel import. |
 | `orthoglmm/solver_fallback.py` | Non-phylogenetic ridge/GLM fallback and warm-start helpers used by solver guard paths and fast nulls. |
 | `orthoglmm/solver_firth.py` | Firth-style fixed-effect refits used to stabilize separation-prone Bernoulli fits. |
