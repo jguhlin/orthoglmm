@@ -41,6 +41,19 @@ This is the primary discovery analysis. It tests orthogroup presence/absence
 and copy number against the phenotype, then calibrates the genome-wide results
 with solver-rerun null statistics.
 
+When the config uses `orthofinder_results = "Results_*"`, the same pipeline
+also runs the default hierarchical feature set:
+
+- HOG presence/copy-number features, with near-identical nested HOG masks
+  pruned before solving.
+- Duplication event and duplication-burden features.
+- Putative xenolog burden features.
+
+Those additional modes are prioritization and localization layers for genome
+content evolution. They are useful for supplemental candidate lists and
+follow-up hypotheses, but they should be described as HOG, duplication-retention,
+and putative-xenolog burden tests rather than GWAS.
+
 For structured binary traits, include a species tree in the TOML. With
 `solver_null_scheme = "auto"`, this selects `fixed_trait_clade`; otherwise the
 pipeline falls back to `phylo_matched`.

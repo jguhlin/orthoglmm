@@ -36,6 +36,35 @@ dropping species where `BUSCO` is missing and removing the entire column if \(\s
 ## Orthogroup trees
 - Files like `OG0000123_tree.txt` (Newick). Deterministic solver expects duplicates/losses encoded via branch labels.
 
+## OrthoFinder feature inputs
+`pixi run pipeline` and `scripts/run_ridge_solver.py` can use an OrthoFinder
+`Results_*` directory directly via `orthofinder_results` in TOML or
+`--orthofinder-results` on the CLI. The runner normalizes OrthoFinder outputs
+into `orthofinder_features_matrix.tsv`,
+`orthofinder_features_metadata.tsv`, and
+`orthofinder_features_manifest.json` beside the solver output; calibration
+then reuses those exact normalized files through `solver_meta.json`.
+
+Supported feature classes:
+
+- HOGs from `Phylogenetic_Hierarchical_Orthogroups/N*.tsv`. Nested HOGs are
+  pruned by default with a phenotype-blind Jaccard mask threshold of `0.95`.
+- Duplication events from `Gene_Duplication_Events/Duplications.tsv`. The
+  solver emits both event-level features and parent-orthogroup aggregate
+  duplication burden features.
+- Putative xenolog burdens from `Putative_Xenologs/`. These are exploratory
+  burden tests and are labelled as putative in metadata.
+
+The resulting solver modes are:
+
+- `presence_absence` and `copy_number` for OG/HOG count rows.
+- `duplication_presence` and `duplication_count` for duplication features.
+- `xenolog_presence` and `xenolog_count` for putative xenolog features.
+
+These are not GWAS tests. They are hierarchical orthology, duplication-retention,
+and putative-xenolog burden tests under the same phylogenetic GLMM and
+solver-rerun calibration framework.
+
 ## Null suites / calibration artifacts
 - Stored under `null_suite*/` directories as JSON or parquet; this legacy null-suite format is no longer consumed by an installed package CLI. Production calibration uses solver-rerun nulls through `scripts/calibrate.py --calibration-backend solver_permutation`.
 

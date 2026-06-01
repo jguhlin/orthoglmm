@@ -46,6 +46,11 @@ from orthoglmm.pipeline_io import (
     load_prep_bundle as _pipeline_load_prep_bundle,
     matrix_to_predictors,
 )
+from orthoglmm.feature_matrix import (
+    is_presence_mode,
+    load_feature_bundle,
+    mode_specs_for_feature,
+)
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
@@ -124,17 +129,21 @@ def _array_sha256(values: np.ndarray) -> str:
 
 
 def _selected_predictor_fingerprint(
-    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    predictor_map: dict[str, object],
     selected_ogs: list[str],
 ) -> str:
-    payload = {
-        og_id: {
-            "presence": _array_sha256(predictor_map[og_id][0]),
-            "copy_number": _array_sha256(predictor_map[og_id][1]),
-        }
-        for og_id in sorted(set(selected_ogs))
-        if og_id in predictor_map
-    }
+    payload = {}
+    for og_id in sorted(set(selected_ogs)):
+        if og_id not in predictor_map:
+            continue
+        pred = predictor_map[og_id]
+        if isinstance(pred, tuple):
+            payload[og_id] = {
+                "presence": _array_sha256(pred[0]),
+                "copy_number": _array_sha256(pred[1]),
+            }
+        else:
+            payload[og_id] = {"counts": _array_sha256(np.asarray(pred, float))}
     return hash_jsonable(payload)
 
 
@@ -395,64 +404,74 @@ def _edge_bin(value: float, edges: list[float]) -> int:
 
 
 def _build_solver_bin_metadata(
-    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    predictor_map: dict[str, object],
     candidate_ids: set[str],
     *,
     presence_bins: int,
     copy_bins: int,
+    args: argparse.Namespace | None = None,
 ) -> tuple[dict[str, dict[str, dict]], dict[str, object]]:
-    mode_meta: dict[str, dict[str, dict]] = {"presence_absence": {}, "copy_number": {}}
-    copy_means: list[float] = []
-    copy_zero_fracs: list[float] = []
+    mode_meta: dict[str, dict[str, dict]] = {}
+    count_stats: dict[str, dict[str, list[float]]] = {}
 
-    for og_id, (x_presence, x_copynumber) in predictor_map.items():
+    for og_id, predictor in predictor_map.items():
         if og_id not in candidate_ids:
             continue
-        presence = np.asarray(x_presence, dtype=float)
-        counts = np.asarray(x_copynumber, dtype=float)
-        n = max(int(presence.size), 1)
+        for mode_name, (response, _) in _mode_responses_for_predictor(
+            og_id, predictor, args
+        ).items():
+            mode_meta.setdefault(mode_name, {})
+            values = np.asarray(response, dtype=float)
+            n = max(int(values.size), 1)
+            if is_presence_mode(mode_name):
+                n_present = int(np.sum(values > 0))
+                prevalence = float(n_present / n)
+                mode_meta[mode_name][og_id] = {
+                    "bin": _presence_bin_id(prevalence, presence_bins),
+                    "prevalence": prevalence,
+                    "n_present": n_present,
+                    "valid_representative": bool(0 < n_present < n),
+                }
+            else:
+                mean_count = float(np.nanmean(values)) if values.size else float("nan")
+                zero_fraction = (
+                    float(np.mean(values <= 0)) if values.size else float("nan")
+                )
+                count_stats.setdefault(mode_name, {"means": [], "zeros": []})
+                count_stats[mode_name]["means"].append(mean_count)
+                count_stats[mode_name]["zeros"].append(zero_fraction)
+                mode_meta[mode_name][og_id] = {
+                    "mean_count": mean_count,
+                    "zero_fraction": zero_fraction,
+                    "valid_representative": bool(
+                        np.isfinite(mean_count) and np.nanvar(values) > 0
+                    ),
+                }
 
-        n_present = int(np.sum(presence > 0))
-        prevalence = float(n_present / n)
-        mode_meta["presence_absence"][og_id] = {
-            "bin": _presence_bin_id(prevalence, presence_bins),
-            "prevalence": prevalence,
-            "n_present": n_present,
-            "valid_representative": bool(0 < n_present < n),
-        }
-
-        mean_count = float(np.nanmean(counts)) if counts.size else float("nan")
-        zero_fraction = float(np.mean(counts <= 0)) if counts.size else float("nan")
-        copy_means.append(mean_count)
-        copy_zero_fracs.append(zero_fraction)
-        mode_meta["copy_number"][og_id] = {
-            "mean_count": mean_count,
-            "zero_fraction": zero_fraction,
-            "valid_representative": bool(
-                np.isfinite(mean_count) and np.nanvar(counts) > 0
-            ),
-        }
-
-    mean_edges = _quantile_edges(copy_means, copy_bins)
-    zero_edges = _quantile_edges(copy_zero_fracs, copy_bins)
-    for meta in mode_meta["copy_number"].values():
-        mean_bin = _edge_bin(float(meta["mean_count"]), mean_edges)
-        zero_bin = _edge_bin(float(meta["zero_fraction"]), zero_edges)
-        meta["bin"] = f"m{mean_bin:02d}_z{zero_bin:02d}"
-
-    bin_payload: dict[str, object] = {
-        "presence_absence": {
-            "type": "fixed_prevalence",
-            "n_bins": max(1, int(presence_bins)),
-            "edges": np.linspace(0.0, 1.0, max(1, int(presence_bins)) + 1).tolist(),
-        },
-        "copy_number": {
+    bin_payload: dict[str, object] = {}
+    for mode_name, entries in mode_meta.items():
+        if is_presence_mode(mode_name):
+            bin_payload[mode_name] = {
+                "type": "fixed_prevalence",
+                "n_bins": max(1, int(presence_bins)),
+                "edges": np.linspace(
+                    0.0, 1.0, max(1, int(presence_bins)) + 1
+                ).tolist(),
+            }
+            continue
+        stats = count_stats.get(mode_name, {"means": [], "zeros": []})
+        mean_edges = _quantile_edges(stats["means"], copy_bins)
+        zero_edges = _quantile_edges(stats["zeros"], copy_bins)
+        for meta in entries.values():
+            mean_bin = _edge_bin(float(meta["mean_count"]), mean_edges)
+            zero_bin = _edge_bin(float(meta["zero_fraction"]), zero_edges)
+            meta["bin"] = f"m{mean_bin:02d}_z{zero_bin:02d}"
+        bin_payload[mode_name] = {
             "type": "quantile_mean_count_x_zero_fraction",
             "n_bins": max(1, int(copy_bins)),
             "mean_count_edges": mean_edges,
             "zero_fraction_edges": zero_edges,
-        },
-    }
+        }
     return mode_meta, bin_payload
 
 
@@ -659,8 +678,27 @@ def _solver_result_for_mode(
 
 def _load_predictor_map(
     args: argparse.Namespace, species_list: list[str]
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    predictors: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+) -> dict[str, object]:
+    predictors: dict[str, object] = {}
+    feature_matrix = getattr(args, "feature_matrix", None)
+    feature_metadata = getattr(args, "feature_metadata", None)
+    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
+        with open(args.solver_meta) as fh:
+            meta = json.load(fh)
+        feature_matrix = feature_matrix or meta.get("feature_matrix")
+        feature_metadata = feature_metadata or meta.get("feature_metadata")
+    if feature_matrix:
+        feature_ids, counts, metadata = load_feature_bundle(
+            feature_matrix,
+            species_list,
+            metadata_path=feature_metadata,
+            sep=getattr(args, "feature_matrix_sep", "\t"),
+        )
+        args._feature_metadata_by_id = metadata
+        for feature_id, row in zip(feature_ids, counts):
+            predictors[str(feature_id)] = np.asarray(row, float)
+        return predictors
+
     if getattr(args, "count_matrix", None):
         family_ids, counts = load_count_matrix(
             args.count_matrix, species_list, sep=args.count_matrix_sep
@@ -703,20 +741,46 @@ def _load_predictor_map(
     return predictors
 
 
+def _feature_metadata_for_args(args: argparse.Namespace) -> dict[str, dict]:
+    return getattr(args, "_feature_metadata_by_id", {}) or {}
+
+
+def _mode_responses_for_predictor(
+    og_id: str, predictor: object, args: argparse.Namespace | None = None
+) -> dict[str, tuple[np.ndarray, str]]:
+    if isinstance(predictor, tuple):
+        return {
+            "presence_absence": (np.asarray(predictor[0], float), "bernoulli"),
+            "copy_number": (np.asarray(predictor[1], float), "poisson"),
+        }
+    metadata = {}
+    if args is not None:
+        metadata = _feature_metadata_for_args(args).get(str(og_id), {})
+    feature_type = str(metadata.get("feature_type", "orthogroup"))
+    return {
+        mode: (np.asarray(response, float), family)
+        for mode, response, family in mode_specs_for_feature(
+            np.asarray(predictor, float), feature_type
+        )
+    }
+
+
 def _select_solver_null_orthogroups(
-    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
+    predictor_map: dict[str, object],
     candidate_ids: set[str],
     n_select: int,
     seed: int,
 ) -> list[str]:
     meta = []
-    for og_id, (x_presence, _) in predictor_map.items():
+    for og_id, predictor in predictor_map.items():
         if og_id not in candidate_ids:
             continue
-        n_present = int(np.sum(np.asarray(x_presence) > 0))
+        responses = _mode_responses_for_predictor(og_id, predictor)
+        first_response = next(iter(responses.values()))[0]
+        n_present = int(np.sum(np.asarray(first_response) > 0))
         if n_present <= 0:
             continue
-        prevalence = float(np.mean(np.asarray(x_presence) > 0))
+        prevalence = float(np.mean(np.asarray(first_response) > 0))
         meta.append({"og_id": og_id, "n_present": n_present, "prevalence": prevalence})
 
     if not meta:
@@ -943,6 +1007,12 @@ def _calibration_input_paths(args: argparse.Namespace) -> list[str | Path]:
     input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
     if getattr(args, "count_matrix", None):
         input_paths.append(args.count_matrix)
+    elif getattr(args, "feature_matrix", None):
+        input_paths.append(args.feature_matrix)
+        if getattr(args, "feature_metadata", None):
+            input_paths.append(args.feature_metadata)
+    elif getattr(args, "solver_meta", None):
+        input_paths.append(args.solver_meta)
     elif getattr(args, "gene_tree_list", None):
         input_paths.append(args.gene_tree_list)
     elif getattr(args, "gene_tree_glob", None):
@@ -953,9 +1023,15 @@ def _calibration_input_paths(args: argparse.Namespace) -> list[str | Path]:
 
 def _solver_fit_input_paths(args: argparse.Namespace) -> list[str | Path]:
     input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
-    if args.count_matrix:
+    if getattr(args, "count_matrix", None):
         input_paths.append(args.count_matrix)
-    elif args.gene_tree_list:
+    elif getattr(args, "feature_matrix", None):
+        input_paths.append(args.feature_matrix)
+        if getattr(args, "feature_metadata", None):
+            input_paths.append(args.feature_metadata)
+    elif getattr(args, "solver_meta", None):
+        input_paths.append(args.solver_meta)
+    elif getattr(args, "gene_tree_list", None):
         input_paths.append(args.gene_tree_list)
     else:
         input_paths.append(args.gene_tree_glob)
@@ -1151,9 +1227,23 @@ def _apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
 def _validate_solver_permutation_args(args: argparse.Namespace) -> None:
     """Validate inputs required by solver-permutation calibration."""
 
-    if not (args.gene_tree_glob or args.gene_tree_list or args.count_matrix):
+    solver_meta_has_features = False
+    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
+        try:
+            meta = json.loads(Path(args.solver_meta).read_text())
+            solver_meta_has_features = bool(meta.get("feature_matrix"))
+        except Exception:
+            solver_meta_has_features = False
+    if not (
+        args.gene_tree_glob
+        or args.gene_tree_list
+        or args.count_matrix
+        or getattr(args, "feature_matrix", None)
+        or solver_meta_has_features
+    ):
         raise ValueError(
-            "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list or --count-matrix"
+            "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list, "
+            "--count-matrix, --feature-matrix, or solver_meta.json with feature_matrix"
         )
     if args.solver_null_perms <= 0:
         raise ValueError(
@@ -1310,6 +1400,7 @@ def _solver_state(
         "pad_length": (
             args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
         ),
+        "args": args,
     }
 
     if resolved_binning == "global":
@@ -1330,24 +1421,18 @@ def _solver_state(
             candidate_ids,
             presence_bins=args.solver_presence_bins,
             copy_bins=args.solver_copy_bins,
+            args=args,
         )
         _attach_solver_raw_p_metadata(mode_meta, df)
-        selected_by_mode: dict[str, dict[str, list[str]]] = {
-            "presence_absence": _select_representatives_by_bin(
-                mode_meta["presence_absence"],
+        selected_by_mode: dict[str, dict[str, list[str]]] = {}
+        for mode_offset, (mode_name, meta_by_id) in enumerate(sorted(mode_meta.items())):
+            selected_by_mode[mode_name] = _select_representatives_by_bin(
+                meta_by_id,
                 n_select=args.solver_null_ogs,
                 reps_per_bin=args.solver_reps_per_bin,
-                seed=args.seed,
+                seed=args.seed + mode_offset,
                 min_raw_p=args.solver_representative_min_raw_p,
-            ),
-            "copy_number": _select_representatives_by_bin(
-                mode_meta["copy_number"],
-                n_select=args.solver_null_ogs,
-                reps_per_bin=args.solver_reps_per_bin,
-                seed=args.seed + 1,
-                min_raw_p=args.solver_representative_min_raw_p,
-            ),
-        }
+            )
         if not any(selected_by_mode[mode] for mode in selected_by_mode):
             raise ValueError(
                 "Matched solver-permutation calibration did not select any representative orthogroups"
@@ -1403,46 +1488,42 @@ def _iter_solver_null_tasks(state: dict):
     null_response_permutation_indices = state.get("null_response_permutation_indices")
     if state["resolved_binning"] == "global":
         for og_id in state["selected_ogs"]:
-            predictors = predictor_map.get(og_id)
-            if predictors is None:
+            predictor = predictor_map.get(og_id)
+            if predictor is None:
                 continue
+            responses = _mode_responses_for_predictor(
+                og_id, predictor, state.get("args")
+            )
             for perm_index, null_pheno in enumerate(null_phenotypes):
                 perm_idx = (
                     None
                     if null_response_permutation_indices is None
                     else null_response_permutation_indices[perm_index]
                 )
-                yield {
-                    "mode": "presence_absence",
-                    "bin_id": "global",
-                    "og_id": og_id,
-                    "perm_index": perm_index,
-                    "response": (
-                        predictors[0] if perm_idx is None else predictors[0][perm_idx]
-                    ),
-                    "family": "bernoulli",
-                    "null_pheno": null_pheno,
-                }
-                yield {
-                    "mode": "copy_number",
-                    "bin_id": "global",
-                    "og_id": og_id,
-                    "perm_index": perm_index,
-                    "response": (
-                        predictors[1] if perm_idx is None else predictors[1][perm_idx]
-                    ),
-                    "family": "poisson",
-                    "null_pheno": null_pheno,
-                }
+                for mode_name, (response, family) in responses.items():
+                    yield {
+                        "mode": mode_name,
+                        "bin_id": "global",
+                        "og_id": og_id,
+                        "perm_index": perm_index,
+                        "response": (
+                            response if perm_idx is None else response[perm_idx]
+                        ),
+                        "family": family,
+                        "null_pheno": null_pheno,
+                    }
         return
 
-    mode_family = {"presence_absence": "bernoulli", "copy_number": "poisson"}
-    mode_response_idx = {"presence_absence": 0, "copy_number": 1}
     for mode_name, by_bin in state["selected_by_mode"].items():
         for bin_id, og_ids in by_bin.items():
             for og_id in og_ids:
-                predictors = predictor_map.get(og_id)
-                if predictors is None:
+                predictor = predictor_map.get(og_id)
+                if predictor is None:
+                    continue
+                responses = _mode_responses_for_predictor(
+                    og_id, predictor, state.get("args")
+                )
+                if mode_name not in responses:
                     continue
                 for perm_index, null_pheno in enumerate(null_phenotypes):
                     perm_idx = (
@@ -1450,7 +1531,7 @@ def _iter_solver_null_tasks(state: dict):
                         if null_response_permutation_indices is None
                         else null_response_permutation_indices[perm_index]
                     )
-                    response = predictors[mode_response_idx[mode_name]]
+                    response, family = responses[mode_name]
                     if perm_idx is not None:
                         response = response[perm_idx]
                     yield {
@@ -1459,7 +1540,7 @@ def _iter_solver_null_tasks(state: dict):
                         "og_id": og_id,
                         "perm_index": perm_index,
                         "response": response,
-                        "family": mode_family[mode_name],
+                        "family": family,
                         "null_pheno": null_pheno,
                     }
 
@@ -1475,12 +1556,16 @@ def _solver_null_task_count(state: dict) -> int:
         raise ValueError("Null phenotypes were not generated")
     n_perms = int(np.asarray(null_phenotypes).shape[0])
     if state["resolved_binning"] == "global":
-        selected = [
-            og_id
-            for og_id in state["selected_ogs"]
-            if predictor_map.get(og_id) is not None
-        ]
-        return len(selected) * n_perms * 2
+        total_modes = 0
+        for og_id in state["selected_ogs"]:
+            predictor = predictor_map.get(og_id)
+            if predictor is not None:
+                total_modes += len(
+                    _mode_responses_for_predictor(
+                        og_id, predictor, state.get("args")
+                    )
+                )
+        return total_modes * n_perms
     return n_perms * sum(
         1
         for by_bin in state["selected_by_mode"].values()
@@ -1491,9 +1576,7 @@ def _solver_null_task_count(state: dict) -> int:
 
 
 def _solver_null_pool_container(resolved_binning: str) -> dict:
-    if resolved_binning == "global":
-        return {"presence_absence": [], "copy_number": []}
-    return {"presence_absence": {}, "copy_number": {}}
+    return {}
 
 
 def _selected_solver_og_count_for_mode(state: dict, mode_name: str) -> int:
@@ -1518,7 +1601,7 @@ def _flatten_mode_null_pool(
 
 def _mode_uses_global_solver_pool(resolved_binning: str, mode_name: str) -> bool:
     return resolved_binning == "global" or (
-        resolved_binning == "hybrid" and mode_name == "copy_number"
+        resolved_binning == "hybrid" and not is_presence_mode(mode_name)
     )
 
 
@@ -1545,9 +1628,11 @@ def _collect_solver_null_pools(
             z_val = solve_task(task)
             if np.isfinite(z_val):
                 if resolved_binning == "global":
-                    pools[mode_name].append(float(z_val))
+                    pools.setdefault(mode_name, []).append(float(z_val))
                 else:
-                    pool = pools[mode_name].setdefault(str(task["bin_id"]), [])
+                    pool = pools.setdefault(mode_name, {}).setdefault(
+                        str(task["bin_id"]), []
+                    )
                     pool.append(float(z_val))
         except Exception as exc:
             err_key = f"{mode_name}:{type(exc).__name__}"
@@ -2254,10 +2339,15 @@ def _solver_permutation_calibration(
                 "Solver-permutation calibration did not select any orthogroups"
             )
 
-        _solves_total = len(selected_ogs) * int(null_phenotypes.shape[0]) * 2
+        selected_mode_count = sum(
+            len(_mode_responses_for_predictor(og_id, predictor_map[og_id], args))
+            for og_id in selected_ogs
+            if og_id in predictor_map
+        )
+        _solves_total = selected_mode_count * int(null_phenotypes.shape[0])
         print(
             f"[calibrate] solver_permutation global loop: {len(selected_ogs)} OGs x "
-            f"{null_phenotypes.shape[0]} null phenotypes x 2 modes = {_solves_total} solves",
+            f"{null_phenotypes.shape[0]} null phenotypes x dynamic modes = {_solves_total} solves",
             flush=True,
         )
 
@@ -2267,6 +2357,7 @@ def _solver_permutation_calibration(
             "null_response_permutation_indices": null_response_permutation_indices,
             "resolved_binning": "global",
             "selected_ogs": selected_ogs,
+            "args": args,
         }
         pooled_nulls, solve_errors = _collect_solver_null_pools(
             tasks=_iter_solver_null_tasks(task_state),
@@ -2319,24 +2410,18 @@ def _solver_permutation_calibration(
         candidate_ids,
         presence_bins=args.solver_presence_bins,
         copy_bins=args.solver_copy_bins,
+        args=args,
     )
     _attach_solver_raw_p_metadata(mode_meta, df)
-    selected_by_mode: dict[str, dict[str, list[str]]] = {
-        "presence_absence": _select_representatives_by_bin(
-            mode_meta["presence_absence"],
+    selected_by_mode: dict[str, dict[str, list[str]]] = {}
+    for mode_offset, (mode_name, meta_by_id) in enumerate(sorted(mode_meta.items())):
+        selected_by_mode[mode_name] = _select_representatives_by_bin(
+            meta_by_id,
             n_select=args.solver_null_ogs,
             reps_per_bin=args.solver_reps_per_bin,
-            seed=args.seed,
+            seed=args.seed + mode_offset,
             min_raw_p=args.solver_representative_min_raw_p,
-        ),
-        "copy_number": _select_representatives_by_bin(
-            mode_meta["copy_number"],
-            n_select=args.solver_null_ogs,
-            reps_per_bin=args.solver_reps_per_bin,
-            seed=args.seed + 1,
-            min_raw_p=args.solver_representative_min_raw_p,
-        ),
-    }
+        )
     if not any(selected_by_mode[mode] for mode in selected_by_mode):
         raise ValueError(
             "Matched solver-permutation calibration did not select any representative orthogroups"
@@ -2357,6 +2442,7 @@ def _solver_permutation_calibration(
         "null_response_permutation_indices": null_response_permutation_indices,
         "resolved_binning": resolved_binning,
         "selected_by_mode": selected_by_mode,
+        "args": args,
     }
     bin_pools, solve_errors_by_mode = _collect_solver_null_pools(
         tasks=_iter_solver_null_tasks(task_state),
@@ -2808,8 +2894,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--count-matrix",
         help="Gene-family-by-species count matrix for solver-permutation calibration",
     )
+    group.add_argument(
+        "--feature-matrix",
+        help="Normalized feature-by-species matrix for solver-permutation calibration",
+    )
     p.add_argument(
         "--count-matrix-sep", default=None, help="Field separator for --count-matrix"
+    )
+    p.add_argument(
+        "--feature-matrix-sep",
+        default="\t",
+        help="Field separator for --feature-matrix",
+    )
+    p.add_argument(
+        "--feature-metadata",
+        default=None,
+        help="Optional feature metadata TSV for --feature-matrix",
     )
     p.add_argument(
         "--ridge-lambda",

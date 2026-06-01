@@ -25,6 +25,12 @@ from orthoglmm.pipeline_io import (
     matrix_to_predictors,
     validate_prep_bundle,
 )
+from orthoglmm.feature_matrix import (
+    load_feature_bundle,
+    mode_specs_for_feature,
+    write_feature_bundle,
+)
+from orthoglmm.orthofinder_features import load_orthofinder_features
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
@@ -154,6 +160,12 @@ def solver_input_paths(args: argparse.Namespace) -> list[str | Path]:
     input_paths: list[str | Path] = [args.prep_npz]
     if args.count_matrix:
         input_paths.append(args.count_matrix)
+    elif getattr(args, "feature_matrix", None):
+        input_paths.append(args.feature_matrix)
+        if getattr(args, "feature_metadata", None):
+            input_paths.append(args.feature_metadata)
+    elif getattr(args, "orthofinder_results", None):
+        input_paths.append(args.orthofinder_results)
     elif args.gene_tree_list:
         input_paths.append(args.gene_tree_list)
     else:
@@ -241,11 +253,13 @@ def _solver_result_row(
     weights_used: np.ndarray | None,
     res_w: dict,
     res_uw: dict,
+    feature_metadata: dict | None = None,
 ) -> dict:
     """Normalize one solver response into the genome-wide stats schema."""
 
-    return {
+    row = {
         "orthogroup_id": orthogroup_id,
+        "feature_id": orthogroup_id,
         "test_mode": test_mode,
         "predictor_source": predictor_source,
         "solver_model": "pc_ridge" if use_pc else res_w.get("method", "weighted_ridge"),
@@ -264,6 +278,14 @@ def _solver_result_row(
         "solver_condition": res_w.get("solver_condition"),
         "response_transform": res_w.get("transform"),
     }
+    if feature_metadata:
+        for key, value in feature_metadata.items():
+            if key == "feature_id":
+                continue
+            row.setdefault(key, value)
+    row.setdefault("feature_type", "orthogroup")
+    row.setdefault("parent_orthogroup_id", orthogroup_id)
+    return row
 
 
 def _solve_for_predictors(
@@ -276,6 +298,7 @@ def _solve_for_predictors(
     rho: float,
     pad_length: int | None,
     predictor_source: str,
+    feature_metadata: dict | None = None,
     solver_func=solve_glmm_robust,
 ):
     """Run ridge models for a single (presence, copy) predictor pair."""
@@ -320,6 +343,63 @@ def _solve_for_predictors(
                 weights_used=weights_used,
                 res_w=res_w,
                 res_uw=res_uw,
+                feature_metadata=feature_metadata,
+            )
+        )
+    return rows
+
+
+def _solve_for_feature_row(
+    *,
+    feature_id: str,
+    counts_row: np.ndarray,
+    feature_metadata: dict,
+    prep: dict,
+    ridge_lambda: float,
+    neff_threshold: float,
+    rho: float,
+    pad_length: int | None,
+    predictor_source: str,
+    solver_func=solve_glmm_robust,
+) -> list[dict]:
+    """Run ridge models for the mode family implied by a feature row."""
+
+    use_pc = _use_pc_fallback(prep, neff_threshold)
+    extra_covs, weights_used = _solver_covariates_and_weights(prep, use_pc)
+    x_pheno, covs = assemble_design_matrix(
+        prep["phenotype"],
+        busco_completeness=prep.get("busco"),
+        extra_covariates=extra_covs,
+    )
+    pad_target = _solver_pad_target(prep, pad_length)
+
+    rows: list[dict] = []
+    feature_type = str(feature_metadata.get("feature_type", "orthogroup"))
+    for test_mode, y_vec, family in mode_specs_for_feature(counts_row, feature_type):
+        res_w, res_uw = _solve_response_pair(
+            x_pheno=x_pheno,
+            y_vec=y_vec,
+            phylo_cov=prep["phylo_cov"],
+            covariates=covs,
+            weights_used=weights_used,
+            family=family,
+            ridge_lambda=ridge_lambda,
+            neff_threshold=neff_threshold,
+            rho=rho,
+            pad_target=pad_target,
+            use_pc=use_pc,
+            solver_func=solver_func,
+        )
+        rows.append(
+            _solver_result_row(
+                orthogroup_id=feature_id,
+                test_mode=test_mode,
+                predictor_source=predictor_source,
+                use_pc=use_pc,
+                weights_used=weights_used,
+                res_w=res_w,
+                res_uw=res_uw,
+                feature_metadata=feature_metadata,
             )
         )
     return rows
@@ -462,6 +542,62 @@ def _solve_count_matrix_rows(
     return all_rows
 
 
+def _solve_feature_matrix_rows(
+    *,
+    feature_ids: list[str],
+    counts: np.ndarray,
+    metadata_by_id: dict[str, dict],
+    prep: dict,
+    args: argparse.Namespace,
+    rho: float,
+    checkpoint_path: Path | None,
+    progress_logger: AsyncProgressLogger | None = None,
+    clock=time.time,
+) -> list[dict]:
+    """Solve all normalized feature rows, handling resume and checkpoints."""
+
+    all_rows, done_ogs, checkpoint_written = _load_resume_rows(args, checkpoint_path)
+    logger = progress_logger or AsyncProgressLogger().start()
+    owns_logger = progress_logger is None
+    loop_start = clock()
+    try:
+        n_features = len(feature_ids)
+        for feature_index, (feature_id, row) in enumerate(zip(feature_ids, counts)):
+            if feature_id in done_ogs:
+                continue
+            feature_start = clock()
+            all_rows.extend(
+                _solve_for_feature_row(
+                    feature_id=feature_id,
+                    counts_row=row,
+                    feature_metadata=metadata_by_id.get(str(feature_id), {}),
+                    prep=prep,
+                    ridge_lambda=args.ridge_lambda,
+                    neff_threshold=args.neff_threshold,
+                    rho=rho,
+                    pad_length=args.pad_length,
+                    predictor_source="feature_matrix",
+                )
+            )
+            elapsed = clock() - feature_start
+            total = clock() - loop_start
+            logger.put(
+                f"[solver] feature {feature_index + 1}/{n_features} {feature_id}: "
+                f"{elapsed:.2f}s (total {total:.1f}s)"
+            )
+            checkpoint_written = _maybe_write_checkpoint(
+                rows=all_rows,
+                checkpoint_path=checkpoint_path,
+                checkpoint_every=args.checkpoint_every,
+                checkpoint_written=checkpoint_written,
+                progress_logger=logger,
+            )
+    finally:
+        if owns_logger:
+            logger.close(timeout=10)
+    return all_rows
+
+
 def run_count_matrix(
     args: argparse.Namespace,
     prep: dict,
@@ -501,6 +637,78 @@ def run_count_matrix(
     return rows, n_families
 
 
+def _feature_paths_from_orthofinder(args: argparse.Namespace, prep: dict) -> dict[str, str]:
+    bundle = load_orthofinder_features(
+        args.orthofinder_results,
+        list(prep["species_list"]),
+        include_hogs=bool(args.include_hogs),
+        include_duplications=bool(args.include_duplications),
+        include_xenologs=bool(args.include_xenologs),
+        hog_prune_similarity=float(args.hog_prune_similarity),
+    )
+    return write_feature_bundle(
+        bundle,
+        Path(args.out_csv).parent,
+        prefix="orthofinder_features",
+        source={
+            "orthofinder_results": args.orthofinder_results,
+            "include_hogs": bool(args.include_hogs),
+            "include_duplications": bool(args.include_duplications),
+            "include_xenologs": bool(args.include_xenologs),
+            "hog_prune_similarity": float(args.hog_prune_similarity),
+        },
+    )
+
+
+def run_feature_matrix(
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    *,
+    progress_logger: AsyncProgressLogger | None = None,
+) -> tuple[list[dict], int, dict[str, str]]:
+    """Run solver on a normalized feature matrix."""
+
+    generated_paths: dict[str, str] = {}
+    feature_matrix = args.feature_matrix
+    feature_metadata = args.feature_metadata
+    if getattr(args, "orthofinder_results", None):
+        generated_paths = _feature_paths_from_orthofinder(args, prep)
+        feature_matrix = generated_paths["feature_matrix"]
+        feature_metadata = generated_paths["feature_metadata"]
+
+    feature_ids, counts, metadata_by_id = load_feature_bundle(
+        feature_matrix,
+        prep["species_list"],
+        metadata_path=feature_metadata,
+        sep=args.feature_matrix_sep,
+    )
+    n_features = len(feature_ids)
+    if args.n_chunks > 1:
+        feature_ids, counts, start, end = slice_family_chunk(
+            feature_ids, counts, args.chunk_index, args.n_chunks
+        )
+        print(
+            f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
+            f"features {start}-{end - 1} ({len(feature_ids)} total)",
+            flush=False,
+        )
+    checkpoint_path = (
+        _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
+    )
+    rows = _solve_feature_matrix_rows(
+        feature_ids=feature_ids,
+        counts=counts,
+        metadata_by_id=metadata_by_id,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=checkpoint_path,
+        progress_logger=progress_logger,
+    )
+    return rows, n_features, generated_paths
+
+
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     prep = load_prep_bundle(args.prep_npz)
@@ -516,8 +724,13 @@ def main(args: argparse.Namespace) -> None:
     all_rows: list[dict] = []
     tree_paths: list[Path] = []
     n_families = 0
+    feature_paths: dict[str, str] = {}
     if getattr(args, "count_matrix", None):
         all_rows, n_families = run_count_matrix(args, prep, rho)
+    elif getattr(args, "feature_matrix", None) or getattr(
+        args, "orthofinder_results", None
+    ):
+        all_rows, n_families, feature_paths = run_feature_matrix(args, prep, rho)
     else:
         tree_paths = tree_paths_from_args(args)
         for p in tree_paths:
@@ -536,9 +749,11 @@ def main(args: argparse.Namespace) -> None:
     df = pd.DataFrame(all_rows)
     written = write_solver_outputs(df, out_csv, args.out_format)
     meta = build_solver_meta(tree_paths, n_families, args, rho)
+    if feature_paths:
+        meta.update(feature_paths)
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
     input_paths = solver_input_paths(args)
-    output_paths = written + [args.out_meta]
+    output_paths = written + [args.out_meta] + list(feature_paths.values())
     if args.checkpoint_every > 0:
         ckpt = _resolve_checkpoint_path(args)
         if ckpt.exists():
@@ -593,10 +808,52 @@ def build_parser() -> argparse.ArgumentParser:
         "--count-matrix",
         help="Tabular gene-family-by-species counts (first column IDs, others species)",
     )
+    group.add_argument(
+        "--feature-matrix",
+        help="Normalized feature-by-species count matrix with feature IDs in the first column",
+    )
+    group.add_argument(
+        "--orthofinder-results",
+        help="OrthoFinder Results_* directory; scans HOGs, duplications, and putative xenologs",
+    )
     p.add_argument(
         "--count-matrix-sep",
         default=None,
         help="Field separator for --count-matrix (default: auto-detect)",
+    )
+    p.add_argument(
+        "--feature-matrix-sep",
+        default="\t",
+        help="Field separator for --feature-matrix (default: tab)",
+    )
+    p.add_argument(
+        "--feature-metadata",
+        default=None,
+        help="Optional metadata TSV for --feature-matrix",
+    )
+    p.add_argument(
+        "--include-hogs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include OrthoFinder HOG features when using --orthofinder-results",
+    )
+    p.add_argument(
+        "--include-duplications",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include event-level and OG-level duplication features",
+    )
+    p.add_argument(
+        "--include-xenologs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include putative xenolog burden features",
+    )
+    p.add_argument(
+        "--hog-prune-similarity",
+        type=float,
+        default=0.95,
+        help="Jaccard similarity threshold for phenotype-blind HOG pruning",
     )
     p.add_argument("--ridge-lambda", type=float, default=0.25)
     p.add_argument("--neff-threshold", type=float, default=15.0)

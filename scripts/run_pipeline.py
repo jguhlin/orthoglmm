@@ -57,7 +57,13 @@ _PIPELINE_PRESETS: dict[str, dict[str, int]] = {
 }
 
 
-_GENE_SOURCE_DESTS = {"gene_tree_glob", "gene_tree_list", "count_matrix"}
+_GENE_SOURCE_DESTS = {
+    "gene_tree_glob",
+    "gene_tree_list",
+    "count_matrix",
+    "feature_matrix",
+    "orthofinder_results",
+}
 
 
 def _run(cmd: list[str], label: str) -> None:
@@ -94,15 +100,43 @@ def _print_step(cmd: list[str], label: str) -> None:
 def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
     """Append the selected gene source arguments to a command."""
 
-    if args.count_matrix:
+    if getattr(args, "count_matrix", None):
         cmd += ["--count-matrix", args.count_matrix]
-        if args.count_matrix_sep:
+        if getattr(args, "count_matrix_sep", None):
             cmd += ["--count-matrix-sep", args.count_matrix_sep]
-    elif args.gene_tree_list:
+    elif getattr(args, "feature_matrix", None):
+        cmd += ["--feature-matrix", args.feature_matrix]
+        if getattr(args, "feature_metadata", None):
+            cmd += ["--feature-metadata", args.feature_metadata]
+        if getattr(args, "feature_matrix_sep", None):
+            cmd += ["--feature-matrix-sep", args.feature_matrix_sep]
+    elif getattr(args, "orthofinder_results", None):
+        cmd += ["--orthofinder-results", args.orthofinder_results]
+        cmd += [
+            "--hog-prune-similarity",
+            str(getattr(args, "hog_prune_similarity", 0.95)),
+        ]
+        if not getattr(args, "include_hogs", True):
+            cmd += ["--no-include-hogs"]
+        if not getattr(args, "include_duplications", True):
+            cmd += ["--no-include-duplications"]
+        if not getattr(args, "include_xenologs", True):
+            cmd += ["--no-include-xenologs"]
+    elif getattr(args, "gene_tree_list", None):
         cmd += ["--gene-tree-list", args.gene_tree_list]
     else:
         cmd += ["--gene-tree-glob", args.gene_tree_glob]
     return cmd
+
+
+def _append_calibration_gene_source(
+    cmd: list[str], args: argparse.Namespace
+) -> list[str]:
+    """Append calibrator gene source args, using solver metadata for OrthoFinder."""
+
+    if getattr(args, "orthofinder_results", None):
+        return cmd
+    return _append_gene_source(cmd, args)
 
 
 def _resolve_pipeline_solver_null_scheme(args: argparse.Namespace) -> str:
@@ -219,7 +253,7 @@ def build_calibrate_command(
         "--out-prefix",
         cal_prefix,
     ]
-    _append_gene_source(cmd, args)
+    _append_calibration_gene_source(cmd, args)
     resolved_scheme = _resolve_pipeline_solver_null_scheme(args)
     if args.species_tree and resolved_scheme in {"clade", "fixed_trait_clade"}:
         cmd += ["--species-tree", args.species_tree]
@@ -385,7 +419,14 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
             gene_tree_glob = "data/OG*_tree.txt"
             # gene_tree_list = "gene_trees.txt"
             # count_matrix = "Orthogroups.GeneCount.tsv"
+            # orthofinder_results = "Results_May11"
             # count_matrix_sep = "\\t"
+
+            [features]
+            include_hogs = true
+            include_duplications = true
+            include_xenologs = true
+            hog_prune_similarity = 0.95
 
             [covariates]
             # covariate_columns = ["GC"]
@@ -417,7 +458,14 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
         gene_tree_glob: "data/OG*_tree.txt"
         # gene_tree_list: gene_trees.txt
         # count_matrix: Orthogroups.GeneCount.tsv
+        # orthofinder_results: Results_May11
         # count_matrix_sep: "\\t"
+
+        # OrthoFinder feature defaults.
+        include_hogs: true
+        include_duplications: true
+        include_xenologs: true
+        hog_prune_similarity: 0.95
 
         # Recommended for structured binary traits. If omitted, auto calibration
         # falls back to phylo_matched instead of requiring a species tree.
@@ -582,10 +630,52 @@ Examples:
     gene_src.add_argument(
         "--count-matrix", help="Gene-family-by-species count matrix (first col = IDs)"
     )
+    gene_src.add_argument(
+        "--feature-matrix",
+        help="Normalized feature-by-species count matrix with feature IDs in first column",
+    )
+    gene_src.add_argument(
+        "--orthofinder-results",
+        help="OrthoFinder Results_* directory; scans HOGs, duplications, and xenolog burdens",
+    )
     genes.add_argument(
         "--count-matrix-sep",
         default=None,
         help="Field separator for count matrix (default: auto-detect)",
+    )
+    genes.add_argument(
+        "--feature-matrix-sep",
+        default="\t",
+        help="Field separator for feature matrix (default: tab)",
+    )
+    genes.add_argument(
+        "--feature-metadata",
+        default=None,
+        help="Optional feature metadata TSV for --feature-matrix",
+    )
+    genes.add_argument(
+        "--include-hogs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include OrthoFinder HOG features",
+    )
+    genes.add_argument(
+        "--include-duplications",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include OrthoFinder duplication event and aggregate features",
+    )
+    genes.add_argument(
+        "--include-xenologs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include OrthoFinder putative xenolog burden features",
+    )
+    genes.add_argument(
+        "--hog-prune-similarity",
+        type=float,
+        default=0.95,
+        help="Jaccard threshold for phenotype-blind HOG pruning",
     )
 
     # ── Optional inputs ──────────────────────────────────────────

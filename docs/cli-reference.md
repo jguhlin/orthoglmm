@@ -53,7 +53,15 @@ phenotype_columns = ["TraitA", "TraitB"]
 species_tree = "species_tree.nwk"
 
 [gene_data]
-count_matrix = "gene_counts.tsv"
+# Pick one:
+# count_matrix = "gene_counts.tsv"
+orthofinder_results = "Results_May11"
+
+[features]
+include_hogs = true
+include_duplications = true
+include_xenologs = true
+hog_prune_similarity = 0.95
 
 [calibration]
 preset = "deep"
@@ -93,6 +101,10 @@ Key options:
 - `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
 - Tree mode: `--gene-tree-glob` or `--gene-tree-list`.
 - Matrix mode (no trees): `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`.
+- Feature-matrix mode: `--feature-matrix` plus optional `--feature-metadata`.
+- OrthoFinder mode: `--orthofinder-results` discovers HOGs, duplication events,
+  and putative xenologs; use `--no-include-hogs`,
+  `--no-include-duplications`, or `--no-include-xenologs` to disable a class.
 - Checkpointing: `--checkpoint-every` writes to `checkpoints/<out_stem>.checkpoint.csv` by default; use `--checkpoint-path` to override. `--resume` can still read the older sibling `<out>.checkpoint.csv` path with a warning.
 
 ## `scripts/calibrate.py`

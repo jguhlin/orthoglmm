@@ -102,6 +102,63 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
     ]
 
 
+def test_solver_bin_metadata_and_tasks_support_dynamic_feature_modes(tmp_path: Path):
+    matrix = tmp_path / "features.tsv"
+    matrix.write_text("feature_id\tA\tB\tC\nDUP:OG1:1\t1\t0\t2\nXENOLOG_OG:OG2\t0\t1\t1\n")
+    metadata = tmp_path / "features_meta.tsv"
+    metadata.write_text(
+        "feature_id\tfeature_type\tparent_orthogroup_id\n"
+        "DUP:OG1:1\tduplication_event\tOG1\n"
+        "XENOLOG_OG:OG2\txenolog_orthogroup\tOG2\n"
+    )
+    args = Namespace(
+        feature_matrix=str(matrix),
+        feature_metadata=str(metadata),
+        feature_matrix_sep="\t",
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        solver_meta=None,
+    )
+
+    predictor_map = _MODULE._load_predictor_map(args, ["A", "B", "C"])
+    mode_meta, bin_payload = _MODULE._build_solver_bin_metadata(
+        predictor_map,
+        set(predictor_map),
+        presence_bins=2,
+        copy_bins=2,
+        args=args,
+    )
+
+    assert set(mode_meta) == {
+        "duplication_presence",
+        "duplication_count",
+        "xenolog_presence",
+        "xenolog_count",
+    }
+    assert bin_payload["duplication_presence"]["type"] == "fixed_prevalence"
+    assert bin_payload["xenolog_count"]["type"] == "quantile_mean_count_x_zero_fraction"
+
+    state = {
+        "predictor_map": predictor_map,
+        "null_phenotypes": np.array([[1.0, 0.0, 1.0]]),
+        "null_response_permutation_indices": None,
+        "resolved_binning": "global",
+        "selected_ogs": list(predictor_map),
+        "args": args,
+    }
+    tasks = list(_MODULE._iter_solver_null_tasks(state))
+
+    assert [task["mode"] for task in tasks] == [
+        "duplication_presence",
+        "duplication_count",
+        "xenolog_presence",
+        "xenolog_count",
+    ]
+    assert _MODULE._solver_null_task_count(state) == 4
+
+
 def test_parametric_null_plan_and_stats_edge_paths():
     with pytest.raises(ValueError, match="Number of null draws"):
         _MODULE._build_plan(["pagel", "iid"], total_draws=0, batch=10, seed=1)

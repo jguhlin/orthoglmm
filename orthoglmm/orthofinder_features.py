@@ -1,0 +1,369 @@
+"""Parsers for OrthoFinder HOG, duplication, and putative-xenolog outputs."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import re
+from pathlib import Path
+
+import pandas as pd
+
+from orthoglmm.feature_matrix import FeatureMatrixBundle, bundle_from_count_dataframe
+
+
+_SPLIT_RE = re.compile(r"[,;\s]+")
+
+
+def _split_genes(value) -> list[str]:
+    if value is None or pd.isna(value):
+        return []
+    text = str(value).strip()
+    if not text:
+        return []
+    return [token for token in _SPLIT_RE.split(text) if token and token != "-"]
+
+
+def _standard_id(value: str) -> str:
+    return str(value).strip()
+
+
+def _find_first_existing(paths: list[Path]) -> Path | None:
+    for path in paths:
+        if path.exists():
+            return path
+    return None
+
+
+def orthogroups_table_path(results_dir: str | Path) -> Path | None:
+    base = Path(results_dir)
+    return _find_first_existing(
+        [
+            base / "Orthogroups" / "Orthogroups.tsv",
+            base / "Orthogroups.tsv",
+        ]
+    )
+
+
+def duplication_table_path(results_dir: str | Path) -> Path | None:
+    base = Path(results_dir)
+    return _find_first_existing(
+        [
+            base / "Gene_Duplication_Events" / "Duplications.tsv",
+            base / "Duplications.tsv",
+        ]
+    )
+
+
+def hog_table_paths(results_dir: str | Path) -> list[Path]:
+    base = Path(results_dir)
+    candidates = [
+        base / "Phylogenetic_Hierarchical_Orthogroups",
+        base / "Phylogenetic_Hierarchical_Orthogroups" / "N0.tsv",
+    ]
+    paths: list[Path] = []
+    for candidate in candidates:
+        if candidate.is_dir():
+            paths.extend(sorted(candidate.glob("N*.tsv")))
+        elif candidate.exists():
+            paths.append(candidate)
+    return sorted(set(paths))
+
+
+def xenolog_paths(results_dir: str | Path) -> list[Path]:
+    base = Path(results_dir)
+    xenolog_dir = base / "Putative_Xenologs"
+    if xenolog_dir.is_dir():
+        return sorted(
+            p for p in xenolog_dir.rglob("*") if p.is_file() and not p.name.startswith(".")
+        )
+    return []
+
+
+def build_gene_maps(
+    results_dir: str | Path, species_list: list[str]
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build gene-to-species and gene-to-orthogroup maps from Orthogroups.tsv."""
+
+    path = orthogroups_table_path(results_dir)
+    if path is None:
+        return {}, {}
+    df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+    if df.empty:
+        return {}, {}
+    og_col = df.columns[0]
+    gene_to_species: dict[str, str] = {}
+    gene_to_og: dict[str, str] = {}
+    species_cols = [sp for sp in species_list if sp in df.columns]
+    for _, row in df.iterrows():
+        og_id = _standard_id(row[og_col])
+        for species in species_cols:
+            for gene in _split_genes(row[species]):
+                gene_to_species[gene] = species
+                gene_to_og[gene] = og_id
+    return gene_to_species, gene_to_og
+
+
+def parse_hogs(
+    results_dir: str | Path,
+    species_list: list[str],
+    *,
+    prune_similarity: float = 0.95,
+) -> FeatureMatrixBundle:
+    """Parse OrthoFinder HOG tables into species count features."""
+
+    rows: list[dict] = []
+    meta_rows: list[dict] = []
+    for path in hog_table_paths(results_dir):
+        df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+        if df.empty:
+            continue
+        id_col = "HOG" if "HOG" in df.columns else df.columns[0]
+        og_col = "OG" if "OG" in df.columns else None
+        species_cols = [sp for sp in species_list if sp in df.columns]
+        level = path.stem
+        for _, row in df.iterrows():
+            feature_id = _standard_id(row[id_col])
+            if not feature_id:
+                continue
+            count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
+            for species in species_list:
+                count_row[species] = len(_split_genes(row[species])) if species in species_cols else 0
+            rows.append(count_row)
+            parent = _standard_id(row[og_col]) if og_col else feature_id.split(".")[0]
+            meta_rows.append(
+                {
+                    "feature_id": count_row["feature_id"],
+                    "feature_type": "hog",
+                    "parent_orthogroup_id": parent,
+                    "source_level": level,
+                    "source_file": str(path),
+                }
+            )
+
+    if not rows:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+    counts = pd.DataFrame(rows)
+    metadata = pd.DataFrame(meta_rows)
+    if prune_similarity < 1.0:
+        counts, metadata = prune_redundant_hogs(
+            counts, metadata, species_list, similarity=float(prune_similarity)
+        )
+    return FeatureMatrixBundle(counts=counts, metadata=metadata, species_list=species_list)
+
+
+def prune_redundant_hogs(
+    counts: pd.DataFrame,
+    metadata: pd.DataFrame,
+    species_list: list[str],
+    *,
+    similarity: float = 0.95,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Drop near-identical nested HOG masks within a parent OG."""
+
+    keep: list[str] = []
+    meta = metadata.set_index("feature_id", drop=False)
+    for parent, ids in metadata.groupby("parent_orthogroup_id")["feature_id"]:
+        selected_masks: list[set[str]] = []
+        sub = counts[counts["feature_id"].isin(set(ids))]
+        candidates = []
+        for _, row in sub.iterrows():
+            fid = str(row["feature_id"])
+            mask = {sp for sp in species_list if float(row.get(sp, 0) or 0) > 0}
+            candidates.append(
+                (
+                    -len(mask),
+                    str(meta.loc[fid].get("source_level", "")),
+                    fid,
+                    mask,
+                )
+            )
+        for _, _, fid, mask in sorted(candidates):
+            redundant = False
+            for existing in selected_masks:
+                union = len(mask | existing)
+                sim = 1.0 if union == 0 else len(mask & existing) / union
+                if sim >= similarity:
+                    redundant = True
+                    break
+            if not redundant:
+                keep.append(fid)
+                selected_masks.append(mask)
+    keep_set = set(keep)
+    return (
+        counts[counts["feature_id"].isin(keep_set)].reset_index(drop=True),
+        metadata[metadata["feature_id"].isin(keep_set)].reset_index(drop=True),
+    )
+
+
+def _duplication_columns(df: pd.DataFrame) -> tuple[str, str | None, str | None, str | None, list[str]]:
+    lower = {str(c).lower().strip(): c for c in df.columns}
+    og_col = lower.get("orthogroup") or lower.get("og") or df.columns[0]
+    node_col = lower.get("species tree node") or lower.get("species_tree_node")
+    support_col = lower.get("support")
+    type_col = lower.get("type")
+    gene_cols = [
+        c
+        for c in df.columns
+        if str(c).lower().strip().startswith("genes")
+        or str(c).lower().strip() in {"gene 1", "gene 2", "gene1", "gene2"}
+    ]
+    return og_col, node_col, support_col, type_col, gene_cols
+
+
+def parse_duplications(
+    results_dir: str | Path, species_list: list[str]
+) -> FeatureMatrixBundle:
+    """Parse OrthoFinder duplication events into event and OG-burden features."""
+
+    path = duplication_table_path(results_dir)
+    if path is None:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+    gene_to_species, _ = build_gene_maps(results_dir, species_list)
+    df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+    if df.empty:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+
+    og_col, node_col, support_col, type_col, gene_cols = _duplication_columns(df)
+    rows: list[dict] = []
+    meta_rows: list[dict] = []
+    aggregate: dict[str, Counter] = defaultdict(Counter)
+    for idx, row in df.iterrows():
+        og_id = _standard_id(row[og_col])
+        if not og_id:
+            continue
+        genes = []
+        for col in gene_cols:
+            genes.extend(_split_genes(row[col]))
+        by_species = Counter(gene_to_species[g] for g in genes if g in gene_to_species)
+        excess = {sp: max(int(by_species.get(sp, 0)) - 1, 0) for sp in species_list}
+        if not any(excess.values()):
+            continue
+        event_id = f"DUP:{og_id}:{idx + 1}"
+        out = {"feature_id": event_id, **excess}
+        rows.append(out)
+        for sp, val in excess.items():
+            aggregate[og_id][sp] += int(val)
+        meta_rows.append(
+            {
+                "feature_id": event_id,
+                "feature_type": "duplication_event",
+                "parent_orthogroup_id": og_id,
+                "event_id": event_id,
+                "species_tree_node": row[node_col] if node_col else "",
+                "support": row[support_col] if support_col else "",
+                "event_type": row[type_col] if type_col else "",
+                "source_file": str(path),
+            }
+        )
+
+    for og_id, counts in sorted(aggregate.items()):
+        fid = f"DUP_OG:{og_id}"
+        rows.append({"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}})
+        meta_rows.append(
+            {
+                "feature_id": fid,
+                "feature_type": "duplication_orthogroup",
+                "parent_orthogroup_id": og_id,
+                "event_id": "",
+                "species_tree_node": "",
+                "support": "",
+                "event_type": "aggregate",
+                "source_file": str(path),
+            }
+        )
+
+    return FeatureMatrixBundle(
+        counts=pd.DataFrame(rows, columns=["feature_id", *species_list]),
+        metadata=pd.DataFrame(meta_rows),
+        species_list=species_list,
+    )
+
+
+def parse_xenologs(
+    results_dir: str | Path, species_list: list[str]
+) -> FeatureMatrixBundle:
+    """Aggregate OrthoFinder putative xenolog relationships by parent OG/species."""
+
+    gene_to_species, gene_to_og = build_gene_maps(results_dir, species_list)
+    burdens: dict[str, Counter] = defaultdict(Counter)
+    pair_count: Counter = Counter()
+    for path in xenolog_paths(results_dir):
+        text = path.read_text(errors="ignore")
+        for gene in set(_SPLIT_RE.split(text)):
+            if gene in gene_to_species and gene in gene_to_og:
+                og_id = gene_to_og[gene]
+                burdens[og_id][gene_to_species[gene]] += 1
+                pair_count[og_id] += 1
+
+    rows: list[dict] = []
+    meta_rows: list[dict] = []
+    for og_id, counts in sorted(burdens.items()):
+        fid = f"XENOLOG_OG:{og_id}"
+        rows.append({"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}})
+        meta_rows.append(
+            {
+                "feature_id": fid,
+                "feature_type": "xenolog_orthogroup",
+                "parent_orthogroup_id": og_id,
+                "xenolog_status": "putative",
+                "xenolog_gene_mentions": int(pair_count[og_id]),
+                "source_file": str(Path(results_dir) / "Putative_Xenologs"),
+            }
+        )
+
+    return FeatureMatrixBundle(
+        counts=pd.DataFrame(rows, columns=["feature_id", *species_list]),
+        metadata=pd.DataFrame(meta_rows),
+        species_list=species_list,
+    )
+
+
+def load_orthofinder_features(
+    results_dir: str | Path,
+    species_list: list[str],
+    *,
+    include_hogs: bool = True,
+    include_duplications: bool = True,
+    include_xenologs: bool = True,
+    hog_prune_similarity: float = 0.95,
+) -> FeatureMatrixBundle:
+    """Load all requested OrthoFinder-derived feature classes."""
+
+    bundles: list[FeatureMatrixBundle] = []
+    if include_hogs:
+        bundles.append(
+            parse_hogs(
+                results_dir, species_list, prune_similarity=hog_prune_similarity
+            )
+        )
+    if include_duplications:
+        bundles.append(parse_duplications(results_dir, species_list))
+    if include_xenologs:
+        bundles.append(parse_xenologs(results_dir, species_list))
+
+    count_parts = [b.counts for b in bundles if not b.counts.empty]
+    meta_parts = [b.metadata for b in bundles if not b.metadata.empty]
+    if not count_parts:
+        return bundle_from_count_dataframe(
+            pd.DataFrame(columns=["feature_id", *species_list]),
+            species_list,
+            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+        )
+    return FeatureMatrixBundle(
+        counts=pd.concat(count_parts, ignore_index=True),
+        metadata=pd.concat(meta_parts, ignore_index=True),
+        species_list=species_list,
+    )
+
