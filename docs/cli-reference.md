@@ -38,11 +38,9 @@ Auto-rho and solver-permutation calibration are enabled by default. For structur
 
 Preset budgets:
 
-| Preset | Intended use | Null OGs | Permutations | Reps/bin | Min pool |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `smoke` | Fast command and wiring checks | 40 | 25 | 1 | 10 |
-| `standard` | Routine exploratory runs | 400 | 200 | 3 | 10 |
-| `deep` | Production validation depth | 400 | 1000 | 10 | 1000 |
+- `smoke`: fast command and wiring checks; 40 null OGs, 25 permutations, 1 rep/bin, min pool 10.
+- `standard`: routine exploratory runs; 400 null OGs, 200 permutations, 3 reps/bin, min pool 10.
+- `deep`: production validation depth; 400 null OGs, 1000 permutations, 10 reps/bin, min pool 1000.
 
 Config files can be flat or grouped by section; leaf keys are normal CLI option names. TOML is recommended for reproducible runs:
 

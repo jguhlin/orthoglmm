@@ -97,7 +97,7 @@ fills a standard `out_prefix` for the selected `node_null_task`, such as
 For orthogroup \(g\), restrict the analysis to carrier species:
 
 \[
-S_g = \{i : \text{species } i \text{ has at least one gene-tree tip in } g\}.
+S_g = \{i : i \text{ has a gene-tree tip in } g\}.
 \]
 
 For each eligible internal node \(v\), define:

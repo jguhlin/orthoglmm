@@ -76,7 +76,13 @@ Computed via Cholesky triangular solves (forward + backward substitution) for nu
 The solver minimizes the negative penalized log-posterior over parameters θ = (α, β, γ, log σ, u_raw):
 
 \[
-\mathcal{L}(\theta) = -\Bigl[\sum_{i=1}^{n} w_i \, \ell_i(\eta_i, y_i) \;+\; \log p(u_{\text{raw}}) \;+\; \log p(\beta) \;+\; \log p(\gamma) \;+\; \log p(\sigma)\Bigr]
+\begin{aligned}
+\mathcal{L}(\theta) = -\Bigl[
+&\sum_{i=1}^{n} w_i \, \ell_i(\eta_i, y_i)
++ \log p(u_{\text{raw}}) \\
+&+ \log p(\beta) + \log p(\gamma) + \log p(\sigma)
+\Bigr].
+\end{aligned}
 \]
 
 where:
@@ -85,19 +91,52 @@ where:
 
 **Observation log-likelihoods:**
 
-| Family | \(\ell_i(\eta, y)\) |
-|--------|-------------------|
-| Bernoulli | \(y \cdot (-\text{softplus}(-\eta)) + (1-y) \cdot (-\text{softplus}(\eta))\) |
-| Poisson | \(y \cdot \log(\exp(\eta) + 10^{-12}) - \exp(\eta) - \log\Gamma(y+1)\) |
-| Gaussian | \(-\tfrac{1}{2}(y - \eta)^2\) |
+Let \(\operatorname{sp}(t) = \operatorname{softplus}(t)\).
+
+- Bernoulli:
+
+\[
+\ell_i(\eta, y) =
+-y\,\operatorname{sp}(-\eta)
+-(1-y)\operatorname{sp}(\eta).
+\]
+
+- Poisson:
+
+\[
+\begin{aligned}
+\ell_i(\eta, y) =
+&y\log(\exp(\eta) + 10^{-12}) \\
+&- \exp(\eta) - \log\Gamma(y+1).
+\end{aligned}
+\]
+
+- Gaussian:
+
+\[
+\ell_i(\eta, y) = -\tfrac{1}{2}(y - \eta)^2.
+\]
 
 **Priors (L2 penalties):**
 
 \[
-\log p(u_{\text{raw}}) = -\tfrac{1}{2}\sum_i u_{\text{raw},i}^2, \quad
-\log p(\beta) = -\tfrac{\lambda_{\text{focal}}}{2}\beta^2, \quad
-\log p(\gamma) = -\tfrac{\lambda_{\text{cov}}}{2}\|\gamma\|^2, \quad
-\log p(\sigma) = -\tfrac{1}{2}(\log\sigma)^2
+\log p(u_{\text{raw}}) =
+-\tfrac{1}{2}\sum_i u_{\text{raw},i}^2
+\]
+
+\[
+\log p(\beta) =
+-\tfrac{\lambda_{\text{focal}}}{2}\beta^2
+\]
+
+\[
+\log p(\gamma) =
+-\tfrac{\lambda_{\text{cov}}}{2}\|\gamma\|^2
+\]
+
+\[
+\log p(\sigma) =
+-\tfrac{1}{2}(\log\sigma)^2
 \]
 
 ### PQL iteration (Bernoulli)
