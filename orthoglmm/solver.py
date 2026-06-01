@@ -1,129 +1,114 @@
-"""Deterministic GLMM solver for OrthoGLMM (Laplace/PQL).
+"""Compatibility facade for the modular OrthoGLMM solver implementation.
 
-This module provides the deterministic production solver using
-Penalized Quasi-Likelihood (PQL) with a Laplace-style Hessian for Wald
-statistics. The implementation follows the design in
-"Deterministic GLMM Solver (OrthoGLMM-Laplace)".
+New code should import implementation helpers from their focused modules
+(`solver_core`, `solver_robust`, `solver_pql`, etc.). This module preserves the
+historical `orthoglmm.solver` import surface while avoiding eager imports of all
+JAX-heavy solver paths.
 """
 
 from __future__ import annotations
 
-import functools
-import types
-from typing import Literal, Optional
+from importlib import import_module
+from typing import Any, Literal
 
-import numpy as np
-
-import jax
-import jax.random as jr
-
-# Float64 is required for the ill-conditioned phylogenetic covariance.
-jax.config.update("jax_enable_x64", True)
-
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jax import jit
-from jax.scipy import optimize, stats as jstats
-
-from orthoglmm.solver_core import fit_glmm_laplace
-from orthoglmm.solver_elastic import ElasticPhyloKernel, fit_glmm_laplace_elastic
-from orthoglmm.solver_fallback import (
-    _ridge_logistic_beta_se,
-    _warm_start,
-    solve_ridge_fallback,
-)
-from orthoglmm.solver_firth import (
-    _build_firth_design,
-    _firth_cov_dynamic,
-    _firth_loss,
-    _firth_loss_dynamic,
-    _firth_newton_step_dynamic,
-    _run_firth_refit,
-    _solve_firth,
-    _solve_firth_dynamic,
-)
-from orthoglmm.solver_pql import (
-    _grad_hess_metrics,
-    _linear_predictor,
-    _log_likelihood,
-    _pql_grad_hess_dynamic,
-    _pql_loss,
-    _pql_loss_dynamic,
-    _pql_newton_step_dynamic,
-)
-from orthoglmm.solver_robust import (
-    _PHYLO_FACTOR_CACHE,
-    _cached_blended_covariance,
-    _cached_cholesky_for_solver,
-    run_null_permutations,
-    solve_glmm_robust,
-)
-from orthoglmm.solver_types import (
-    ElasticSolverResult,
-    SolverOptions,
-    SolverResult,
-    _ci_from_beta,
-)
-from orthoglmm.solver_utils import (
-    _BRIDGE_INVERSE_CACHE,
-    _array_content_cache_key,
-    _calculate_neff_from_cholesky,
-    _pad_inputs_for_solver,
-    _safe_covariates,
-    _safe_mask,
-    _safe_offset,
-    _safe_weights,
-    _zscore,
-    assemble_design_matrix,
-    calculate_neff_from_cov,
-    find_optimal_rho,
-    get_bridge_weights,
-)
-from orthoglmm.statistics import rank_inverse_normal, covariance_to_correlation
-
-Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
 
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "fit_glmm_laplace": ("orthoglmm.solver_core", "fit_glmm_laplace"),
+    "ElasticPhyloKernel": ("orthoglmm.solver_elastic", "ElasticPhyloKernel"),
+    "fit_glmm_laplace_elastic": (
+        "orthoglmm.solver_elastic",
+        "fit_glmm_laplace_elastic",
+    ),
+    "solve_glmm_robust": ("orthoglmm.solver_robust", "solve_glmm_robust"),
+    "run_null_permutations": ("orthoglmm.solver_robust", "run_null_permutations"),
+    "solve_ridge_fallback": ("orthoglmm.solver_fallback", "solve_ridge_fallback"),
+    "SolverOptions": ("orthoglmm.solver_types", "SolverOptions"),
+    "SolverResult": ("orthoglmm.solver_types", "SolverResult"),
+    "ElasticSolverResult": ("orthoglmm.solver_types", "ElasticSolverResult"),
+    "assemble_design_matrix": ("orthoglmm.solver_utils", "assemble_design_matrix"),
+    "calculate_neff_from_cov": ("orthoglmm.solver_utils", "calculate_neff_from_cov"),
+    "find_optimal_rho": ("orthoglmm.solver_utils", "find_optimal_rho"),
+    "get_bridge_weights": ("orthoglmm.solver_utils", "get_bridge_weights"),
+    "pad_to_length": ("orthoglmm.solver_smoke", "pad_to_length"),
+    "simple_smoke_test": ("orthoglmm.solver_smoke", "simple_smoke_test"),
+    "covariance_to_correlation": (
+        "orthoglmm.statistics",
+        "covariance_to_correlation",
+    ),
+    "rank_inverse_normal": ("orthoglmm.statistics", "rank_inverse_normal"),
+    "_BRIDGE_INVERSE_CACHE": ("orthoglmm.solver_utils", "_BRIDGE_INVERSE_CACHE"),
+    "_PHYLO_FACTOR_CACHE": ("orthoglmm.solver_robust", "_PHYLO_FACTOR_CACHE"),
+    "_array_content_cache_key": (
+        "orthoglmm.solver_utils",
+        "_array_content_cache_key",
+    ),
+    "_build_firth_design": ("orthoglmm.solver_firth", "_build_firth_design"),
+    "_cached_blended_covariance": (
+        "orthoglmm.solver_robust",
+        "_cached_blended_covariance",
+    ),
+    "_cached_cholesky_for_solver": (
+        "orthoglmm.solver_robust",
+        "_cached_cholesky_for_solver",
+    ),
+    "_calculate_neff_from_cholesky": (
+        "orthoglmm.solver_utils",
+        "_calculate_neff_from_cholesky",
+    ),
+    "_ci_from_beta": ("orthoglmm.solver_types", "_ci_from_beta"),
+    "_firth_cov_dynamic": ("orthoglmm.solver_firth", "_firth_cov_dynamic"),
+    "_firth_loss": ("orthoglmm.solver_firth", "_firth_loss"),
+    "_firth_loss_dynamic": ("orthoglmm.solver_firth", "_firth_loss_dynamic"),
+    "_firth_newton_step_dynamic": (
+        "orthoglmm.solver_firth",
+        "_firth_newton_step_dynamic",
+    ),
+    "_grad_hess_metrics": ("orthoglmm.solver_pql", "_grad_hess_metrics"),
+    "_linear_predictor": ("orthoglmm.solver_pql", "_linear_predictor"),
+    "_log_likelihood": ("orthoglmm.solver_pql", "_log_likelihood"),
+    "_pad_inputs_for_solver": ("orthoglmm.solver_utils", "_pad_inputs_for_solver"),
+    "_pql_grad_hess_dynamic": (
+        "orthoglmm.solver_pql",
+        "_pql_grad_hess_dynamic",
+    ),
+    "_pql_loss": ("orthoglmm.solver_pql", "_pql_loss"),
+    "_pql_loss_dynamic": ("orthoglmm.solver_pql", "_pql_loss_dynamic"),
+    "_pql_newton_step_dynamic": (
+        "orthoglmm.solver_pql",
+        "_pql_newton_step_dynamic",
+    ),
+    "_ridge_logistic_beta_se": (
+        "orthoglmm.solver_fallback",
+        "_ridge_logistic_beta_se",
+    ),
+    "_run_firth_refit": ("orthoglmm.solver_firth", "_run_firth_refit"),
+    "_safe_covariates": ("orthoglmm.solver_utils", "_safe_covariates"),
+    "_safe_mask": ("orthoglmm.solver_utils", "_safe_mask"),
+    "_safe_offset": ("orthoglmm.solver_utils", "_safe_offset"),
+    "_safe_weights": ("orthoglmm.solver_utils", "_safe_weights"),
+    "_solve_firth": ("orthoglmm.solver_firth", "_solve_firth"),
+    "_solve_firth_dynamic": ("orthoglmm.solver_firth", "_solve_firth_dynamic"),
+    "_warm_start": ("orthoglmm.solver_fallback", "_warm_start"),
+    "_zscore": ("orthoglmm.solver_utils", "_zscore"),
+}
 
-def pad_to_length(
-    arr: np.ndarray, target_len: int, fill_value: float = 0.0
-) -> np.ndarray:
-    """Pad a 1-D array to a fixed length (helper for masking workflows)."""
-
-    arr = np.asarray(arr)
-    if arr.shape[0] > target_len:
-        raise ValueError("Cannot pad: array longer than target_len")
-    if arr.shape[0] == target_len:
-        return arr
-    pad_width = target_len - arr.shape[0]
-    return np.concatenate([arr, np.full(pad_width, fill_value, dtype=arr.dtype)])
+__all__ = sorted([*_EXPORTS.keys(), "Family"])
 
 
-def simple_smoke_test(rng: np.random.Generator | None = None) -> dict:
-    """Run a tiny deterministic smoke test for both Bernoulli and Poisson modes."""
+def __getattr__(name: str) -> Any:
+    if name == "Array":
+        import jax
 
-    rng = rng or np.random.default_rng(0)
-    out: dict[str, SolverResult] = {}
-    for family in ("bernoulli", "poisson"):
-        n = 50
-        x = rng.standard_normal(n)
-        true_beta = 2.0 if family == "bernoulli" else 0.8
-        u = rng.normal(scale=0.2, size=n)
-        eta = 0.1 + true_beta * x + u
-        if family == "bernoulli":
-            p = 1.0 / (1.0 + np.exp(-eta))
-            y = rng.binomial(1, p)
-        else:
-            rate = np.exp(eta)
-            y = rng.poisson(rate)
-        # Identity covariance => L = I
-        L = np.eye(n)
-        res = fit_glmm_laplace(
-            x,
-            y,
-            L,
-            family=family,
-            options=SolverOptions(maxiter=5, grad_tol=0.1, tol=1e-3, use_newton=False),
-        )
-        out[family] = res
-    return out
+        value = jax.Array
+    elif name in _EXPORTS:
+        module_name, attr_name = _EXPORTS[name]
+        value = getattr(import_module(module_name), attr_name)
+    else:
+        raise AttributeError(name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals().keys(), *_EXPORTS.keys(), "Array"])
