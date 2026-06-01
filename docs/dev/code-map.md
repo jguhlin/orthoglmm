@@ -6,6 +6,7 @@ This page walks through every top-level module/script so you can find the right 
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
+| `orthoglmm/solver_utils.py` | Solver-adjacent utilities for design matrices, bridge weights, padding, and effective sample size. |
 | `orthoglmm/pipeline.py` | Retired compatibility shim; re-exports selected helpers and raises on legacy CLI execution. |
 | `orthoglmm/pipeline_io.py` | Trait/covariate loaders, BUSCO scaling, manifest parsing. |
 | `orthoglmm/predictors.py` | Gene-tree presence/copy-number predictors and reconciliation-derived duplication/loss vectors. |
