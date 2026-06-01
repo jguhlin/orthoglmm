@@ -1,8 +1,37 @@
 import numpy as np
 import pytest
+from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm import solver
+from orthoglmm.solver_firth import _build_firth_design
+from orthoglmm.solver_smoke import pad_to_length
+from orthoglmm.solver_types import _ci_from_beta
+from orthoglmm.solver_utils import (
+    _pad_inputs_for_solver,
+    _safe_covariates,
+    _safe_mask,
+    _safe_offset,
+    _safe_weights,
+    _zscore,
+    assemble_design_matrix,
+    calculate_neff_from_cov,
+    find_optimal_rho,
+)
+
+solver = SimpleNamespace(
+    assemble_design_matrix=assemble_design_matrix,
+    _build_firth_design=_build_firth_design,
+    _ci_from_beta=_ci_from_beta,
+    _pad_inputs_for_solver=_pad_inputs_for_solver,
+    _safe_offset=_safe_offset,
+    _safe_mask=_safe_mask,
+    _safe_weights=_safe_weights,
+    _safe_covariates=_safe_covariates,
+    _zscore=_zscore,
+    pad_to_length=pad_to_length,
+    calculate_neff_from_cov=calculate_neff_from_cov,
+    find_optimal_rho=find_optimal_rho,
+)
 
 
 def test_assemble_design_matrix_covariate_shapes_and_errors():

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 try:  # pragma: no cover - optional dependency
-    from orthoglmm.solver import solve_glmm_robust
+    from orthoglmm.solver_robust import solve_glmm_robust
 except Exception as exc:  # pragma: no cover
     solve_glmm_robust = None
     _IMPORT_ERROR = exc

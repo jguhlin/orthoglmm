@@ -1,13 +1,13 @@
 # Solver API
 
-The deterministic solver lives in `orthoglmm.solver`. Import it when you need programmatic access instead of the CLI.
+The deterministic solver is split across focused modules. Import the function you need directly when you need programmatic access instead of the CLI.
 
 ```python
-from orthoglmm.solver import (
+from orthoglmm.solver_robust import solve_glmm_robust
+from orthoglmm.solver_utils import (
     assemble_design_matrix,
-    solve_glmm_robust,
-    find_optimal_rho,
     calculate_neff_from_cov,
+    find_optimal_rho,
 )
 ```
 

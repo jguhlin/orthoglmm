@@ -4,7 +4,9 @@ import pytest
 statsmodels = pytest.importorskip("statsmodels.api")
 scipy_opt = pytest.importorskip("scipy.optimize")
 
-from orthoglmm.solver import SolverOptions, _run_firth_refit, fit_glmm_laplace
+from orthoglmm.solver_core import fit_glmm_laplace
+from orthoglmm.solver_firth import _run_firth_refit
+from orthoglmm.solver_types import SolverOptions
 
 
 def _identity_cholesky(n: int) -> np.ndarray:

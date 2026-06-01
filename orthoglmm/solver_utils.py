@@ -1,8 +1,8 @@
 """Utility helpers for the deterministic OrthoGLMM solver.
 
 This module holds shape handling, design-matrix assembly, bridge weighting, and
-effective-sample-size helpers used by :mod:`orthoglmm.solver`. They are kept
-separate so the main solver module can focus on optimization paths.
+effective-sample-size helpers used by the modular solver implementation. They are
+kept separate so optimization paths can stay focused.
 """
 
 from __future__ import annotations

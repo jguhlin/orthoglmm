@@ -3,10 +3,35 @@ import jax.numpy as jnp
 import pytest
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm import solver
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
+from orthoglmm.solver_elastic import fit_glmm_laplace_elastic
+from orthoglmm.solver_fallback import _warm_start, solve_ridge_fallback
+from orthoglmm.solver_pql import _linear_predictor, _pql_loss
+from orthoglmm.solver_robust import (
+    _PHYLO_FACTOR_CACHE,
+    _cached_blended_covariance,
+    solve_glmm_robust,
+)
+from orthoglmm.solver_types import ElasticSolverResult, SolverOptions
+from orthoglmm.solver_utils import _BRIDGE_INVERSE_CACHE, get_bridge_weights
+
+solver = SimpleNamespace(
+    _linear_predictor=_linear_predictor,
+    _pql_loss=_pql_loss,
+    solve_ridge_fallback=solve_ridge_fallback,
+    _PHYLO_FACTOR_CACHE=_PHYLO_FACTOR_CACHE,
+    solve_glmm_robust=solve_glmm_robust,
+    _cached_blended_covariance=_cached_blended_covariance,
+    SolverOptions=SolverOptions,
+    fit_glmm_laplace_elastic=fit_glmm_laplace_elastic,
+    ElasticSolverResult=ElasticSolverResult,
+    _warm_start=_warm_start,
+    _BRIDGE_INVERSE_CACHE=_BRIDGE_INVERSE_CACHE,
+    get_bridge_weights=get_bridge_weights,
+)
 
 
 @settings(max_examples=120, deadline=None)

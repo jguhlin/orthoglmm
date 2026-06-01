@@ -27,7 +27,8 @@ from orthoglmm.pipeline_io import (
 )
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
-from orthoglmm.solver import solve_glmm_robust, assemble_design_matrix, find_optimal_rho
+from orthoglmm.solver_robust import solve_glmm_robust
+from orthoglmm.solver_utils import assemble_design_matrix, find_optimal_rho
 
 
 def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:

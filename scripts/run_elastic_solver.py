@@ -23,7 +23,7 @@ from orthoglmm.pipeline_io import (
     matrix_to_predictors,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
-from orthoglmm.solver import assemble_design_matrix
+from orthoglmm.solver_utils import assemble_design_matrix
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
 
 
@@ -63,7 +63,7 @@ def _solve_for_predictors_elastic(
         ("presence_absence", x_presence, "bernoulli"),
         ("copy_number", x_copynumber, "poisson"),
     ):
-        from orthoglmm.solver import fit_glmm_laplace_elastic
+        from orthoglmm.solver_elastic import fit_glmm_laplace_elastic
 
         try:
             res = fit_glmm_laplace_elastic(

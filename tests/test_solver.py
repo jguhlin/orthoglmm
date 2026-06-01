@@ -1,12 +1,9 @@
 import numpy as np
 
-from orthoglmm.solver import (
-    SolverOptions,
-    assemble_design_matrix,
-    fit_glmm_laplace,
-    get_bridge_weights,
-    simple_smoke_test,
-)
+from orthoglmm.solver_core import fit_glmm_laplace
+from orthoglmm.solver_smoke import simple_smoke_test
+from orthoglmm.solver_types import SolverOptions
+from orthoglmm.solver_utils import assemble_design_matrix, get_bridge_weights
 
 
 def test_simple_smoke_runs_and_produces_finite_stats():

@@ -455,7 +455,7 @@ def _subset_covariates(
 
 
 def _solver_options(config: NodeScanConfig) -> SolverOptions:
-    from orthoglmm.solver import SolverOptions
+    from orthoglmm.solver_types import SolverOptions
 
     return SolverOptions(
         ridge_lambda=float(config.ridge_lambda),
@@ -474,7 +474,7 @@ def fit_node_membership(
     weights: np.ndarray | None,
     config: NodeScanConfig,
 ) -> dict:
-    from orthoglmm.solver import solve_glmm_robust
+    from orthoglmm.solver_robust import solve_glmm_robust
 
     pad_target = (
         config.pad_length

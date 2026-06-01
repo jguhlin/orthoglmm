@@ -48,7 +48,8 @@ from orthoglmm.pipeline_io import (
 )
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
-from orthoglmm.solver import assemble_design_matrix, solve_glmm_robust, find_optimal_rho
+from orthoglmm.solver_robust import solve_glmm_robust
+from orthoglmm.solver_utils import assemble_design_matrix, find_optimal_rho
 
 
 def bh_fdr(pvals: np.ndarray) -> np.ndarray:

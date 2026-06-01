@@ -1,6 +1,7 @@
 import numpy as np
 
-from orthoglmm.solver import fit_glmm_laplace, SolverOptions
+from orthoglmm.solver_core import fit_glmm_laplace
+from orthoglmm.solver_types import SolverOptions
 
 
 def test_small_n_laplace_returns_finite_beta_and_z():

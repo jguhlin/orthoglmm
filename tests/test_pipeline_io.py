@@ -320,10 +320,10 @@ def test_prepare_trait_inputs_with_covariates_and_bridge_fallback(
         encoding="utf-8",
     )
 
-    import orthoglmm.solver as solver
+    import orthoglmm.solver_utils as solver_utils
 
     monkeypatch.setattr(
-        solver,
+        solver_utils,
         "get_bridge_weights",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
     )

@@ -5,7 +5,6 @@ This page walks through every top-level module/script so you can find the right 
 | Path | Purpose |
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
-| `orthoglmm/solver.py` | Lazy compatibility facade for the modular solver implementation. |
 | `orthoglmm/solver_core.py` | Core fixed-covariance PQL/Laplace GLMM fit orchestration. |
 | `orthoglmm/solver_elastic.py` | Experimental elastic branch-length GLMM solver and optional elastic kernel import. |
 | `orthoglmm/solver_fallback.py` | Non-phylogenetic ridge/GLM fallback and warm-start helpers used by solver guard paths and fast nulls. |
@@ -24,7 +23,7 @@ This page walks through every top-level module/script so you can find the right 
 | `orthoglmm/qq_plots.py` | Command-line QQ plot generator for calibrated stats. |
 | `orthoglmm/tools.py` | Multi-tool CLI (null evaluation, summarize OG JSON, node calibrator builder). |
 | `scripts/prepare_data.py` | Generates `prep.npz` bundles from phenotype/covariate CSVs. |
-| `scripts/run_ridge_solver.py` | Batch runner around `orthoglmm.solver`. |
+| `scripts/run_ridge_solver.py` | Batch runner around the robust solver and solver utility modules. |
 | `scripts/calibrate.py` | Production genome-wide calibration script used by the deterministic DAG and Nextflow. |
 | `orthoglmm/provenance.py` | Shared provenance writer for production CLIs. |
 | `scripts/verify_candidates.py` | Specificity/dosage helper functions + CLI used by tests. |

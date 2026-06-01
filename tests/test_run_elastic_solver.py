@@ -28,7 +28,7 @@ def _prep() -> dict:
 def test_solve_for_predictors_elastic_success_and_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import orthoglmm.solver as solver
+    import orthoglmm.solver_elastic as solver_elastic
 
     calls = []
 
@@ -55,7 +55,7 @@ def test_solve_for_predictors_elastic_success_and_failure(
             },
         )
 
-    monkeypatch.setattr(solver, "fit_glmm_laplace_elastic", fake_fit)
+    monkeypatch.setattr(solver_elastic, "fit_glmm_laplace_elastic", fake_fit)
 
     with pytest.warns(UserWarning, match="Failed to fit elastic model"):
         rows = elastic._solve_for_predictors_elastic(

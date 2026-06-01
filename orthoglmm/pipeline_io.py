@@ -273,9 +273,9 @@ def load_data(
 def compute_bridge_weights(
     y_trait, phylo_cov, scale: float = 5.0, r2_disable: float = 0.95
 ):
-    """Light wrapper around solver.get_bridge_weights with safe fallback."""
+    """Light wrapper around solver_utils.get_bridge_weights with safe fallback."""
     try:
-        from orthoglmm.solver import get_bridge_weights as _gbw
+        from orthoglmm.solver_utils import get_bridge_weights as _gbw
 
         return np.asarray(
             _gbw(

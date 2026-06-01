@@ -1,7 +1,16 @@
 import numpy as np
 from hypothesis import given, settings, strategies as st
+from types import SimpleNamespace
 
-from orthoglmm import solver
+from orthoglmm.solver_core import fit_glmm_laplace
+from orthoglmm.solver_fallback import solve_ridge_fallback
+from orthoglmm.solver_types import SolverOptions
+
+solver = SimpleNamespace(
+    SolverOptions=SolverOptions,
+    fit_glmm_laplace=fit_glmm_laplace,
+    solve_ridge_fallback=solve_ridge_fallback,
+)
 
 
 def _basic_options():

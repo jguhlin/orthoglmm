@@ -51,7 +51,7 @@ The elastic branch length feature is included with OrthoGLMM. No additional depe
 
 ```python
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
-from orthoglmm.solver import fit_glmm_laplace_elastic
+from orthoglmm.solver_elastic import fit_glmm_laplace_elastic
 import numpy as np
 
 # 1. Create elastic kernel from species tree
@@ -177,7 +177,7 @@ If the elastic solver fails to converge:
 
 ```python
 # Strategy: Start with standard solver
-from orthoglmm.solver import fit_glmm_laplace
+from orthoglmm.solver_core import fit_glmm_laplace
 
 # Get initial estimates with fixed tree
 result_fixed = fit_glmm_laplace(x_pheno, y, L_phylo, family="bernoulli")

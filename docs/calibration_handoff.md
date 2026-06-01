@@ -193,7 +193,7 @@ deterministic solver plus solver-permutation calibration.
 
 ### Shared Libraries
 
-- `orthoglmm/solver.py`: deterministic ridge/PQL solver, design matrices,
+- `orthoglmm/solver_core.py`, `orthoglmm/solver_robust.py`, and `orthoglmm/solver_utils.py`: deterministic ridge/PQL solver, design matrices,
   effective sample size utilities, auto-rho helpers.
 - `orthoglmm/nulls.py`: Pagel lambda estimation, null phenotype simulation,
   isotonic calibration helpers.

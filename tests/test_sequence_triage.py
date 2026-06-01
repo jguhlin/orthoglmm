@@ -1073,13 +1073,13 @@ def test_run_sequence_triage_can_disable_raw_count_copy_prefilter_for_relaxed_mo
     assert row["raw_mean_copy"] == 2.5
 
 
-def test_sequence_triage_import_does_not_load_jax_or_solver():
+def test_sequence_triage_import_does_not_load_jax_or_solver_stack():
     import subprocess
     import sys
 
-    code = "import sys, orthoglmm.sequence_triage; print('jax' in sys.modules); print('orthoglmm.solver' in sys.modules)"
+    code = "import sys, orthoglmm.sequence_triage; print('jax' in sys.modules); print('orthoglmm.solver_core' in sys.modules); print('orthoglmm.solver_robust' in sys.modules)"
     result = subprocess.run(
         [sys.executable, "-c", code], check=True, text=True, capture_output=True
     )
 
-    assert result.stdout.splitlines() == ["False", "False"]
+    assert result.stdout.splitlines() == ["False", "False", "False"]
