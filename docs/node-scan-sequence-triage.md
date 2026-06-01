@@ -172,7 +172,7 @@ Large gene trees can contain many nearly redundant internal nodes. The default
 fast path applies the same candidate-selection rule to observed and null scans:
 
 ```bash
-orthoglmm-tools node-scan ... \
+pixi run orthoglmm-tools node-scan ... \
   --node-screen-backend jax-ridge \
   --node-screen-topk 64 \
   --workers 8 \
@@ -228,7 +228,7 @@ every shard:
 ```bash
 # Observed scan only. Keep candidate-screening options identical to the null
 # shards except for --node-null-perms.
-orthoglmm-tools node-scan \
+pixi run orthoglmm-tools node-scan \
   --prep-npz prep.npz \
   --gene-tree-list top_trees.txt \
   --species-tree SpeciesTree.tre \
@@ -242,7 +242,7 @@ orthoglmm-tools node-scan \
   --no-run-stepwise
 
 # Run this command once per shard, changing --node-null-shard-index.
-orthoglmm-tools node-scan \
+pixi run orthoglmm-tools node-scan \
   --node-null-task fit-nulls \
   --prep-npz prep.npz \
   --gene-tree-list top_trees.txt \
@@ -258,7 +258,7 @@ orthoglmm-tools node-scan \
   --worker-threads 1 \
   --no-run-stepwise
 
-orthoglmm-tools node-scan \
+pixi run orthoglmm-tools node-scan \
   --node-null-task apply \
   --observed-summary results/node_observed.node_scan_summary.csv \
   --node-null-input 'results/node_null_*.node_scan_nulls.csv' \
@@ -286,7 +286,7 @@ The older `fit/apply` path remains available and writes observed rows from each
 fit shard:
 
 ```bash
-orthoglmm-tools node-scan \
+pixi run orthoglmm-tools node-scan \
   --node-null-task fit \
   --prep-npz prep.npz \
   --gene-tree-list shard_trees.txt \
@@ -473,7 +473,7 @@ near-single-copy genes while marking rows that needed relaxed orthology. For a
 pure 1:1-only funnel, opt into strict mode explicitly:
 
 ```bash
-orthoglmm-tools flag-sequence-targets ... \
+pixi run orthoglmm-tools flag-sequence-targets ... \
   --strict-single-copy
 ```
 
@@ -501,14 +501,14 @@ annotation cases.
 Stem clade RER is scanned after Gates 1-2. By default, this is diagnostic only:
 
 ```bash
-orthoglmm-tools flag-sequence-targets ... \
+pixi run orthoglmm-tools flag-sequence-targets ... \
   --stem-clades-csv results/sequence_triage_stem_clades.csv
 ```
 
 To add an empirical stem max-statistic p-value:
 
 ```bash
-orthoglmm-tools flag-sequence-targets ... \
+pixi run orthoglmm-tools flag-sequence-targets ... \
   --stem-null-perms 1000 \
   --stem-clades-csv results/sequence_triage_stem_clades.csv
 ```

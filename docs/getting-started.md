@@ -46,7 +46,7 @@ pixi run python scripts/run_ridge_solver.py \
   --out-csv runs/test/genome_wide_stats.csv \
   --out-format both
 ```
-`--auto-rho` finds the minimum covariance blending parameter that achieves the target effective sample size, preventing all OGs from falling back to ridge GLM when phylogeny is strong. Use `--rho-blend 0.9` instead if you want manual control. Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `orthoglmm-merge-parquet`.
+`--auto-rho` finds the minimum covariance blending parameter that achieves the target effective sample size, preventing all OGs from falling back to ridge GLM when phylogeny is strong. Use `--rho-blend 0.9` instead if you want manual control. Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `pixi run orthoglmm-merge-parquet`.
 
 ## 5. Calibrate against null solver statistics
 ```bash

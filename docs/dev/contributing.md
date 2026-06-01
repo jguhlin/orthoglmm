@@ -7,7 +7,7 @@
 
 ## Coding standards
 - Use the Pixi env + pinned tooling (`black`, `pytest`).
-- Prefer argparse CLIs; expose console scripts via `pyproject.toml`.
+- Prefer argparse CLIs; expose user-facing commands as Pixi tasks in `pyproject.toml`. Keep `project.scripts` only for package-install contexts.
 - Comment only when the intent is non-obvious; keep files ASCII.
 
 ## Testing

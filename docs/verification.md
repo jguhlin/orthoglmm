@@ -1,6 +1,6 @@
 # Verification & QC
 
-Use `orthoglmm-filter-verify` to prioritize calibrated hits. The tool emits:
+Use `pixi run orthoglmm-filter-verify` to prioritize calibrated hits. The tool emits:
 - **Specificity** \(S = \bar{x}_{\text{trait}=1} - \bar{x}_{\text{trait}=0}\) where \(x\) is presence.
 - **Dosage z-score** from a univariate regression \(z = \hat{\beta}/\hat{\sigma}\) on copy number vs. trait indicator.
 - **Bridge impact**: \(\Delta z = z_{\text{weighted}} - z_{\text{unweighted}}\) to ensure the bridge correction is not over-fitting.

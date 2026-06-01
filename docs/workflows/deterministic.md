@@ -3,9 +3,9 @@
 The deterministic path processes one phenotype at a time via four steps:
 
 1. **Prepare (`scripts/prepare_data.py`)** – aligns phenotypes, BUSCO, covariates, bridge weights, and phylogenetic covariance into `prep.npz` + `prep_meta.json`.
-2. **Solve (`scripts/run_ridge_solver.py` or `orthoglmm-laplace`)** – iterates over OG trees **or** rows of a gene-by-species count matrix and solves the ridge GLMM per test mode (presence vs. copy-number) producing `genome_wide_stats.*`.
+2. **Solve (`scripts/run_ridge_solver.py` or `pixi run orthoglmm-laplace`)** – iterates over OG trees **or** rows of a gene-by-species count matrix and solves the ridge GLMM per test mode (presence vs. copy-number) producing `genome_wide_stats.*`.
 3. **Calibrate (`scripts/calibrate.py`)** - preferred current path: rerun the deterministic solver under empirical null inputs with `--calibration-backend solver_permutation`, then fit mode-aware calibrators against null solver statistics.
-4. **Verify (`orthoglmm-filter-verify`)** – computes specificity/dosage metrics plus QC scores, then optional summaries via `scripts/summarize_candidates.py`.
+4. **Verify (`pixi run orthoglmm-filter-verify`)** – computes specificity/dosage metrics plus QC scores, then optional summaries via `scripts/summarize_candidates.py`.
 
 ## Prepare data (`scripts/prepare_data.py`)
 - `--busco-column` ingests BUSCO percentages, scales & z-scores them (see [Inputs](../inputs.md)).
@@ -13,13 +13,13 @@ The deterministic path processes one phenotype at a time via four steps:
 - `--covariate-columns` accepts comma-separated names; each is standardized and stored under `covariates`.
 - `--pc-covariates` (if provided) tuck into `prep.npz` and are auto-used when \(n_{\text{eff}} < \text{threshold}\).
 
-## Solve (`scripts/run_ridge_solver.py` / `orthoglmm-laplace`)
+## Solve (`scripts/run_ridge_solver.py` / `pixi run orthoglmm-laplace`)
 Important knobs:
 - `--ridge-lambda` tunes the L2 penalty (default 0.25) inside the Newton-CG solver.
 - `--rho-blend` blends the phylogenetic covariance: \(\Sigma' = (1-\rho)\Sigma + \rho I\).
 - `--auto-rho` finds the minimum ρ achieving target n_eff via binary search (recommended; overrides `--rho-blend`). The chosen ρ is stored in `solver_meta.json`.
 - `--neff-threshold` triggers PCA fallback when the fitted \(n_{\text{eff}}\) dips below the threshold.
-- `--out-format parquet|csv|both` writes Parquet shards for direct Polars loading. Merge shards later with `orthoglmm-merge-parquet --source-column shard`.
+- `--out-format parquet|csv|both` writes Parquet shards for direct Polars loading. Merge shards later with `pixi run orthoglmm-merge-parquet --source-column shard`.
 - Metadata JSON logs `ridge_lambda`, `rho_blend`, and tree counts for reproducibility.
 
 Two input modes:
@@ -41,7 +41,7 @@ Two input modes:
 All three deterministic production scripts write `*_provenance.json`. If the source tree is dirty, they warn and snapshot the diff next to the provenance file rather than failing the run.
 
 ## Verify & summarize
-- `orthoglmm-filter-verify` consumes the calibrated CSV, species tree, and optional branch whitelist.
+- `pixi run orthoglmm-filter-verify` consumes the calibrated CSV, species tree, and optional branch whitelist.
 - `scripts/summarize_candidates.py` formats reports/plots per orthogroup.
 
 Nextflow’s `filter_verify` mode orchestrates the same commands via `pixi run`. See [Nextflow integration](nextflow.md) for queue/cluster hints.

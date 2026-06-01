@@ -9,7 +9,9 @@ pixi install          # set up environment
 pixi run pytest       # run tests
 ```
 
-For a complete production workflow (multiple phenotypes, hundreds of thousands of OGs, HPC batching), see **[PIPELINE.md](PIPELINE.md)**.
+For the current production research workflow, see
+`docs/research-workflow.md` and `examples/*.toml`. `PIPELINE.md` remains a
+long-form HPC playbook, but TOML configs are the recommended interface.
 
 ## Production Backend
 
@@ -37,33 +39,43 @@ pixi run pipeline \
 
 This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, automatic null scheme selection, and automatic null binning). With `--species-tree`, the automatic calibration path resolves to `fixed_trait_clade` plus hybrid binning. Results in `runs/my_analysis/{trait}/`.
 
-For repeatable runs, put the same options in JSON or YAML and override only what changes:
+For repeatable runs, put the same options in TOML and override only what changes:
 
-```yaml
-species_list: species_list.txt
-cov_matrix: covariance_matrix.txt
-phenotype_file: phenotypes.tsv
-phenotype_columns: [Eusocial, Sociality]
-species_tree: SpeciesTree.tre
-gene_tree_glob: "data/OG*_tree.txt"
-preset: deep
-outdir: runs/my_analysis
+```toml
+[inputs]
+species_list = "species_list.txt"
+cov_matrix = "covariance_matrix.txt"
+phenotype_file = "phenotypes.tsv"
+phenotype_columns = ["Eusocial", "Sociality"]
+species_tree = "SpeciesTree.tre"
+
+[gene_data]
+gene_tree_glob = "data/OG*_tree.txt"
+
+[calibration]
+preset = "deep"
+solver_null_scheme = "auto"
+solver_null_binning = "auto"
+
+[output]
+outdir = "runs/my_analysis"
+out_format = "both"
 ```
 
 ```bash
-pixi run pipeline --config run.yaml --outdir runs/my_analysis_retry
+pixi run pipeline --config run.toml --outdir runs/my_analysis_retry
 ```
 
 You can generate a starter config instead of writing it from scratch:
 
 ```bash
-pixi run pipeline --write-config-template run.yaml
+pixi run pipeline --write-config-template run.toml
 ```
 
 Use `--dry-run` to print the exact commands without executing them:
 
 ```bash
-pixi run pipeline --config run.yaml --dry-run
+pixi run pipeline --config run.toml --dry-run
 ```
 
 Presets are `smoke` for quick checks, `standard` for routine runs, and `deep` for production validation depth. Any explicit CLI flag overrides the config file and preset-derived defaults.
@@ -125,9 +137,11 @@ When phylogenetic signal is strong, the default `rho=0.0` (full phylogenetic cov
 | Command | Purpose |
 |---------|---------|
 | `pixi run pipeline` | **Full pipeline in one command** (prepare → solve → calibrate → QQ) |
-| `orthoglmm-laplace` | Deterministic ridge/Laplace solver (single OG) |
-| `orthoglmm-filter-verify` | Candidate verification heuristics (specificity, dosage, LOCO) |
-| `orthoglmm-tools` | Utilities (concatenate results, QQ plots, etc.) |
+| `pixi run orthoglmm-laplace` | Deterministic ridge/Laplace solver |
+| `pixi run orthoglmm-filter-verify` | Candidate verification heuristics (specificity, dosage, LOCO) |
+| `pixi run orthoglmm-tools` | Utilities, including `doctor`, tree prep, and follow-up commands |
+| `pixi run sequence-triage` | Sequence-evolution follow-up prioritization |
+| `pixi run node-scan` | Internal-node content association scan |
 
 Helper scripts: `scripts/prepare_data.py`, `scripts/run_ridge_solver.py`, `scripts/calibrate.py`, `scripts/verify_candidates.py`, `scripts/summarize_candidates.py`.
 

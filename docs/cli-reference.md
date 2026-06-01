@@ -1,10 +1,10 @@
 # CLI Reference
 
-All commands are installed once you run `pixi install`. Use `--help` for the authoritative flag list; this page summarizes the most common switches.
+Run commands through Pixi tasks after `pixi install`. Use `--help` for the authoritative flag list; this page summarizes the most common switches.
 For full command examples, see [Examples](examples.md).
 
 Preferred deterministic discovery path:
-`scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py --calibration-backend solver_permutation -> orthoglmm-filter-verify`
+`scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
 
 ## `pixi run pipeline` / `scripts/run_pipeline.py` (one-command pipeline)
 
@@ -89,7 +89,7 @@ pixi run pipeline --config run.toml --dry-run
 | `--bridge-scale`, `--bridge-r2-disable` | Tuning for bridge weighting fallback. |
 | `--pc-covariates` | Optional PCA covariates for low-\(n_{eff}\) fallback. |
 
-## `orthoglmm-laplace` / `scripts/run_ridge_solver.py`
+## `pixi run orthoglmm-laplace` / `scripts/run_ridge_solver.py`
 Key options:
 - Shared: `--prep-npz`, `--ridge-lambda`, `--rho-blend`, `--auto-rho`, `--neff-threshold`, `--out-format`.
 - `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
@@ -123,28 +123,28 @@ This is the calibration entry point used by the deterministic DAG and Nextflow. 
 
 For whole-genome transitions, target about 10,000 nulls per populated presence bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
 
-## `orthoglmm-filter-verify`
+## `pixi run orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
 
 ## Retired Bayesian pipeline
 The `orthoglmm-pipeline` console script, wrapper shims, and runnable `python -m orthoglmm.pipeline` candidate workflow have been removed. `orthoglmm.pipeline` remains only as a small compatibility module that re-exports selected IO and predictor helpers for old imports, and its CLI exits with a migration message. Use `pixi run pipeline` or the explicit deterministic DAG instead.
 
-## `orthoglmm-merge-parquet`
-Merge Parquet shards: `orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.
+## `pixi run orthoglmm-merge-parquet`
+Merge Parquet shards: `pixi run orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.
 
 ## Utility commands
-- `orthoglmm-tools doctor ...` – check the local environment and validate TOML/YAML/JSON configs before launching runs.
-- `orthoglmm-tools evaluate-null ...` – summarize null suite uniformity.
-- `orthoglmm-tools summarize-og ...` – pretty-print per-OG JSON.
-- `orthoglmm-tools build-node-calibrator ...` – pool node-level null z-scores and build isotonic calibrators.
-- `orthoglmm-tools node-scan ...` – run internal-node max-stat scans. Use `--node-null-task fit-nulls` plus a separate observed-only run and `--node-null-task apply` for large sharded primary-node nulls.
-- `orthoglmm-tools prep-tree ...` – alias/prune/graft species trees to match a species list.
-- `orthoglmm-tools tree-batch-rename ...` – batch rename/prune tips across gene/species trees.
-- `orthoglmm-tools tree-sweep-run ...` – run deterministic sweeps across alternative species trees.
-- `orthoglmm-tools tree-sweep-summary ...` – summarize concordance across tree/covariance runs.
-- `orthoglmm-tools trait-evolution ...` – fit continuous trait evolution models (BM/OU/EB/etc) via R.
-- `orthoglmm-tools residualize-trait ...` – regress or SMA-residualize phenotypes against covariates.
-- `orthoglmm-tools flag-sequence-targets ...` – route near-single-copy, alignment-safe OGs to sequence-model follow-up using terminal/path RER tests and optional stem-clade RER scans. The default allows minor duplicate annotation artifacts; use `--strict-single-copy` for a pure 1:1-only funnel.
+- `pixi run orthoglmm-tools doctor ...` – check the local environment and validate TOML/YAML/JSON configs before launching runs.
+- `pixi run orthoglmm-tools evaluate-null ...` – summarize null suite uniformity.
+- `pixi run orthoglmm-tools summarize-og ...` – pretty-print per-OG JSON.
+- `pixi run orthoglmm-tools build-node-calibrator ...` – pool node-level null z-scores and build isotonic calibrators.
+- `pixi run orthoglmm-tools node-scan ...` – run internal-node max-stat scans. Use `--node-null-task fit-nulls` plus a separate observed-only run and `--node-null-task apply` for large sharded primary-node nulls.
+- `pixi run orthoglmm-tools prep-tree ...` – alias/prune/graft species trees to match a species list.
+- `pixi run orthoglmm-tools tree-batch-rename ...` – batch rename/prune tips across gene/species trees.
+- `pixi run orthoglmm-tools tree-sweep-run ...` – run deterministic sweeps across alternative species trees.
+- `pixi run orthoglmm-tools tree-sweep-summary ...` – summarize concordance across tree/covariance runs.
+- `pixi run orthoglmm-tools trait-evolution ...` – fit continuous trait evolution models (BM/OU/EB/etc) via R.
+- `pixi run orthoglmm-tools residualize-trait ...` – regress or SMA-residualize phenotypes against covariates.
+- `pixi run orthoglmm-tools flag-sequence-targets ...` – route near-single-copy, alignment-safe OGs to sequence-model follow-up using terminal/path RER tests and optional stem-clade RER scans. The default allows minor duplicate annotation artifacts; use `--strict-single-copy` for a pure 1:1-only funnel.
 - `pixi run sequence-triage --config sequence_followup.toml` – recommended sequence follow-up interface via a reproducible TOML file. Generate a starter with `pixi run sequence-triage --write-config-template sequence_followup.toml`; inspect it with `--dry-run`.
 - `pixi run node-scan --config node_scan.toml` – recommended internal-node scan interface via TOML. Generate a starter with `pixi run node-scan --write-config-template node_scan.toml`; inspect it with `--dry-run`.
 - `pixi run bench-laplace` – micro-benchmark deterministic solver speed.

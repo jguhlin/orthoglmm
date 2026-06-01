@@ -60,6 +60,8 @@ sequence-triage = "python -m orthoglmm.tools flag-sequence-targets"
 node-scan = "python -m orthoglmm.tools node-scan"
 orthoglmm-tools = "python -m orthoglmm.tools"
 orthoglmm-filter-verify = "python -m orthoglmm.cli_filter_verify"
+orthoglmm-laplace = "env PYTHONPATH=. python scripts/run_ridge_solver.py"
+orthoglmm-merge-parquet = "env PYTHONPATH=. python scripts/merge_parquet.py"
 
 [tool.pixi.dependencies]
 arviz = ">=0.21.0,<0.22"

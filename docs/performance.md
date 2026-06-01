@@ -6,7 +6,7 @@
 - Use `--solver-null-task fit` with `--solver-null-n-chunks` for larger budgets. Each fit shard writes null z statistics; a final `--solver-null-task apply` job combines shards and emits calibrated outputs.
 
 ## Chunked output
-- Solver: use `--out-format both` and merge shards with `orthoglmm-merge-parquet`.
+- Solver: use `--out-format both` and merge shards with `pixi run orthoglmm-merge-parquet`.
 - Calibrator: write solver-null shards as `.parquet` when PyArrow is installed, or `.csv` for dependency-light runs. Keep chunks small enough that the final apply step can load all null z rows comfortably.
 
 ## JAX shape stability

@@ -6,7 +6,7 @@ This page tracks legacy surfaces that remain importable for compatibility but ar
 
 | Surface | Status | Replacement |
 | --- | --- | --- |
-| `orthoglmm-pipeline` console script and `python -m orthoglmm.pipeline` | Removed as runnable workflows. The module now emits a retirement message when executed. | `pixi run pipeline`, or explicitly run `scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py -> orthoglmm-filter-verify`. |
+| `orthoglmm-pipeline` console script and `python -m orthoglmm.pipeline` | Removed as runnable workflows. The module now emits a retirement message when executed. | `pixi run pipeline`, or explicitly run `scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py -> pixi run orthoglmm-filter-verify`. |
 | `orthoglmm.pipeline_cli` / `orthoglmm.cli` | Removed compatibility shims. | Deterministic workflow. |
 | `orthoglmm-calibrate` / `orthoglmm.cli_calibrate` | Removed legacy `NULL_*.json` calibrator builder. | `scripts/calibrate.py --calibration-backend solver_permutation`. |
 
