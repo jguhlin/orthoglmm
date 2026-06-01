@@ -8,10 +8,18 @@
 | `BUSCO` | Completeness scores in percent (0–100) | Optional; scaled and centered |
 | Covariates | e.g., GC content columns | Standardized internally |
 
-BUSCO handling follows
+BUSCO handling uses:
+
 \[
-\tilde{b}_i = \frac{b_i}{100}, \qquad z_i = \frac{\tilde{b}_i - \mu_{\tilde{b}}}{\sigma_{\tilde{b}} + 10^{-8}},
+\tilde{b}_i = \frac{b_i}{100}
 \]
+
+\[
+z_i =
+\frac{\tilde{b}_i - \mu_{\tilde{b}}}
+{\sigma_{\tilde{b}} + 10^{-8}},
+\]
+
 dropping species where `BUSCO` is missing and removing the entire column if \(\sigma_{\tilde{b}} = 0\) or every entry is NA.
 
 - Provide covariate names via `--covariate-columns`; each column \(x\) is standardized as \((x - \bar{x})/(\mathrm{sd}(x)+10^{-8})\).
