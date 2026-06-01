@@ -26,6 +26,11 @@ import jax.scipy as jsp
 from jax import jit
 from jax.scipy import optimize, stats as jstats
 
+from orthoglmm.solver_fallback import (
+    _ridge_logistic_beta_se,
+    _warm_start,
+    solve_ridge_fallback,
+)
 from orthoglmm.solver_firth import (
     _build_firth_design,
     _firth_cov_dynamic,
@@ -57,12 +62,6 @@ try:
     from orthoglmm.elastic_phylo import ElasticPhyloKernel
 except Exception:
     ElasticPhyloKernel = None  # Optional elastic support
-
-try:
-    from sklearn.linear_model import LogisticRegression, PoissonRegressor
-except Exception:
-    LogisticRegression = None
-    PoissonRegressor = None
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
@@ -133,201 +132,6 @@ def _ci_from_beta(
     or_low = float(np.exp(beta_low))
     or_high = float(np.exp(beta_high))
     return beta_low, beta_high, or_mid, or_low, or_high
-
-
-def _warm_start(x_np: np.ndarray, y_np: np.ndarray, family: Family) -> np.ndarray:
-    """Cheap GLM warm-start for the focal intercept/slope.
-
-    This is only an optimizer seed; the downstream PQL solve is unchanged.  A
-    small in-module IRLS/OLS warm start avoids importing and fitting sklearn
-    models for every null solve, which dominates low-rho calibration overhead.
-    """
-
-    x = np.asarray(x_np, dtype=np.float64).reshape(-1)
-    y = np.asarray(y_np, dtype=np.float64).reshape(-1)
-    if x.size == 0 or x.shape[0] != y.shape[0]:
-        return np.zeros(2, dtype=np.float64)
-    X = np.column_stack([np.ones_like(x), x])
-
-    if family == "bernoulli":
-        vals = np.unique(y[np.isfinite(y)])
-        if vals.size < 2:
-            p = float(np.clip(np.nanmean(y) if y.size else 0.5, 1e-4, 1.0 - 1e-4))
-            return np.array([np.log(p / (1.0 - p)), 0.0], dtype=np.float64)
-        beta = np.zeros(2, dtype=np.float64)
-        ridge = np.diag([0.0, 0.25])
-        for _ in range(8):
-            eta = np.clip(X @ beta, -20.0, 20.0)
-            mu = 1.0 / (1.0 + np.exp(-eta))
-            w = np.clip(mu * (1.0 - mu), 1e-4, 0.25)
-            z = eta + (y - mu) / w
-            H = X.T @ (w[:, None] * X) + ridge
-            b = X.T @ (w * z)
-            try:
-                beta_new = np.linalg.solve(H, b)
-            except np.linalg.LinAlgError:
-                break
-            if np.max(np.abs(beta_new - beta)) < 1e-5:
-                beta = beta_new
-                break
-            beta = beta_new
-        return np.clip(beta, -10.0, 10.0).astype(np.float64)
-
-    if family == "poisson":
-        y_clip = np.clip(y, 0.0, None)
-        beta = np.array([np.log(np.mean(y_clip) + 1e-3), 0.0], dtype=np.float64)
-        ridge = np.diag([0.0, 0.25])
-        for _ in range(8):
-            eta = np.clip(X @ beta, -20.0, 20.0)
-            mu = np.exp(eta)
-            w = np.clip(mu, 1e-4, 1e6)
-            z = eta + (y_clip - mu) / w
-            H = X.T @ (w[:, None] * X) + ridge
-            b = X.T @ (w * z)
-            try:
-                beta_new = np.linalg.solve(H, b)
-            except np.linalg.LinAlgError:
-                break
-            if np.max(np.abs(beta_new - beta)) < 1e-5:
-                beta = beta_new
-                break
-            beta = beta_new
-        return np.clip(beta, -10.0, 10.0).astype(np.float64)
-
-    if family == "gaussian":
-        try:
-            beta = np.linalg.lstsq(X, y, rcond=None)[0]
-            return np.asarray(beta, dtype=np.float64)
-        except np.linalg.LinAlgError:
-            pass
-
-    return np.zeros(2, dtype=np.float64)
-
-
-def solve_ridge_fallback(
-    x_pheno: np.ndarray,
-    y: np.ndarray,
-    *,
-    family: Family = "bernoulli",
-    ridge_lambda: float = 0.25,
-    covariates: Optional[np.ndarray] = None,
-    sample_weight: Optional[np.ndarray] = None,
-) -> dict:
-    """Simple ridge GLM fallback (no phylogeny).
-
-    Uses sklearn if available; returns a small dict to keep the contract simple.
-    """
-
-    x_arr = np.asarray(x_pheno, dtype=float).reshape(-1)
-    y_arr = np.asarray(y, dtype=float).reshape(-1)
-    if x_arr.shape[0] != y_arr.shape[0]:
-        raise ValueError(
-            f"x_pheno length {x_arr.shape[0]} != y length {y_arr.shape[0]}"
-        )
-
-    x_vec = x_arr.reshape(-1, 1)
-    feature_cols = [x_vec]
-    if covariates is not None:
-        cov_np = np.asarray(covariates, dtype=float)
-        if cov_np.ndim == 1:
-            cov_np = cov_np.reshape(-1, 1)
-        if cov_np.shape[0] != x_arr.shape[0]:
-            raise ValueError(
-                f"covariates shape {cov_np.shape} does not match n={x_arr.shape[0]}"
-            )
-        feature_cols.append(cov_np)
-    X_feat = np.hstack(feature_cols)
-
-    sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
-    if sw is not None and sw.shape[0] != x_arr.shape[0]:
-        raise ValueError(
-            f"sample_weight length {sw.shape[0]} does not match n={x_arr.shape[0]}"
-        )
-    if family == "bernoulli":
-        if LogisticRegression is None:
-            return {"error": "sklearn not installed", "method": "fallback_ridge"}
-        C_val = 1.0 / max(ridge_lambda, 1e-4)
-        model = LogisticRegression(
-            fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500
-        )
-        model.fit(X_feat, y_arr, sample_weight=sw)
-        beta = float(model.coef_[0][0])
-        probs = model.predict_proba(X_feat)[:, 1]
-        work_w = probs * (1 - probs) + 1e-8
-        if sw is not None:
-            work_w = work_w * sw
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
-        try:
-            cov = np.linalg.inv(H)
-            se = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se = float("nan")
-        n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
-    elif family == "poisson":
-        if PoissonRegressor is None:
-            return {"error": "sklearn not installed", "method": "fallback_ridge"}
-        model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
-        model.fit(X_feat, y_arr, sample_weight=sw)
-        beta = float(model.coef_[0])
-        mu = model.predict(X_feat)
-        work_w = mu + 1e-8
-        if sw is not None:
-            work_w = work_w * sw
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
-        try:
-            cov = np.linalg.inv(H)
-            se = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se = float("nan")
-        n_iter = int(getattr(model, "n_iter_", 0))
-    elif family == "gaussian":
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        weights = (
-            np.ones(x_arr.shape[0], dtype=float)
-            if sw is None
-            else np.asarray(sw, dtype=float)
-        )
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        W = weights[:, None]
-        H = X_design.T @ (W * X_design) + np.diag(penalty_diag)
-        b = X_design.T @ (weights * y_arr)
-        coef = np.linalg.solve(H, b)
-        beta = float(coef[1])
-        resid = y_arr - X_design @ coef
-        dof = max(len(y_arr) - X_design.shape[1], 1)
-        sigma2 = float(np.sum(weights * resid**2) / dof)
-        cov = np.linalg.inv(H)
-        se = float(np.sqrt(max(sigma2 * cov[1, 1], 1e-12)))
-        n_iter = 0
-    else:
-        return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
-
-    if np.isfinite(se) and se > 0:
-        z = beta / se
-        p = float(2.0 * jstats.norm.sf(abs(z)))
-    else:
-        z = float("nan")
-        p = float("nan")
-
-    return {
-        "beta": beta,
-        "se_beta": se,
-        "z_beta": z,
-        "wald_p": p,
-        "p_value": p,
-        "sigma_phylo": 0.0,
-        "converged": True,
-        "success": True,
-        "max_grad": 0.0,
-        "n_iter": int(n_iter),
-        "fun": 0.0,
-        "hessian_ok": True,
-        "method": "fallback_ridge",
-    }
 
 
 def _log_likelihood(
@@ -1338,48 +1142,6 @@ def solve_glmm_robust(
     if response_transform:
         res_fb["transform"] = response_transform
     return res_fb
-
-
-# ---------------------------------------------------------------------------
-# Batched null permutations (fast ridge path; PQL falls back to serial loop)
-# ---------------------------------------------------------------------------
-
-
-def _ridge_logistic_beta_se(
-    x: Array, y: Array, ridge_lambda: float
-) -> tuple[Array, Array]:
-    """IRLS for ridge logistic regression (intercept + single covariate).
-
-    Written in pure JAX so it can be vmapped over permutations.
-    """
-
-    X = jnp.stack([jnp.ones_like(x), x], axis=1)
-    penalty = jnp.diag(jnp.array([0.0, float(ridge_lambda)], dtype=jnp.float64))
-
-    def irls_step(beta):
-        eta = X @ beta
-        p = jax.nn.sigmoid(eta)
-        W = p * (1.0 - p)
-        # Working response
-        z = eta + (y - p) / jnp.clip(W, 1e-6, None)
-        XtW = X.T * W
-        H = XtW @ X + penalty
-        b = XtW @ z
-        beta_new = jsp.linalg.solve(H, b)
-        return beta_new
-
-    beta = jnp.zeros((2,), dtype=jnp.float64)
-    for _ in range(6):
-        beta = irls_step(beta)
-
-    eta = X @ beta
-    p = jax.nn.sigmoid(eta)
-    W = p * (1.0 - p)
-    XtW = X.T * W
-    H = XtW @ X + penalty
-    cov = jnp.linalg.inv(H)
-    se_beta = jnp.sqrt(jnp.maximum(cov[1, 1], 1e-12))
-    return beta[1], se_beta
 
 
 def run_null_permutations(

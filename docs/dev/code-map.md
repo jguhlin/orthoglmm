@@ -6,6 +6,7 @@ This page walks through every top-level module/script so you can find the right 
 | --- | --- |
 | `orthoglmm/__init__.py` | Package exports for solver-facing APIs. |
 | `orthoglmm/solver.py` | Deterministic ridge/Laplace GLMM implementation (Newton-CG core, Hessian utilities, chunked batching). |
+| `orthoglmm/solver_fallback.py` | Non-phylogenetic ridge/GLM fallback and warm-start helpers used by solver guard paths and fast nulls. |
 | `orthoglmm/solver_firth.py` | Firth-style fixed-effect refits used to stabilize separation-prone Bernoulli fits. |
 | `orthoglmm/solver_utils.py` | Solver-adjacent utilities for design matrices, bridge weights, padding, and effective sample size. |
 | `orthoglmm/pipeline.py` | Retired compatibility shim; re-exports selected helpers and raises on legacy CLI execution. |
