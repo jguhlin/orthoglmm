@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -66,7 +67,14 @@ def _run(cmd: list[str], label: str) -> None:
     print(f"{'='*60}")
     print(f"  $ {' '.join(cmd)}\n")
     t0 = time.time()
-    result = subprocess.run(cmd, check=False)
+    env = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = (
+        repo_root
+        if not env.get("PYTHONPATH")
+        else repo_root + os.pathsep + env["PYTHONPATH"]
+    )
+    result = subprocess.run(cmd, check=False, env=env)
     elapsed = time.time() - t0
     if result.returncode != 0:
         print(f"\nFAILED ({elapsed:.0f}s): {label}", file=sys.stderr)
