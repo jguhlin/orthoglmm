@@ -7,21 +7,20 @@ older prototype notebooks.
 ## Workflow DAG
 
 ```mermaid
-flowchart LR
+flowchart TB
     A[Species list] --> P[Prepare]
-    B[Phylogenetic covariance] --> P
-    C[Phenotype table] --> P
-    P --> S[Deterministic solver]
-    D[Gene trees or count matrix] --> S
-    S --> R[Raw genome-wide statistics]
-    R --> C1[Solver-rerun calibration]
+    B[Phylogeny] --> P
+    C[Phenotypes] --> P
+    D[Gene data] --> P
+    P --> S[Solver]
+    S --> R[Raw stats]
+    R --> C1[Calibration]
     P --> C1
-    D --> C1
     E[Species tree] --> C1
-    C1 --> Q[Calibrated stats and QQ]
+    C1 --> Q[Calibrated stats]
     Q --> V[Verification]
-    Q --> N[Internal-node scan]
-    Q --> T[Sequence follow-up triage]
+    Q --> N[Node scan]
+    Q --> T[Sequence triage]
 ```
 
 The primary claim comes from the calibrated genome-content scan. Internal-node
@@ -121,14 +120,14 @@ Final inference uses solver-rerun empirical calibration.
 
 ```mermaid
 flowchart TB
-    O[Observed phenotype y] --> Keep[Keep y fixed]
-    P[Species covariance and covariates] --> Keep
-    G[Representative OG predictors] --> Shuffle[Clade-shuffle predictors]
+    O[Observed y] --> Keep[Keep fixed]
+    P[Covariance + covariates] --> Keep
+    G[OG predictors] --> Shuffle[Clade shuffle]
     Tree[Species tree] --> Blocks[Clade blocks]
     Blocks --> Shuffle
-    Keep --> FitNull[Refit same solver]
+    Keep --> FitNull[Refit solver]
     Shuffle --> FitNull
-    FitNull --> NullZ[Null Z distribution]
+    FitNull --> NullZ[Null Z]
     ObsZ[Observed Z] --> Empirical[Empirical calibrated p]
     NullZ --> Empirical
 ```
@@ -196,8 +195,10 @@ z_{iv} =
 The node model is:
 
 \[
-\mathrm{logit}(p_i) = \alpha + \beta_v z_{iv} + C_i\gamma + u_i,
-\qquad
+\mathrm{logit}(p_i) = \alpha + \beta_v z_{iv} + C_i\gamma + u_i
+\]
+
+\[
 u \sim \mathcal{N}(0, \sigma^2 P_{\rho}).
 \]
 
@@ -227,15 +228,15 @@ artificial combinations of unrelated clades.
 ## Sequence Follow-Up Triage
 
 ```mermaid
-flowchart LR
-    A[Orthogroup] --> B{Near-single-copy?}
-    B -- no --> X[Orthology fail or audit only]
-    B -- yes --> C{Alignment-safe lengths?}
+flowchart TB
+    A[OG] --> B{Near single copy?}
+    B -- no --> X[Audit only]
+    B -- yes --> C{Length safe?}
     C -- no --> Y[Alignment risk]
     C -- yes --> D[RER tests]
-    D --> E[Terminal/path RER]
-    D --> F[Optional stem-clade RER]
-    E --> G[Prioritized sequence-model target]
+    D --> E[Terminal/path]
+    D --> F[Stem clade]
+    E --> G[Sequence-model target]
     F --> G
 ```
 
@@ -257,4 +258,3 @@ orthogroups that reach the rate-test gate. This is a prioritization statistic,
 not a codon-model or amino-acid convergence claim. Candidates should be routed
 to sequence-evolution tools such as HyPhy, PAML, BUSTED/aBSREL-style tests, or
 other appropriate comparative sequence models.
-
