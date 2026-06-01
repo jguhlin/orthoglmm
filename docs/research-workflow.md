@@ -4,6 +4,8 @@ This is the production research path for a trait analysis. The intended user
 interface is TOML-first: generate a config, inspect it with `--dry-run`, then
 execute the run.
 
+For the equations behind each stage, see [Mathematical Methods](mathematical-methods.md).
+
 ## 1. Environment Check
 
 ```bash

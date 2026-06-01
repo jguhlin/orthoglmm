@@ -10,6 +10,7 @@ This documentation site is organized around the production DAG (prepare → solv
 ## Contents at a Glance
 - [Getting Started](getting-started.md)
 - [Recommended Research Workflow](research-workflow.md)
+- [Mathematical Methods](mathematical-methods.md)
 - [Inputs & File Schemas](inputs.md)
 - [Deterministic Workflow](workflows/deterministic.md)
 - [Bayesian Workflow](workflows/bayesian.md)
