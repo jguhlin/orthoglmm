@@ -116,6 +116,7 @@ Key options:
 | --- | --- |
 | `--genome-wide` | Solver CSV/Parquet. |
 | `--prep-npz` | Same prep bundle used by the solver. |
+| `--trait-name` | Optional label written to the result-table `trait` column when the input table lacks one. |
 | `--calibration-backend` | Calibration backend. Preferred current value is `solver_permutation`; always pass it explicitly because the CLI default remains legacy `parametric`. |
 | `--n-null` | Number of Pagel-null phenotypes (default 200k). |
 | `--null-batch-size` | Chunk size for streaming draws (default 10k). |
@@ -135,10 +136,92 @@ Key options:
 
 This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus `fixed_trait_clade` / `hybrid` null reruns for highly structured binary traits. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
 
+Calibrated genome-wide outputs keep legacy columns such as `wald_p`, `p_val_calibrated`, and `fdr`, and also add v1 aliases and diagnostics: `feature_id`, `feature_type`, `trait`, `model_family`, `effect`, `direction`, `empirical_p`, `empirical_q`, `n_null_replicates`, `calibration_mode`, `calibration_status`, `convergence_status`, `species_mask_id`, `settings_hash`, `tree_hash`, `trait_hash`, `covariate_hash`, `feature_matrix_hash`, `dedup_enabled`, and minimal QC flags such as `testable`, `too_rare`, `nearly_fixed`, `low_effective_sample`, `high_missingness`, `calibration_failed`, `solver_failed`, `convergence_warning`, and `dedup_signature`.
+
 For whole-genome transitions, target about 10,000 nulls per populated presence bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
+
+## Top-level null task wrappers
+
+The `orthoglmm` console script exposes scheduler-agnostic wrappers around the
+same trusted solver-null calibration path used by `scripts/calibrate.py`.
+
+| Command | Purpose |
+| --- | --- |
+| `orthoglmm make-tasks --task-output-dir DIR -- ...` | Build a solver-null task manifest and chunk table from normal `scripts/calibrate.py` flags. |
+| `orthoglmm run-tasks --task-manifest DIR/manifest.json` | Run packed solver-null fit chunks from the manifest. Supports `--chunk-indices`, `--workers`, `--resume`, and `--dry-run`. |
+| `orthoglmm merge-null --task-manifest DIR/manifest.json --out merged.parquet` | Validate and merge manifest chunk outputs into one null shard. |
+| `orthoglmm apply-null --task-manifest DIR/manifest.json --out-prefix PREFIX` | Apply manifest null chunks, or `--null-input merged.parquet`, to observed results. |
+| `orthoglmm summarize --results calibrated_genome_wide_stats.csv --out summary.json` | Summarize modes, calibration status, empirical p/q completeness, null pool sizes, and provenance hashes. |
+| `orthoglmm version` / `orthoglmm --version` | Report package version and, for `version`, git state when available. |
+
+Example:
+
+```bash
+orthoglmm make-tasks \
+  --task-output-dir runs/test/tasks \
+  -- \
+  --genome-wide runs/test/genome_wide_stats.csv \
+  --prep-npz runs/test/prep.npz \
+  --calibration-backend solver_permutation \
+  --solver-meta runs/test/solver_meta.json \
+  --species-tree SpeciesTree.tre \
+  --solver-null-scheme fixed_trait_clade \
+  --solver-null-binning hybrid \
+  --solver-null-n-chunks 64 \
+  --solver-null-perms 1000 \
+  --solver-reps-per-bin 10 \
+  --out-prefix runs/test/calibrated
+
+orthoglmm run-tasks \
+  --task-manifest runs/test/tasks/manifest.json \
+  --chunk-indices 0-63 \
+  --workers 8 \
+  --resume
+
+orthoglmm apply-null \
+  --task-manifest runs/test/tasks/manifest.json \
+  --out-prefix runs/test/calibrated
+```
+
+These commands do not introduce a new statistical method. They are manifest and
+execution wrappers over the existing solver-null fit/apply calibration logic.
+
+## Optional Meta-Family Feature Layer
+
+The `orthoglmm` console script can build similarity-derived OG meta-family
+feature matrices as a secondary analysis layer. These commands do not add a new
+association model; they generate feature matrices that are scanned and
+calibrated with the same solver/null path as ordinary OG features.
+
+| Command | Purpose |
+| --- | --- |
+| `orthoglmm make-og-reps --orthofinder Results --proteins proteins.faa --out og_reps.faa` | Select representative proteins per OG. Small OGs use the longest protein; larger OGs keep several longest representatives. |
+| `orthoglmm build-og-links --og-reps og_reps.faa --engine mmseqs2 --out og_links.tsv` | Run MMseqs2 all-vs-all representative search and aggregate representative hits into weighted OG-OG edges. |
+| `orthoglmm cluster-og-links --links og_links.tsv --engine mcl --out og_meta_families.tsv` | Cluster the OG-OG graph with MCL. |
+| `orthoglmm make-meta-features --orthofinder Results --meta-families og_meta_families.tsv --out meta_features/` | Build `meta_family_presence`, `meta_family_copy_burden`, and `meta_family_diversity` matrices plus metadata. |
+| `orthoglmm scan --prep-npz prep.npz --feature-matrix meta_features/meta_family_presence.tsv --feature-metadata meta_features/meta_family_presence_metadata.tsv --out-csv meta_presence_stats.csv --out-meta meta_presence_solver_meta.json` | Run the deterministic solver on an existing feature matrix. |
+
+Default OG-link filters are conservative: `evalue <= 1e-5`, `bitscore >= 50`,
+and both query and target coverage at least `0.4`. The OG-OG edge weight is the
+maximum normalized bitscore across representative pairs. Meta-family matrices
+carry metadata such as `meta_family_id`, `member_ogs`, edge counts, edge
+weights, MCL inflation, and QC flags. If a Pfam feature summary is supplied to
+`make-meta-features`, metadata also includes dominant Pfam and Pfam consistency
+columns.
 
 ## `pixi run orthoglmm-filter-verify`
 Consumes calibrated stats and emits verification metrics (`specificity`, `dosage_z`, `temporal_concordance`, etc.). Accepts `--species-tree`, `--target-branches`, `--top-n`, `--output`.
+
+## `orthoglmm annotate-pfam` / `pixi run orthoglmm-tools annotate-pfam`
+Append Pfam/HMMER domain summaries to OrthoGLMM result CSVs. This is annotation-only and preserves statistical result columns.
+
+| Flag | Purpose |
+| --- | --- |
+| `--results` | Result CSV or directory of result CSVs with `feature_id`, `orthogroup_id`, or `parent_orthogroup_id`. |
+| `--orthofinder` | OrthoFinder `Results_*` directory used to map genes to OG/HOG features. |
+| `--pfam-domtblout` | HMMER `hmmscan --domtblout` output, preferably generated with `--cut_ga`. |
+| `--pfam-hmm-dat` | `Pfam-A.hmm.dat` metadata file for names, accessions, descriptions, and clans. |
+| `--out` | Output directory for annotated CSVs, Pfam summaries, and provenance. |
 
 ## Retired Bayesian pipeline
 The `orthoglmm-pipeline` console script, wrapper shims, and runnable `python -m orthoglmm.pipeline` candidate workflow have been removed. `orthoglmm.pipeline` remains only as a small compatibility module that re-exports selected IO and predictor helpers for old imports, and its CLI exits with a migration message. Use `pixi run pipeline` or the explicit deterministic DAG instead.
@@ -150,6 +233,7 @@ Merge Parquet shards: `pixi run orthoglmm-merge-parquet runs/*/*.parquet --outpu
 - `pixi run orthoglmm-tools doctor ...` – check the local environment and validate TOML/YAML/JSON configs before launching runs.
 - `pixi run orthoglmm-tools evaluate-null ...` – summarize null suite uniformity.
 - `pixi run orthoglmm-tools summarize-og ...` – pretty-print per-OG JSON.
+- `pixi run orthoglmm-tools annotate-pfam ...` – append Pfam/HMMER domain summaries to result CSVs without changing statistical columns.
 - `pixi run orthoglmm-tools build-node-calibrator ...` – pool node-level null z-scores and build isotonic calibrators.
 - `pixi run orthoglmm-tools node-scan ...` – run internal-node max-stat scans. Use `--node-null-task fit-nulls` plus a separate observed-only run and `--node-null-task apply` for large sharded primary-node nulls.
 - `pixi run orthoglmm-tools prep-tree ...` – alias/prune/graft species trees to match a species list.

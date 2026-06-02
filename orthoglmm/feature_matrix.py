@@ -16,6 +16,8 @@ from orthoglmm.pipeline_io import align_count_matrix_dataframe, matrix_to_predic
 STANDARD_FEATURE_TYPES = {"orthogroup", "hog"}
 DUPLICATION_FEATURE_TYPES = {"duplication_event", "duplication_orthogroup"}
 XENOLOG_FEATURE_TYPES = {"xenolog_orthogroup"}
+META_FAMILY_PRESENCE_TYPES = {"meta_family_presence"}
+META_FAMILY_COUNT_TYPES = {"meta_family_copy_burden", "meta_family_diversity"}
 
 
 @dataclass(frozen=True)
@@ -65,7 +67,9 @@ def bundle_from_count_dataframe(
     count_df = pd.DataFrame(counts, columns=species_list)
     count_df.insert(0, "feature_id", [str(x) for x in feature_ids])
     meta = _normalise_feature_metadata(feature_ids, metadata)
-    return FeatureMatrixBundle(counts=count_df, metadata=meta, species_list=species_list)
+    return FeatureMatrixBundle(
+        counts=count_df, metadata=meta, species_list=species_list
+    )
 
 
 def write_feature_bundle(
@@ -138,6 +142,10 @@ def mode_specs_for_feature(
             ("xenolog_presence", presence, "bernoulli"),
             ("xenolog_count", counts, "poisson"),
         ]
+    if feature_type in META_FAMILY_PRESENCE_TYPES:
+        return [("meta_family_presence", presence, "bernoulli")]
+    if feature_type in META_FAMILY_COUNT_TYPES:
+        return [(feature_type, counts, "poisson")]
     return [
         ("presence_absence", presence, "bernoulli"),
         ("copy_number", counts, "poisson"),
@@ -150,7 +158,11 @@ def mode_family(mode_name: str) -> str:
     mode = str(mode_name)
     if mode.endswith("_presence") or mode == "presence_absence":
         return "bernoulli"
-    if mode.endswith("_count") or mode == "copy_number":
+    if (
+        mode.endswith("_count")
+        or mode == "copy_number"
+        or mode in META_FAMILY_COUNT_TYPES
+    ):
         return "poisson"
     raise ValueError(f"Unsupported test mode: {mode_name}")
 
@@ -162,7 +174,11 @@ def mode_response_from_counts(mode_name: str, counts_row: np.ndarray) -> np.ndar
     mode = str(mode_name)
     if mode.endswith("_presence") or mode == "presence_absence":
         return np.asarray(presence, float)
-    if mode.endswith("_count") or mode == "copy_number":
+    if (
+        mode.endswith("_count")
+        or mode == "copy_number"
+        or mode in META_FAMILY_COUNT_TYPES
+    ):
         return np.asarray(counts, float)
     raise ValueError(f"Unsupported test mode: {mode_name}")
 
@@ -170,4 +186,3 @@ def mode_response_from_counts(mode_name: str, counts_row: np.ndarray) -> np.ndar
 def is_presence_mode(mode_name: str) -> bool:
     mode = str(mode_name)
     return mode == "presence_absence" or mode.endswith("_presence")
-

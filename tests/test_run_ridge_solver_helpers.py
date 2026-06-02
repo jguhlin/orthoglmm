@@ -413,9 +413,48 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
         res_uw={"z_beta": -0.5},
     )
     assert row["solver_model"] == "weighted"
+    assert row["model_family"] == "bernoulli"
+    assert row["effect"] == 0.5
+    assert row["direction"] == "enriched"
+    assert row["convergence_status"] == "converged"
+    assert row["testable"] is True
+    assert row["solver_failed"] is False
+    assert row["convergence_warning"] is False
     assert row["bridge_applied"] is True
     assert row["z_score_weighted"] == 2.0
     assert row["z_score_unweighted"] == -0.5
+
+    failed = _solver_result_row(
+        orthogroup_id="OG_bad",
+        test_mode="presence_absence",
+        predictor_source="matrix",
+        use_pc=False,
+        weights_used=None,
+        res_w={
+            "beta": float("nan"),
+            "z_beta": float("nan"),
+            "wald_p": float("nan"),
+            "converged": False,
+            "n_eff": 1.0,
+        },
+        res_uw={"z_beta": float("nan")},
+        response=np.array([1.0, np.nan, 0.0]),
+        phenotype=np.array([1.0, 0.0, 1.0]),
+        family="bernoulli",
+        neff_threshold=3.0,
+    )
+    assert failed["direction"] == "unknown"
+    assert failed["n_species"] == 3
+    assert failed["n_trait_positive"] == 2
+    assert failed["n_trait_negative"] == 1
+    assert failed["feature_prevalence"] == 0.5
+    assert failed["too_rare"] is True
+    assert failed["nearly_fixed"] is True
+    assert failed["low_effective_sample"] is True
+    assert failed["high_missingness"] is True
+    assert failed["solver_failed"] is True
+    assert failed["convergence_warning"] is True
+    assert failed["convergence_status"] == "failed"
 
     import scripts.run_ridge_solver as rrs
 
@@ -469,6 +508,15 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
     )
 
     assert [row["test_mode"] for row in rows] == ["presence_absence", "copy_number"]
+    assert [row["model_family"] for row in rows] == ["bernoulli", "poisson"]
+    assert [row["direction"] for row in rows] == ["enriched", "enriched"]
+    assert [row["n_species"] for row in rows] == [3, 3]
+    assert [row["n_trait_positive"] for row in rows] == [2, 2]
+    assert [row["n_trait_negative"] for row in rows] == [1, 1]
+    assert rows[0]["feature_prevalence"] == pytest.approx(2 / 3)
+    assert rows[1]["copy_number_mean"] == pytest.approx(1.0)
+    assert rows[0]["nearly_fixed"] is True
+    assert rows[0]["low_effective_sample"] is False
     assert [row["solver_method"] for row in rows] == ["bernoulli", "poisson"]
     assert all(row["bridge_applied"] for row in rows)
     assert all(row["z_score_weighted"] == 3.0 for row in rows)

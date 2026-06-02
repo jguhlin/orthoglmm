@@ -1,0 +1,14 @@
+#=GF ID Kinase
+#=GF AC PF00001.1
+#=GF DE Protein kinase domain
+#=GF CL CL0016
+//
+#=GF ID SH3
+#=GF AC PF00002.3
+#=GF DE SH3 domain
+//
+#=GF ID Transporter
+#=GF AC PF00003.1
+#=GF DE Synthetic transporter domain
+#=GF CL CL0999
+//

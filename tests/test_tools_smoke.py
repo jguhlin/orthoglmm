@@ -140,6 +140,291 @@ def test_tools_main_dispatches_evaluate_null(tmp_path: Path, capsys) -> None:
     assert "- presence_empirical: n=2" in capsys.readouterr().out
 
 
+def _write_tiny_manifest_inputs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    prep_path = tmp_path / "prep.npz"
+    np.savez(
+        prep_path,
+        species_list=np.array(["SpA", "SpB", "SpC", "SpD"], dtype=str),
+        phylo_cov=np.eye(4, dtype=float),
+        phenotype=np.array([1.0, 0.0, 1.0, 0.0], dtype=float),
+        busco=np.array([]),
+        covariates=np.empty((4, 0)),
+        bridge_weights=np.ones(4, dtype=float),
+        pc_covariates=np.empty((4, 0)),
+        n_eff=np.array([4.0], dtype=float),
+    )
+    gw_path = tmp_path / "genome.csv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG1", "OG2", "OG2"],
+            "test_mode": [
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+            ],
+            "z_score": [0.2, 0.3, 0.8, 0.4],
+            "wald_p": [0.8, 0.7, 0.4, 0.6],
+        }
+    ).to_csv(gw_path, index=False)
+    count_path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2"],
+            "SpA": [1, 1],
+            "SpB": [0, 1],
+            "SpC": [0, 0],
+            "SpD": [0, 0],
+        }
+    ).to_csv(count_path, sep="\t", index=False)
+    tree_path = tmp_path / "species.nwk"
+    tree_path.write_text(
+        "((SpA:0.1,SpB:0.1):0.2,(SpC:0.1,SpD:0.1):0.2);",
+        encoding="utf-8",
+    )
+    return prep_path, gw_path, count_path, tree_path
+
+
+def _tiny_manifest_calibrate_args(
+    prep_path: Path, gw_path: Path, count_path: Path, tree_path: Path
+) -> list[str]:
+    return [
+        "--genome-wide",
+        str(gw_path),
+        "--prep-npz",
+        str(prep_path),
+        "--calibration-backend",
+        "solver_permutation",
+        "--count-matrix",
+        str(count_path),
+        "--species-tree",
+        str(tree_path),
+        "--solver-null-scheme",
+        "fixed_trait_clade",
+        "--solver-null-binning",
+        "hybrid",
+        "--solver-null-ogs",
+        "2",
+        "--solver-null-perms",
+        "2",
+        "--solver-null-min-pool",
+        "1",
+        "--solver-presence-bins",
+        "2",
+        "--solver-copy-bins",
+        "2",
+        "--solver-reps-per-bin",
+        "1",
+        "--rho-blend",
+        "1.0",
+        "--seed",
+        "3",
+        "--solver-null-n-chunks",
+        "2",
+        "--out-prefix",
+        str(gw_path.with_name("cal")),
+    ]
+
+
+def test_task_manifest_cli_wrappers_and_summary(tmp_path: Path, capsys) -> None:
+    prep_path, gw_path, count_path, tree_path = _write_tiny_manifest_inputs(tmp_path)
+    task_dir = tmp_path / "tasks"
+    tools.main(
+        [
+            "make-tasks",
+            "--task-output-dir",
+            str(task_dir),
+            "--",
+            *_tiny_manifest_calibrate_args(prep_path, gw_path, count_path, tree_path),
+        ]
+    )
+    manifest_path = task_dir / "manifest.json"
+    task_table = task_dir / "tasks.parquet"
+    assert manifest_path.exists()
+    assert task_table.exists()
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["manifest_version"] == "solver_null_manifest_v1"
+    assert manifest["n_chunks"] == 2
+    assert pd.read_parquet(task_table)["chunk_index"].nunique() == 2
+    assert "Wrote task manifest" in capsys.readouterr().out
+
+    tools.main(
+        [
+            "run-tasks",
+            "--task-manifest",
+            str(manifest_path),
+            "--chunk-indices",
+            "0",
+            "--workers",
+            "1",
+            "--dry-run",
+        ]
+    )
+    assert "Dry run: would run solver-null fit" in capsys.readouterr().out
+
+    tools.main(
+        [
+            "run-tasks",
+            "--task-manifest",
+            str(manifest_path),
+            "--workers",
+            "1",
+        ]
+    )
+    assert (task_dir / "chunks" / "chunk0.parquet").exists()
+    assert (task_dir / "chunks" / "chunk1.parquet").exists()
+
+    merged = tmp_path / "merged.parquet"
+    tools.main(
+        ["merge-null", "--task-manifest", str(manifest_path), "--out", str(merged)]
+    )
+    assert merged.exists()
+    assert merged.with_suffix(".parquet.json").exists()
+
+    apply_prefix = tmp_path / "applied"
+    tools.main(
+        [
+            "apply-null",
+            "--task-manifest",
+            str(manifest_path),
+            "--null-input",
+            str(merged),
+            "--out-prefix",
+            str(apply_prefix),
+        ]
+    )
+    applied = tmp_path / "applied_genome_wide_stats.csv"
+    assert applied.exists()
+    assert "empirical_p" in pd.read_csv(applied).columns
+
+    results = tmp_path / "results.csv"
+    pd.DataFrame(
+        {
+            "test_mode": ["presence_absence", "copy_number"],
+            "empirical_p": [0.2, 0.5],
+            "empirical_q": [0.4, 0.5],
+            "calibration_status": ["ok", "global_fallback"],
+            "convergence_status": ["converged", "warning"],
+            "settings_hash": ["abc", "abc"],
+        }
+    ).to_csv(results, index=False)
+    summary_path = tmp_path / "summary.json"
+    tools.main(["summarize", "--results", str(results), "--out", str(summary_path)])
+    summary_payload = json.loads(summary_path.read_text())
+    assert summary_payload["row_count"] == 2
+    assert summary_payload["calibration_status_counts"] == {
+        "ok": 1,
+        "global_fallback": 1,
+    }
+
+
+def test_task_manifest_auto_rho_hash_matches_apply(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prep_path, gw_path, count_path, tree_path = _write_tiny_manifest_inputs(tmp_path)
+    solver_meta = tmp_path / "solver_meta.json"
+    solver_meta.write_text(json.dumps({"rho_blend": 0.5}), encoding="utf-8")
+    task_dir = tmp_path / "tasks_auto_rho"
+    calibrate_args = [
+        *_tiny_manifest_calibrate_args(prep_path, gw_path, count_path, tree_path),
+        "--solver-meta",
+        str(solver_meta),
+        "--auto-rho",
+    ]
+
+    tools.main(
+        [
+            "make-tasks",
+            "--task-output-dir",
+            str(task_dir),
+            "--",
+            *calibrate_args,
+        ]
+    )
+    manifest_path = task_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["calibrate_args"]["rho_blend"] == 0.5
+    assert manifest["settings"]["rho_blend"] == 0.5
+
+    tools.main(["run-tasks", "--task-manifest", str(manifest_path), "--workers", "1"])
+    merged = tmp_path / "merged_auto_rho.parquet"
+    tools.main(
+        ["merge-null", "--task-manifest", str(manifest_path), "--out", str(merged)]
+    )
+    merged_meta = json.loads(merged.with_suffix(".parquet.json").read_text())
+    assert merged_meta["settings_hash"] == manifest["settings_hash"]
+    shard = pd.read_parquet(merged)
+    assert set(shard["settings_hash"]) == {manifest["settings_hash"]}
+
+    apply_prefix = tmp_path / "applied_auto_rho"
+    tools.main(
+        [
+            "apply-null",
+            "--task-manifest",
+            str(manifest_path),
+            "--null-input",
+            str(merged),
+            "--out-prefix",
+            str(apply_prefix),
+        ]
+    )
+    applied = pd.read_csv(tmp_path / "applied_auto_rho_genome_wide_stats.csv")
+    assert set(applied["settings_hash"]) == {applied["settings_hash"].iloc[0]}
+    assert "Auto-rho: read rho=0.5000" in capsys.readouterr().out
+
+
+def test_version_command_reports_package(capsys) -> None:
+    tools.main(["version"])
+    assert "orthoglmm" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        tools.main(["--version"])
+    assert exc.value.code == 0
+    assert "orthoglmm" in capsys.readouterr().out
+
+
+def test_tools_main_dispatches_annotate_pfam(tmp_path: Path, capsys) -> None:
+    of_root = tmp_path / "Results"
+    (of_root / "Orthogroups").mkdir(parents=True)
+    (of_root / "Orthogroups" / "Orthogroups.tsv").write_text(
+        "Orthogroup\tA\tB\nOG0001\tA_g1\tB_g1\n", encoding="utf-8"
+    )
+    results = tmp_path / "stats.csv"
+    pd.DataFrame({"orthogroup_id": ["OG0001"], "wald_p": [0.01]}).to_csv(
+        results, index=False
+    )
+    domtblout = tmp_path / "pfam.domtblout"
+    domtblout.write_text(
+        "Kinase PF00001.1 100 A_g1 - 300 1e-20 80.0 0.0 1 1 1e-22 1e-20 80.0 0.0 1 90 10 100 8 105 0.98 desc\n",
+        encoding="utf-8",
+    )
+    dat = tmp_path / "Pfam-A.hmm.dat"
+    dat.write_text(
+        "#=GF ID Kinase\n#=GF AC PF00001.1\n#=GF DE Protein kinase domain\n//\n",
+        encoding="utf-8",
+    )
+
+    tools.main(
+        [
+            "annotate-pfam",
+            "--results",
+            str(results),
+            "--orthofinder",
+            str(of_root),
+            "--pfam-domtblout",
+            str(domtblout),
+            "--pfam-hmm-dat",
+            str(dat),
+            "--out",
+            str(tmp_path / "pfam_out"),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "Wrote Pfam feature_summary" in out
+    annotated = pd.read_csv(tmp_path / "pfam_out" / "stats.csv")
+    assert annotated["top_pfam_ids"].tolist() == ["Kinase"]
+
+
 def test_doctor_reports_configs_and_optional_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

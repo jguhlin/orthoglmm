@@ -69,6 +69,39 @@ This is the preferred production calibration shape for highly structured binary 
 
 For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated presence bin to avoid empirical p-value floor saturation.
 
+For larger calibration fits, split null solves into deterministic packed chunks and apply them afterward:
+
+```bash
+pixi run python scripts/calibrate.py \
+  --genome-wide runs/test/genome_wide_stats.csv \
+  --prep-npz prep.npz \
+  --calibration-backend solver_permutation \
+  --gene-tree-glob 'data/*_tree.txt' \
+  --species-tree SpeciesTree.tre \
+  --solver-null-task fit \
+  --solver-null-n-chunks 64 \
+  --solver-null-chunk-indices 0-63 \
+  --solver-null-workers 8 \
+  --solver-null-output-dir runs/test/null_chunks \
+  --resume \
+  --solver-null-scheme fixed_trait_clade \
+  --solver-null-binning hybrid \
+  --solver-reps-per-bin 10 \
+  --solver-null-perms 1000
+
+pixi run python scripts/calibrate.py \
+  --genome-wide runs/test/genome_wide_stats.csv \
+  --prep-npz prep.npz \
+  --calibration-backend solver_permutation \
+  --gene-tree-glob 'data/*_tree.txt' \
+  --species-tree SpeciesTree.tre \
+  --solver-null-task apply \
+  --solver-null-input 'runs/test/null_chunks/chunk*.parquet' \
+  --solver-null-scheme fixed_trait_clade \
+  --solver-null-binning hybrid \
+  --out-prefix runs/test/calibrated
+```
+
 The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for direct genome-wide calibration in the deterministic DAG.
 
 ## 6. Verify candidates

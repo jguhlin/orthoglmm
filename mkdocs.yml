@@ -29,6 +29,7 @@ extra_css:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
+  - V1 Quickstart: v1-quickstart.md
   - Inputs: inputs.md
   - Mathematical Methods: mathematical-methods.md
   - Recommended Research Workflow: research-workflow.md
@@ -40,6 +41,10 @@ nav:
   - CLI Reference: cli-reference.md
   - Nulls & Calibration: nulls-and-calibration.md
   - Calibration QC Standards: calibration-qc-standards.md
+  - Pfam Annotation Overlay: pfam.md
+  - Similarity-Derived Meta-Families: meta-families.md
+  - Comparator Positioning: comparator-positioning.md
+  - Bacteria V1 Runbook: bacteria-v1-runbook.md
   - Release Validation Notes: release-validation.md
   - Follow-Up Scans: node-scan-sequence-triage.md
   - Publication Methods Notes: publication-methods.md

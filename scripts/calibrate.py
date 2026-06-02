@@ -11,6 +11,7 @@ import math
 import os
 import resource
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -454,9 +455,7 @@ def _build_solver_bin_metadata(
             bin_payload[mode_name] = {
                 "type": "fixed_prevalence",
                 "n_bins": max(1, int(presence_bins)),
-                "edges": np.linspace(
-                    0.0, 1.0, max(1, int(presence_bins)) + 1
-                ).tolist(),
+                "edges": np.linspace(0.0, 1.0, max(1, int(presence_bins)) + 1).tolist(),
             }
             continue
         stats = count_stats.get(mode_name, {"means": [], "zeros": []})
@@ -895,6 +894,61 @@ def _validate_solver_null_chunk(chunk_index: int, n_chunks: int) -> None:
         )
 
 
+def _parse_solver_null_chunk_indices(spec: str) -> list[int]:
+    """Parse comma/range chunk specs like ``0,1,5-9``."""
+
+    if spec is None or str(spec).strip() == "":
+        raise ValueError("--solver-null-chunk-indices must not be empty")
+    indices: list[int] = []
+    seen: set[int] = set()
+    for raw_part in str(spec).split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError("--solver-null-chunk-indices contains an empty item")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0] or not bounds[1]:
+                raise ValueError(f"Invalid --solver-null-chunk-indices range: {part!r}")
+            try:
+                start = int(bounds[0])
+                end = int(bounds[1])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --solver-null-chunk-indices range: {part!r}"
+                ) from exc
+            if start < 0 or end < 0 or end < start:
+                raise ValueError(f"Invalid --solver-null-chunk-indices range: {part!r}")
+            values = range(start, end + 1)
+        else:
+            try:
+                value = int(part)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --solver-null-chunk-indices item: {part!r}"
+                ) from exc
+            if value < 0:
+                raise ValueError(f"Invalid --solver-null-chunk-indices item: {part!r}")
+            values = [value]
+        for value in values:
+            if value not in seen:
+                seen.add(value)
+                indices.append(int(value))
+    return indices
+
+
+def _resolve_solver_null_chunk_indices(args: argparse.Namespace) -> list[int]:
+    n_chunks = max(1, int(args.solver_null_n_chunks))
+    spec = getattr(args, "solver_null_chunk_indices", None)
+    indices = (
+        _parse_solver_null_chunk_indices(spec)
+        if spec is not None
+        else [int(args.solver_null_chunk_index)]
+    )
+    for idx in indices:
+        _validate_solver_null_chunk(idx, n_chunks)
+    return indices
+
+
 def _solver_null_chunk_task_count(
     total_task_count: int, n_chunks: int, chunk_index: int
 ) -> int:
@@ -1109,6 +1163,236 @@ def _add_calibration_diagnostics(
     return out
 
 
+def _safe_numeric_series(df: pd.DataFrame, column: str) -> pd.Series:
+    if column not in df.columns:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    return pd.to_numeric(df[column], errors="coerce")
+
+
+def _effect_direction_series(effect: pd.Series, z_score: pd.Series) -> pd.Series:
+    basis = effect.where(np.isfinite(effect), z_score)
+    return pd.Series(
+        np.select(
+            [basis > 0, basis < 0, basis == 0],
+            ["enriched", "depleted", "neutral"],
+            default="unknown",
+        ),
+        index=effect.index,
+    )
+
+
+def _orthoglmm_version() -> str | None:
+    try:
+        from importlib.metadata import version
+
+        return version("orthoglmm")
+    except Exception:
+        return None
+
+
+def _optional_numeric_array_hash(value: object) -> str:
+    if value is None:
+        return ""
+    arr = np.asarray(value)
+    if arr.size == 0:
+        return "empty"
+    return _array_sha256(arr)
+
+
+def _path_hash_payload(paths: list[Path]) -> list[dict[str, str | None]]:
+    return [
+        {"path": str(path), "sha256": _file_sha256(path) if path.exists() else None}
+        for path in sorted(paths, key=lambda p: str(p))
+    ]
+
+
+def _calibration_result_provenance_fields(
+    args: argparse.Namespace, prep: dict
+) -> dict[str, object]:
+    solver_inputs = _expand_paths(getattr(args, "solver_null_input", None) or [])
+    task_manifest_hash = (
+        hash_jsonable(_path_hash_payload(solver_inputs)) if solver_inputs else ""
+    )
+    if getattr(args, "feature_matrix", None):
+        feature_paths = [Path(args.feature_matrix)]
+        if getattr(args, "feature_metadata", None):
+            feature_paths.append(Path(args.feature_metadata))
+    elif getattr(args, "count_matrix", None):
+        feature_paths = [Path(args.count_matrix)]
+    elif getattr(args, "solver_meta", None):
+        feature_paths = [Path(args.solver_meta)]
+    elif getattr(args, "gene_tree_list", None):
+        feature_paths = [Path(args.gene_tree_list)]
+    elif getattr(args, "gene_tree_glob", None):
+        feature_paths = _expand_paths([args.gene_tree_glob])
+    else:
+        feature_paths = []
+    settings_payload = {
+        "calibration_backend": args.calibration_backend,
+        "n_null": getattr(args, "n_null", None),
+        "null_batch_size": getattr(args, "null_batch_size", None),
+        "null_mode": getattr(args, "null_mode", None),
+        "null_mix": getattr(args, "null_mix", None),
+        "rho_blend": getattr(args, "rho_blend", None),
+        "auto_rho": getattr(args, "auto_rho", None),
+        "solver_null_task": getattr(args, "solver_null_task", None),
+        "solver_null_scheme": getattr(args, "solver_null_scheme", None),
+        "solver_null_binning": getattr(args, "solver_null_binning", None),
+        "solver_null_ogs": getattr(args, "solver_null_ogs", None),
+        "solver_null_perms": getattr(args, "solver_null_perms", None),
+        "solver_null_min_pool": getattr(args, "solver_null_min_pool", None),
+        "solver_presence_bins": getattr(args, "solver_presence_bins", None),
+        "solver_copy_bins": getattr(args, "solver_copy_bins", None),
+        "solver_reps_per_bin": getattr(args, "solver_reps_per_bin", None),
+        "solver_representative_min_raw_p": getattr(
+            args, "solver_representative_min_raw_p", None
+        ),
+        "ridge_lambda": getattr(args, "ridge_lambda", None),
+        "neff_threshold": getattr(args, "neff_threshold", None),
+        "pad_length": getattr(args, "pad_length", None),
+        "seed": getattr(args, "seed", None),
+    }
+    phenotype = np.asarray(prep.get("phenotype", []), dtype=float)
+    return {
+        "settings_hash": hash_jsonable(settings_payload),
+        "task_manifest_hash": task_manifest_hash,
+        "tree_hash": _optional_numeric_array_hash(prep.get("phylo_cov")),
+        "trait_hash": _optional_numeric_array_hash(phenotype),
+        "covariate_hash": _optional_numeric_array_hash(prep.get("covariates")),
+        "species_mask_hash": _optional_numeric_array_hash(np.isfinite(phenotype)),
+        "feature_matrix_hash": (
+            hash_jsonable(_path_hash_payload(feature_paths)) if feature_paths else ""
+        ),
+        "n_chunks": int(getattr(args, "solver_null_n_chunks", 1)),
+        "chunk_index": "",
+        "worker_count": int(getattr(args, "solver_null_workers", 1)),
+        "resume_used": bool(getattr(args, "resume", False)),
+        "dedup_enabled": bool(getattr(args, "solver_null_dedup", True)),
+        "orthoglmm_version": _orthoglmm_version() or "",
+    }
+
+
+def _calibration_status_series(args: argparse.Namespace, df: pd.DataFrame) -> pd.Series:
+    if args.calibration_backend == "parametric":
+        return pd.Series("diagnostic_only", index=df.index)
+    p_cal = _safe_numeric_series(df, "p_val_calibrated")
+    pool = _safe_numeric_series(df, "calibration_null_pool_size")
+    bins = (
+        df["calibration_bin"].astype(str)
+        if "calibration_bin" in df.columns
+        else pd.Series("", index=df.index)
+    )
+    status = pd.Series("ok", index=df.index)
+    status.loc[bins.str.contains("global_fallback", na=False)] = "global_fallback"
+    status.loc[bins.str.contains("unavailable", na=False)] = "unavailable"
+    status.loc[(pool <= 0) | ~np.isfinite(p_cal)] = "failed"
+    return status
+
+
+def _standardize_v1_result_columns(
+    df: pd.DataFrame, *, args: argparse.Namespace, prep: dict
+) -> pd.DataFrame:
+    out = df.copy()
+    if "feature_id" not in out.columns:
+        out["feature_id"] = out.get("orthogroup_id", pd.Series("", index=out.index))
+    if "feature_type" not in out.columns:
+        out["feature_type"] = "orthogroup"
+    if "trait" not in out.columns:
+        out["trait"] = getattr(args, "trait_name", None) or ""
+    if "model_family" not in out.columns:
+        mode = (
+            out["test_mode"].astype(str)
+            if "test_mode" in out.columns
+            else pd.Series("", index=out.index)
+        )
+        out["model_family"] = np.select(
+            [
+                mode.str.contains("presence", case=False, na=False),
+                mode.str.contains(
+                    "copy|count|number|duplication|xenolog", case=False, na=False
+                ),
+            ],
+            ["bernoulli", "poisson"],
+            default="unknown",
+        )
+    beta = _safe_numeric_series(out, "beta")
+    z_score = _safe_numeric_series(out, "z_score")
+    if "effect" not in out.columns:
+        out["effect"] = beta
+    if "direction" not in out.columns:
+        out["direction"] = _effect_direction_series(
+            _safe_numeric_series(out, "effect"), z_score
+        )
+    if "wald_p" not in out.columns:
+        out["wald_p"] = _safe_numeric_series(out, "p_value")
+    out["empirical_p"] = out["p_val_calibrated"]
+    out["empirical_q"] = out["fdr"]
+    if "n_species" not in out.columns:
+        out["n_species"] = int(len(np.asarray(prep.get("phenotype", []))))
+    phenotype = np.asarray(prep.get("phenotype", []), dtype=float)
+    finite_pheno = phenotype[np.isfinite(phenotype)]
+    if "n_trait_positive" not in out.columns:
+        out["n_trait_positive"] = int(np.sum(finite_pheno > 0.5))
+    if "n_trait_negative" not in out.columns:
+        out["n_trait_negative"] = int(np.sum(finite_pheno <= 0.5))
+    for col in ["feature_prevalence", "copy_number_mean", "copy_number_variance"]:
+        if col not in out.columns:
+            out[col] = np.nan
+    if "calibration_null_pool_size" in out.columns:
+        out["n_null_replicates"] = out["calibration_null_pool_size"]
+    else:
+        out["n_null_replicates"] = (
+            int(getattr(args, "n_null", 0))
+            if args.calibration_backend == "parametric"
+            else 0
+        )
+    out["calibration_mode"] = args.calibration_backend
+    out["calibration_status"] = _calibration_status_series(args, out)
+    if "convergence_status" not in out.columns:
+        if "converged" in out.columns:
+            converged = out["converged"]
+            out["convergence_status"] = np.where(
+                converged.eq(True),
+                "converged",
+                np.where(converged.eq(False), "warning", "unknown"),
+            )
+        else:
+            out["convergence_status"] = "unknown"
+    if "signature_id" not in out.columns:
+        out["signature_id"] = pd.NA
+    if "signature_member_count" not in out.columns:
+        out["signature_member_count"] = 1
+    out["dedup_signature"] = out["signature_id"].notna()
+    testable_default = np.isfinite(_safe_numeric_series(out, "wald_p")) & np.isfinite(
+        z_score
+    )
+    if "testable" not in out.columns:
+        out["testable"] = testable_default
+    if "too_rare" not in out.columns:
+        out["too_rare"] = False
+    if "nearly_fixed" not in out.columns:
+        out["nearly_fixed"] = False
+    if "low_effective_sample" not in out.columns:
+        n_eff = _safe_numeric_series(out, "n_eff")
+        out["low_effective_sample"] = np.isfinite(n_eff) & (
+            n_eff < float(getattr(args, "neff_threshold", 15.0))
+        )
+    if "high_missingness" not in out.columns:
+        out["high_missingness"] = False
+    out["calibration_failed"] = out["calibration_status"].isin(
+        ["failed", "unavailable"]
+    )
+    if "solver_failed" not in out.columns:
+        out["solver_failed"] = ~testable_default
+    if "convergence_warning" not in out.columns:
+        out["convergence_warning"] = out["convergence_status"].eq("warning")
+    provenance_fields = _calibration_result_provenance_fields(args, prep)
+    for key, value in provenance_fields.items():
+        out[key] = value
+    out["species_mask_id"] = out["species_mask_hash"]
+    return out
+
+
 def _build_calibrator_payload(
     *,
     args: argparse.Namespace,
@@ -1249,6 +1533,10 @@ def _validate_solver_permutation_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "--solver-null-perms must be > 0 for solver-permutation calibration"
         )
+    if int(getattr(args, "solver_null_workers", 1)) <= 0:
+        raise ValueError("--solver-null-workers must be > 0")
+    if int(getattr(args, "solver_null_n_chunks", 1)) <= 0:
+        raise ValueError("--solver-null-n-chunks must be > 0")
 
 
 def _calibration_output_paths(out_prefix: str) -> dict[str, Path | str]:
@@ -1300,9 +1588,26 @@ def _calibration_provenance_outputs(paths: dict[str, Path | str]) -> list[Path |
     ]
 
 
-def _solver_fit_provenance_outputs(out_null: Path) -> list[Path | str]:
+def _solver_fit_provenance_outputs(out_null: Path | list[Path]) -> list[Path | str]:
     """Return solver-null fit artifacts that should be recorded in provenance."""
-    return [out_null, str(out_null) + ".json"]
+    outputs: list[Path | str] = []
+    paths = out_null if isinstance(out_null, list) else [out_null]
+    for path in paths:
+        outputs.extend([path, str(path) + ".json"])
+    if paths:
+        manifest = paths[0].parent / "manifest.json"
+        if manifest.exists():
+            outputs.append(manifest)
+    return outputs
+
+
+def _solver_fit_provenance_path(
+    out_null: Path | list[Path], args: argparse.Namespace
+) -> Path:
+    if getattr(args, "solver_null_output_dir", None):
+        return Path(args.solver_null_output_dir) / "solver_null_fit.provenance.json"
+    first = out_null[0] if isinstance(out_null, list) else out_null
+    return Path(str(first) + ".provenance.json")
 
 
 def _finalize_calibration_results(
@@ -1318,6 +1623,7 @@ def _finalize_calibration_results(
     """Attach diagnostics, compute FDR/top rows, and write calibration outputs."""
     df = _add_calibration_diagnostics(df, mode_payload, lambda_raw_map, lambda_cal_map)
     df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
+    df = _standardize_v1_result_columns(df, args=args, prep=prep)
     top = rank_top_candidates(df, args.top_n)
     paths, _, _ = _write_calibration_artifacts(
         args=args,
@@ -1425,7 +1731,9 @@ def _solver_state(
         )
         _attach_solver_raw_p_metadata(mode_meta, df)
         selected_by_mode: dict[str, dict[str, list[str]]] = {}
-        for mode_offset, (mode_name, meta_by_id) in enumerate(sorted(mode_meta.items())):
+        for mode_offset, (mode_name, meta_by_id) in enumerate(
+            sorted(mode_meta.items())
+        ):
             selected_by_mode[mode_name] = _select_representatives_by_bin(
                 meta_by_id,
                 n_select=args.solver_null_ogs,
@@ -1561,9 +1869,7 @@ def _solver_null_task_count(state: dict) -> int:
             predictor = predictor_map.get(og_id)
             if predictor is not None:
                 total_modes += len(
-                    _mode_responses_for_predictor(
-                        og_id, predictor, state.get("args")
-                    )
+                    _mode_responses_for_predictor(og_id, predictor, state.get("args"))
                 )
         return total_modes * n_perms
     return n_perms * sum(
@@ -1671,23 +1977,74 @@ _SOLVER_NULL_COLUMNS = [
     "task_index",
     "z",
     "settings_hash",
+    "signature_id",
+    "signature_member_count",
 ]
 
 
 def _solver_null_output_path(args: argparse.Namespace, chunk_index: int) -> Path:
+    output_dir = getattr(args, "solver_null_output_dir", None)
+    if output_dir:
+        return Path(output_dir) / f"chunk{int(chunk_index)}.parquet"
     return Path(
         args.solver_null_output or f"{args.out_prefix}_null_chunk{chunk_index}.parquet"
     )
 
 
-def _write_solver_null_rows(rows: list[dict], output: Path) -> pd.DataFrame:
+def _write_solver_null_rows(
+    rows: list[dict], output: Path, *, atomic: bool = False
+) -> pd.DataFrame:
     output.parent.mkdir(parents=True, exist_ok=True)
     out_df = pd.DataFrame(rows, columns=_SOLVER_NULL_COLUMNS)
-    if output.suffix.lower() == ".csv":
-        out_df.to_csv(output, index=False)
-    else:
-        out_df.to_parquet(output, index=False)
+    write_path = output
+    tmp_path: Path | None = None
+    if atomic:
+        suffix = output.suffix or ".parquet"
+        fd, raw_tmp = tempfile.mkstemp(
+            prefix=f".{output.name}.", suffix=f"{suffix}.tmp", dir=str(output.parent)
+        )
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        write_path = tmp_path
+    try:
+        if output.suffix.lower() == ".csv":
+            out_df.to_csv(write_path, index=False)
+        else:
+            out_df.to_parquet(write_path, index=False)
+        if tmp_path is not None:
+            os.replace(tmp_path, output)
+            tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
     return out_df
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    return path
 
 
 def _solver_null_fit_metadata(
@@ -1701,10 +2058,20 @@ def _solver_null_fit_metadata(
     error_by_mode: Counter[str],
     selected_by_mode: Counter[str],
     selected_by_bin: Counter[str],
+    chunk_index: int | None = None,
+    n_chunks: int | None = None,
+    worker_info: dict[str, object] | None = None,
+    dedup_enabled: bool = False,
+    unique_signatures: int | None = None,
+    expanded_rows: int | None = None,
+    dedup_ratio: float | None = None,
+    output_hash: str | None = None,
 ) -> dict[str, object]:
     return {
         "settings_hash": state["settings_hash"],
         "settings": state["settings_payload"],
+        "chunk_index": chunk_index,
+        "n_chunks": n_chunks,
         "task_count_total": total_task_count,
         "task_count_chunk": selected_task_count,
         "finite_z": finite_z,
@@ -1713,42 +2080,248 @@ def _solver_null_fit_metadata(
         "error_by_mode": dict(error_by_mode),
         "selected_by_mode": dict(selected_by_mode),
         "selected_by_bin": dict(selected_by_bin),
+        "worker": worker_info or {},
+        "dedup_enabled": bool(dedup_enabled),
+        "unique_signatures": unique_signatures,
+        "expanded_rows": expanded_rows,
+        "dedup_ratio": dedup_ratio,
+        "output_hash_sha256": output_hash,
     }
 
 
-def _write_solver_null_fit_metadata(output: Path, metadata: dict[str, object]) -> Path:
+def _write_solver_null_fit_metadata(
+    output: Path, metadata: dict[str, object], *, atomic: bool = False
+) -> Path:
     meta_path = output.with_suffix(output.suffix + ".json")
-    meta_path.write_text(json.dumps(metadata, indent=2))
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(metadata, indent=2)
+    if not atomic:
+        meta_path.write_text(payload)
+        return meta_path
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{meta_path.name}.", suffix=".tmp", dir=str(meta_path.parent)
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, meta_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
     return meta_path
 
 
-def _write_solver_null_fit(
-    df: pd.DataFrame, prep: dict, args: argparse.Namespace
+def _read_solver_null_fit_metadata(output: Path) -> dict[str, object] | None:
+    meta_path = output.with_suffix(output.suffix + ".json")
+    if not meta_path.exists():
+        return None
+    try:
+        return json.loads(meta_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid solver-null metadata JSON: {meta_path}") from exc
+
+
+def _validate_completed_solver_null_chunk(
+    *,
+    output: Path,
+    state: dict,
+    n_chunks: int,
+    chunk_index: int,
+) -> bool:
+    """Return True only when a completed shard is valid for resume."""
+
+    if not output.exists():
+        return False
+    metadata = _read_solver_null_fit_metadata(output)
+    if metadata is None:
+        return False
+    actual_hash = str(metadata.get("settings_hash", ""))
+    expected_hash = str(state["settings_hash"])
+    if actual_hash and actual_hash != expected_hash:
+        raise ValueError(
+            f"Existing solver-null chunk has settings hash {actual_hash}, expected {expected_hash}: {output}"
+        )
+    if metadata.get("chunk_index") is not None and int(metadata["chunk_index"]) != int(
+        chunk_index
+    ):
+        raise ValueError(
+            f"Existing solver-null chunk metadata has wrong chunk index: {output}"
+        )
+    if metadata.get("n_chunks") is not None and int(metadata["n_chunks"]) != int(
+        n_chunks
+    ):
+        raise ValueError(
+            f"Existing solver-null chunk metadata has wrong chunk count: {output}"
+        )
+    shard = _read_solver_null_shard(output)
+    _validate_solver_null_shard(shard, output, expected_hash)
+    expected_output_hash = metadata.get("output_hash_sha256")
+    if expected_output_hash:
+        observed_output_hash = _file_sha256(output)
+        if str(expected_output_hash) != observed_output_hash:
+            raise ValueError(
+                f"Existing solver-null chunk output hash mismatch: {output}"
+            )
+    return True
+
+
+def _optional_array_sha256(value: object) -> str | None:
+    if value is None:
+        return None
+    arr = np.asarray(value)
+    if arr.size == 0:
+        return "empty"
+    return _array_sha256(arr)
+
+
+def _solver_null_response_signature(
+    *,
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict,
+    task: dict[str, object],
+) -> str:
+    response = np.asarray(task["response"], dtype=float).reshape(-1)
+    null_pheno = np.asarray(task["null_pheno"], dtype=float).reshape(-1)
+    payload = {
+        "version": 1,
+        "settings_hash": state["settings_hash"],
+        "mode": str(task["mode"]),
+        "family": str(task["family"]),
+        "calibration_bin": str(task["bin_id"]),
+        "response_hash": _array_sha256(response),
+        "species_mask_hash": _array_sha256(
+            np.isfinite(response).astype(np.float64)
+            * np.isfinite(null_pheno).astype(np.float64)
+        ),
+        "trait_hash": _array_sha256(null_pheno),
+        "phylo_cov_hash": _array_sha256(np.asarray(prep["phylo_cov"], dtype=float)),
+        "covariates_hash": _optional_array_sha256(prep.get("covariates")),
+        "pc_covariates_hash": _optional_array_sha256(prep.get("pc_covariates")),
+        "busco_hash": _optional_array_sha256(prep.get("busco")),
+        "weights_input_hash": hash_jsonable(
+            {
+                "trait_hash": _array_sha256(null_pheno),
+                "phylo_cov_hash": _array_sha256(
+                    np.asarray(prep["phylo_cov"], dtype=float)
+                ),
+                "bridge_scale": args.bridge_scale,
+                "bridge_r2_disable": args.bridge_r2_disable,
+            }
+        ),
+        "response_transform": "mode_response_raw",
+        "solver_settings": {
+            "ridge_lambda": args.ridge_lambda,
+            "neff_threshold": args.neff_threshold,
+            "rho_blend": args.rho_blend,
+            "pad_length": int(state["pad_length"]),
+            "bridge_scale": args.bridge_scale,
+            "bridge_r2_disable": args.bridge_r2_disable,
+        },
+    }
+    return hash_jsonable(payload)
+
+
+def _selected_solver_null_chunk_tasks(
+    state: dict, *, n_chunks: int, chunk_index: int
+) -> list[tuple[int, dict[str, object]]]:
+    return [
+        (task_index, task)
+        for task_index, task in enumerate(_iter_solver_null_tasks(state))
+        if _task_belongs_to_solver_null_chunk(task_index, n_chunks, chunk_index)
+    ]
+
+
+_SOLVER_NULL_WORKER_CONTEXT: dict[str, object] | None = None
+
+
+def _init_solver_null_worker(
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict,
+    total_task_count: int,
+) -> None:
+    global _SOLVER_NULL_WORKER_CONTEXT
+    _SOLVER_NULL_WORKER_CONTEXT = {
+        "prep": prep,
+        "args": args,
+        "state": state,
+        "total_task_count": int(total_task_count),
+    }
+
+
+def _solver_null_fit_chunk_worker(payload: tuple[int, str, dict[str, object]]) -> Path:
+    if _SOLVER_NULL_WORKER_CONTEXT is None:
+        raise RuntimeError("Solver-null worker context was not initialized")
+    chunk_index, output_str, worker_info = payload
+    return _write_solver_null_fit_chunk(
+        prep=_SOLVER_NULL_WORKER_CONTEXT["prep"],
+        args=_SOLVER_NULL_WORKER_CONTEXT["args"],
+        state=_SOLVER_NULL_WORKER_CONTEXT["state"],
+        total_task_count=int(_SOLVER_NULL_WORKER_CONTEXT["total_task_count"]),
+        n_chunks=int(_SOLVER_NULL_WORKER_CONTEXT["args"].solver_null_n_chunks),
+        chunk_index=int(chunk_index),
+        output=Path(output_str),
+        worker_info=worker_info,
+    )
+
+
+def _write_solver_null_fit_chunk(
+    *,
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict,
+    total_task_count: int,
+    n_chunks: int,
+    chunk_index: int,
+    output: Path,
+    worker_info: dict[str, object] | None = None,
 ) -> Path:
-    state = _solver_state(df, prep, args, include_nulls=True)
-    total_task_count = _solver_null_task_count(state)
-    n_chunks = max(1, int(args.solver_null_n_chunks))
-    chunk_index = int(args.solver_null_chunk_index)
     _validate_solver_null_chunk(chunk_index, n_chunks)
-    output = _solver_null_output_path(args, chunk_index)
+    if getattr(args, "resume", False) and _validate_completed_solver_null_chunk(
+        output=output, state=state, n_chunks=n_chunks, chunk_index=chunk_index
+    ):
+        print(
+            f"[calibrate] resume: skipping completed solver-null chunk {chunk_index}: {output}"
+        )
+        return output
+
     rows = []
     import time as _time
     import queue as _queue
     import threading as _threading
 
     t0 = _time.time()
-    selected_task_count = _solver_null_chunk_task_count(
-        total_task_count, n_chunks, chunk_index
+    selected_tasks = _selected_solver_null_chunk_tasks(
+        state, n_chunks=n_chunks, chunk_index=chunk_index
     )
+    selected_task_count = len(selected_tasks)
     finite_by_mode: Counter[str] = Counter()
     nonfinite_by_mode: Counter[str] = Counter()
     error_by_mode: Counter[str] = Counter()
     selected_by_mode: Counter[str] = Counter()
     selected_by_bin: Counter[str] = Counter()
+    dedup_enabled = bool(getattr(args, "solver_null_dedup", True))
 
-    # Background daemon thread for all progress logging. A WekaFS stall on
-    # stdout/file flush will only block the daemon thread; the main solve
-    # loop drops messages on a full queue and never touches stdout itself.
+    signature_by_pos: list[str] = []
+    signature_counts: Counter[str] = Counter()
+    for _, task in selected_tasks:
+        mode_key = str(task["mode"])
+        bin_key = f"{mode_key}:{task['bin_id']}"
+        selected_by_mode[mode_key] += 1
+        selected_by_bin[bin_key] += 1
+        sig = (
+            _solver_null_response_signature(
+                prep=prep, args=args, state=state, task=task
+            )
+            if dedup_enabled
+            else ""
+        )
+        signature_by_pos.append(sig)
+        if dedup_enabled:
+            signature_counts[sig] += 1
+
     _log_q: _queue.Queue = _queue.Queue(maxsize=512)
 
     def _log_writer():
@@ -1777,27 +2350,36 @@ def _write_solver_null_fit(
         f"[calibrate] solver_permutation fit chunk {chunk_index}/{n_chunks}: "
         f"{selected_task_count} of {total_task_count} null-solver tasks"
     )
-    done = 0
-    for task_index, task in enumerate(_iter_solver_null_tasks(state)):
-        if not _task_belongs_to_solver_null_chunk(task_index, n_chunks, chunk_index):
-            continue
-        done += 1
+
+    z_by_signature: dict[str, float] = {}
+    solves_done = 0
+    for pos, (task_index, task) in enumerate(selected_tasks):
         mode_key = str(task["mode"])
-        bin_key = f"{mode_key}:{task['bin_id']}"
-        selected_by_mode[mode_key] += 1
-        selected_by_bin[bin_key] += 1
-        try:
-            z_val = _solve_z_for_fit(
-                prep, args, state, task["response"], task["family"], task["null_pheno"]
-            )
-        except Exception as exc:
-            error_by_mode[mode_key] += 1
-            z_val = float("nan")
-            if error_by_mode[mode_key] <= 3:
-                _emit(
-                    f"[calibrate] solve warning mode={mode_key} bin={task['bin_id']} "
-                    f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
+        sig = signature_by_pos[pos]
+        member_count = int(signature_counts[sig]) if dedup_enabled else 1
+        if dedup_enabled and sig in z_by_signature:
+            z_val = z_by_signature[sig]
+        else:
+            try:
+                z_val = _solve_z_for_fit(
+                    prep,
+                    args,
+                    state,
+                    task["response"],
+                    task["family"],
+                    task["null_pheno"],
                 )
+            except Exception as exc:
+                error_by_mode[mode_key] += 1
+                z_val = float("nan")
+                if error_by_mode[mode_key] <= 3:
+                    _emit(
+                        f"[calibrate] solve warning mode={mode_key} bin={task['bin_id']} "
+                        f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
+                    )
+            if dedup_enabled:
+                z_by_signature[sig] = float(z_val)
+            solves_done += 1
         if np.isfinite(z_val):
             finite_by_mode[mode_key] += 1
             rows.append(
@@ -1809,21 +2391,33 @@ def _write_solver_null_fit(
                     "task_index": int(task_index),
                     "z": float(z_val),
                     "settings_hash": state["settings_hash"],
+                    "signature_id": sig if dedup_enabled else None,
+                    "signature_member_count": member_count,
                 }
             )
         else:
             nonfinite_by_mode[mode_key] += 1
-        if done % 50 == 0:
+        if solves_done > 0 and solves_done % 50 == 0:
             elapsed = _time.time() - t0
-            rate = done / max(elapsed, 1e-6)
-            eta = (selected_task_count - done) / max(rate, 1e-6)
+            rate = solves_done / max(elapsed, 1e-6)
+            eta = (max(selected_task_count - pos - 1, 0)) / max(rate, 1e-6)
             _emit(
-                f"[calibrate] fit solves {done}/{selected_task_count} "
+                f"[calibrate] fit solves {solves_done}/{selected_task_count} "
                 f"({elapsed:.0f}s elapsed, {rate:.2f}/s, ETA {eta/60:.1f}min, {_memory_status_mb()})"
             )
     _log_q.put(None)
     _log_thread.join(timeout=10)
-    _write_solver_null_rows(rows, output)
+
+    _write_solver_null_rows(rows, output, atomic=True)
+    output_hash = _file_sha256(output)
+    unique_signatures = (
+        int(len(signature_counts)) if dedup_enabled else int(selected_task_count)
+    )
+    dedup_ratio = (
+        float(unique_signatures / selected_task_count)
+        if selected_task_count > 0
+        else float("nan")
+    )
     _write_solver_null_fit_metadata(
         output,
         _solver_null_fit_metadata(
@@ -1836,10 +2430,92 @@ def _write_solver_null_fit(
             error_by_mode=error_by_mode,
             selected_by_mode=selected_by_mode,
             selected_by_bin=selected_by_bin,
+            chunk_index=chunk_index,
+            n_chunks=n_chunks,
+            worker_info=worker_info,
+            dedup_enabled=dedup_enabled,
+            unique_signatures=unique_signatures,
+            expanded_rows=len(rows),
+            dedup_ratio=dedup_ratio,
+            output_hash=output_hash,
         ),
+        atomic=True,
     )
     print(f"Wrote {output} ({len(rows)} finite null z rows)")
     return output
+
+
+def _write_solver_null_fit(
+    df: pd.DataFrame, prep: dict, args: argparse.Namespace
+) -> Path | list[Path]:
+    state = _solver_state(df, prep, args, include_nulls=True)
+    total_task_count = _solver_null_task_count(state)
+    n_chunks = max(1, int(args.solver_null_n_chunks))
+    chunk_indices = _resolve_solver_null_chunk_indices(args)
+    if len(chunk_indices) > 1 and getattr(args, "solver_null_output", None):
+        raise ValueError("--solver-null-output is only valid for single-chunk fit runs")
+    if len(chunk_indices) > 1 and not getattr(args, "solver_null_output_dir", None):
+        raise ValueError(
+            "--solver-null-output-dir is required for packed multi-chunk fit runs"
+        )
+    outputs = [_solver_null_output_path(args, idx) for idx in chunk_indices]
+    workers = max(1, int(getattr(args, "solver_null_workers", 1)))
+    workers = min(workers, max(1, len(chunk_indices)))
+
+    if workers == 1:
+        written = [
+            _write_solver_null_fit_chunk(
+                prep=prep,
+                args=args,
+                state=state,
+                total_task_count=total_task_count,
+                n_chunks=n_chunks,
+                chunk_index=idx,
+                output=output,
+                worker_info={
+                    "worker_count": workers,
+                    "worker_slot": 0,
+                    "packed_chunk_count": len(chunk_indices),
+                    "pid": os.getpid(),
+                },
+            )
+            for idx, output in zip(chunk_indices, outputs)
+        ]
+    else:
+        from concurrent.futures import ProcessPoolExecutor
+
+        worker_payloads = [
+            (
+                idx,
+                str(output),
+                {
+                    "worker_count": workers,
+                    "worker_slot": pos % workers,
+                    "packed_chunk_count": len(chunk_indices),
+                },
+            )
+            for pos, (idx, output) in enumerate(zip(chunk_indices, outputs))
+        ]
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_solver_null_worker,
+            initargs=(prep, args, state, total_task_count),
+        ) as pool:
+            written = list(pool.map(_solver_null_fit_chunk_worker, worker_payloads))
+
+    if getattr(args, "solver_null_output_dir", None):
+        manifest = {
+            "settings_hash": state["settings_hash"],
+            "n_chunks": n_chunks,
+            "chunk_indices": chunk_indices,
+            "solver_null_workers": workers,
+            "resume": bool(getattr(args, "resume", False)),
+            "outputs": [str(path) for path in written],
+        }
+        manifest_path = Path(args.solver_null_output_dir) / "manifest.json"
+        _write_json_atomic(manifest_path, manifest)
+
+    return written[0] if len(written) == 1 else written
 
 
 def _read_solver_null_shard(path: Path) -> pd.DataFrame:
@@ -2667,7 +3343,7 @@ def main(args: argparse.Namespace) -> None:
         if args.solver_null_task == "fit":
             out_null = _write_solver_null_fit(df, prep, args)
             write_provenance(
-                Path(str(out_null) + ".provenance.json"),
+                _solver_fit_provenance_path(out_null, args),
                 repo_root=repo_root,
                 argv=sys.argv,
                 inputs=_solver_fit_input_paths(args),
@@ -2730,6 +3406,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Calibrate deterministic ridge outputs")
     p.add_argument("--genome-wide", required=True)
     p.add_argument("--prep-npz", required=True)
+    p.add_argument(
+        "--trait-name",
+        default=None,
+        help="Optional trait label to write into calibrated result rows when the input table lacks a trait column",
+    )
     p.add_argument(
         "--calibration-backend",
         choices=["parametric", "solver_permutation"],
@@ -2818,9 +3499,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Total null task chunks for --solver-null-task=fit",
     )
     p.add_argument(
+        "--solver-null-workers",
+        type=int,
+        default=1,
+        help="Local worker processes for packed --solver-null-task=fit chunk execution",
+    )
+    p.add_argument(
+        "--solver-null-output-dir",
+        default=None,
+        help="Directory for deterministic packed fit outputs named chunk{index}.parquet",
+    )
+    p.add_argument(
+        "--solver-null-chunk-indices",
+        default=None,
+        help="Comma/range chunk indices for packed fit runs, e.g. 0,1,5-9",
+    )
+    p.add_argument(
         "--solver-null-output",
         default=None,
         help="Null z shard output path for --solver-null-task=fit (.parquet or .csv)",
+    )
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip valid completed solver-null fit chunks with matching metadata",
+    )
+    p.add_argument(
+        "--solver-null-dedup",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable exact response-vector deduplication within solver-null fit chunks",
     )
     p.add_argument(
         "--solver-null-input",

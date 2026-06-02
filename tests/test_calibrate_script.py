@@ -44,6 +44,112 @@ _solver_null_tasks = _MODULE._solver_null_tasks
 _solver_null_task_count = _MODULE._solver_null_task_count
 
 
+def _write_tiny_solver_calibration_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    prep_path = tmp_path / "prep.npz"
+    np.savez(
+        prep_path,
+        species_list=np.array(["A_a", "B_b", "C_c", "D_d"], dtype=str),
+        phylo_cov=np.eye(4, dtype=float),
+        phenotype=np.array([1.0, 0.0, 1.0, 0.0], dtype=float),
+        busco=np.array([]),
+        covariates=np.empty((4, 0)),
+        bridge_weights=np.ones(4, dtype=float),
+        pc_covariates=np.empty((4, 0)),
+        n_eff=np.array([4.0], dtype=float),
+    )
+    gw = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG1", "OG2", "OG2", "OG3", "OG3"],
+            "test_mode": [
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+                "presence_absence",
+                "copy_number",
+            ],
+            "z_score": [0.2, 0.3, 0.8, 0.4, 1.0, 0.7],
+            "wald_p": [0.8, 0.7, 0.4, 0.6, 0.3, 0.5],
+        }
+    )
+    gw_path = tmp_path / "genome.csv"
+    gw.to_csv(gw_path, index=False)
+    count_path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG3"],
+            "A_a": [1, 1, 0],
+            "B_b": [0, 1, 1],
+            "C_c": [0, 0, 2],
+            "D_d": [0, 0, 3],
+        }
+    ).to_csv(count_path, sep="\t", index=False)
+    return prep_path, gw_path, count_path
+
+
+def _tiny_solver_calibration_common_args(
+    prep_path: Path, gw_path: Path, count_path: Path
+) -> list[str]:
+    return [
+        sys.executable,
+        str(_CALIBRATE_PATH),
+        "--genome-wide",
+        str(gw_path),
+        "--prep-npz",
+        str(prep_path),
+        "--calibration-backend",
+        "solver_permutation",
+        "--count-matrix",
+        str(count_path),
+        "--solver-null-scheme",
+        "phylo_matched",
+        "--solver-null-binning",
+        "hybrid",
+        "--solver-null-ogs",
+        "3",
+        "--solver-null-perms",
+        "2",
+        "--solver-null-min-pool",
+        "1",
+        "--solver-presence-bins",
+        "3",
+        "--solver-copy-bins",
+        "2",
+        "--solver-reps-per-bin",
+        "1",
+        "--rho-blend",
+        "1.0",
+        "--seed",
+        "9",
+    ]
+
+
+def _sorted_solver_results(path: Path) -> pd.DataFrame:
+    return (
+        pd.read_csv(path)
+        .sort_values(["orthogroup_id", "test_mode"])
+        .reset_index(drop=True)
+    )
+
+
+def _assert_solver_calibration_results_equal(
+    left: pd.DataFrame, right: pd.DataFrame
+) -> None:
+    for col in [
+        "p_val_calibrated",
+        "fdr",
+        "calibration_null_pool_size",
+    ]:
+        np.testing.assert_allclose(left[col], right[col], equal_nan=True)
+    assert left["calibration_bin"].tolist() == right["calibration_bin"].tolist()
+
+
+def _sort_solver_null_rows(df: pd.DataFrame) -> pd.DataFrame:
+    return df.sort_values(
+        ["task_index", "mode", "bin_id", "orthogroup_id", "perm_index"]
+    ).reset_index(drop=True)
+
+
 def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
     tmp_path: Path,
 ):
@@ -51,6 +157,7 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
         out_prefix=str(tmp_path / "cal"),
         top_n=1,
         calibration_backend="parametric",
+        trait_name="trait_a",
         rho_blend=0.2,
         auto_rho=False,
         n_null=5,
@@ -84,6 +191,38 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
     )
 
     assert out_df["fdr"].tolist() == [0.2, 0.02]
+    assert out_df["feature_id"].tolist() == ["OG1", "OG2"]
+    assert out_df["feature_type"].tolist() == ["orthogroup", "orthogroup"]
+    assert out_df["trait"].tolist() == ["trait_a", "trait_a"]
+    assert out_df["model_family"].tolist() == ["bernoulli", "bernoulli"]
+    assert out_df["effect"].isna().all()
+    assert out_df["direction"].tolist() == ["enriched", "enriched"]
+    assert out_df["empirical_p"].tolist() == [0.2, 0.01]
+    assert out_df["empirical_q"].tolist() == [0.2, 0.02]
+    assert out_df["n_species"].tolist() == [2, 2]
+    assert out_df["n_trait_positive"].tolist() == [1, 1]
+    assert out_df["n_trait_negative"].tolist() == [1, 1]
+    assert out_df["n_null_replicates"].tolist() == [5, 5]
+    assert out_df["calibration_mode"].tolist() == ["parametric", "parametric"]
+    assert out_df["calibration_status"].tolist() == [
+        "diagnostic_only",
+        "diagnostic_only",
+    ]
+    assert out_df["convergence_status"].tolist() == ["unknown", "unknown"]
+    assert out_df["signature_member_count"].tolist() == [1, 1]
+    assert out_df["dedup_signature"].tolist() == [False, False]
+    for col in [
+        "settings_hash",
+        "tree_hash",
+        "trait_hash",
+        "covariate_hash",
+        "species_mask_hash",
+        "feature_matrix_hash",
+        "orthoglmm_version",
+    ]:
+        assert col in out_df.columns
+    assert out_df["species_mask_id"].tolist() == out_df["species_mask_hash"].tolist()
+    assert out_df["calibration_failed"].tolist() == [False, False]
     assert top["orthogroup_id"].tolist() == ["OG2"]
     assert Path(paths["genome_wide"]).exists()
     assert Path(paths["top_candidates"]).exists()
@@ -104,7 +243,9 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
 
 def test_solver_bin_metadata_and_tasks_support_dynamic_feature_modes(tmp_path: Path):
     matrix = tmp_path / "features.tsv"
-    matrix.write_text("feature_id\tA\tB\tC\nDUP:OG1:1\t1\t0\t2\nXENOLOG_OG:OG2\t0\t1\t1\n")
+    matrix.write_text(
+        "feature_id\tA\tB\tC\nDUP:OG1:1\t1\t0\t2\nXENOLOG_OG:OG2\t0\t1\t1\n"
+    )
     metadata = tmp_path / "features_meta.tsv"
     metadata.write_text(
         "feature_id\tfeature_type\tparent_orthogroup_id\n"
@@ -1040,6 +1181,32 @@ def test_parametric_backend_marks_output_diagnostic_only(tmp_path: Path):
     assert "fdr" in out_df.columns
     assert "p_value_calibrated" in out_df.columns
     for col in (
+        "feature_id",
+        "feature_type",
+        "model_family",
+        "effect",
+        "direction",
+        "empirical_p",
+        "empirical_q",
+        "n_species",
+        "n_trait_positive",
+        "n_trait_negative",
+        "n_null_replicates",
+        "calibration_mode",
+        "calibration_status",
+        "convergence_status",
+        "species_mask_id",
+        "settings_hash",
+        "tree_hash",
+        "trait_hash",
+        "dedup_signature",
+    ):
+        assert col in out_df.columns
+    np.testing.assert_allclose(out_df["empirical_p"], out_df["p_val_calibrated"])
+    np.testing.assert_allclose(out_df["empirical_q"], out_df["fdr"])
+    assert set(out_df["calibration_status"]) == {"diagnostic_only"}
+    assert set(out_df["n_species"]) == {3}
+    for col in (
         "ks_d_raw",
         "ks_p_raw",
         "ks_n_raw",
@@ -1150,10 +1317,25 @@ def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path
         "calibration_null_pool_size",
         "calibration_null_scheme",
         "calibration_null_binning",
+        "empirical_p",
+        "empirical_q",
+        "n_null_replicates",
+        "calibration_mode",
+        "calibration_status",
+        "settings_hash",
+        "feature_matrix_hash",
         "lambda_gc_90_raw",
         "lambda_gc_90_calibrated",
     ):
         assert col in out_df.columns
+    np.testing.assert_allclose(out_df["empirical_p"], out_df["p_val_calibrated"])
+    np.testing.assert_allclose(out_df["empirical_q"], out_df["fdr"])
+    assert (
+        out_df["n_null_replicates"].tolist()
+        == out_df["calibration_null_pool_size"].tolist()
+    )
+    assert set(out_df["calibration_mode"]) == {"solver_permutation"}
+    assert set(out_df["calibration_status"]).issubset({"ok", "global_fallback"})
     assert set(out_df["calibration_null_scheme"]) == {"liability"}
     assert set(out_df["calibration_null_binning"]) == {"matched"}
 
@@ -1168,78 +1350,8 @@ def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path
 
 
 def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
-    prep_path = tmp_path / "prep.npz"
-    np.savez(
-        prep_path,
-        species_list=np.array(["A_a", "B_b", "C_c", "D_d"], dtype=str),
-        phylo_cov=np.eye(4, dtype=float),
-        phenotype=np.array([1.0, 0.0, 1.0, 0.0], dtype=float),
-        busco=np.array([]),
-        covariates=np.empty((4, 0)),
-        bridge_weights=np.ones(4, dtype=float),
-        pc_covariates=np.empty((4, 0)),
-        n_eff=np.array([4.0], dtype=float),
-    )
-    gw = pd.DataFrame(
-        {
-            "orthogroup_id": ["OG1", "OG1", "OG2", "OG2", "OG3", "OG3"],
-            "test_mode": [
-                "presence_absence",
-                "copy_number",
-                "presence_absence",
-                "copy_number",
-                "presence_absence",
-                "copy_number",
-            ],
-            "z_score": [0.2, 0.3, 0.8, 0.4, 1.0, 0.7],
-            "wald_p": [0.8, 0.7, 0.4, 0.6, 0.3, 0.5],
-        }
-    )
-    gw_path = tmp_path / "genome.csv"
-    gw.to_csv(gw_path, index=False)
-    count_path = tmp_path / "counts.tsv"
-    pd.DataFrame(
-        {
-            "orthogroup_id": ["OG1", "OG2", "OG3"],
-            "A_a": [1, 1, 0],
-            "B_b": [0, 1, 1],
-            "C_c": [0, 0, 2],
-            "D_d": [0, 0, 3],
-        }
-    ).to_csv(count_path, sep="\t", index=False)
-
-    common = [
-        sys.executable,
-        str(_CALIBRATE_PATH),
-        "--genome-wide",
-        str(gw_path),
-        "--prep-npz",
-        str(prep_path),
-        "--calibration-backend",
-        "solver_permutation",
-        "--count-matrix",
-        str(count_path),
-        "--solver-null-scheme",
-        "phylo_matched",
-        "--solver-null-binning",
-        "hybrid",
-        "--solver-null-ogs",
-        "3",
-        "--solver-null-perms",
-        "2",
-        "--solver-null-min-pool",
-        "1",
-        "--solver-presence-bins",
-        "3",
-        "--solver-copy-bins",
-        "2",
-        "--solver-reps-per-bin",
-        "1",
-        "--rho-blend",
-        "1.0",
-        "--seed",
-        "9",
-    ]
+    prep_path, gw_path, count_path = _write_tiny_solver_calibration_inputs(tmp_path)
+    common = _tiny_solver_calibration_common_args(prep_path, gw_path, count_path)
     full_prefix = tmp_path / "full"
     proc = subprocess.run(
         [*common, "--out-prefix", str(full_prefix)],
@@ -1293,26 +1405,230 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr
 
-    full_df = (
-        pd.read_csv(tmp_path / "full_genome_wide_stats.csv")
-        .sort_values(["orthogroup_id", "test_mode"])
-        .reset_index(drop=True)
-    )
-    apply_df = (
-        pd.read_csv(tmp_path / "apply_genome_wide_stats.csv")
-        .sort_values(["orthogroup_id", "test_mode"])
-        .reset_index(drop=True)
-    )
-    for col in [
-        "p_val_calibrated",
-        "fdr",
-        "calibration_null_pool_size",
-    ]:
-        np.testing.assert_allclose(full_df[col], apply_df[col], equal_nan=True)
-    assert full_df["calibration_bin"].tolist() == apply_df["calibration_bin"].tolist()
+    full_df = _sorted_solver_results(tmp_path / "full_genome_wide_stats.csv")
+    apply_df = _sorted_solver_results(tmp_path / "apply_genome_wide_stats.csv")
+    _assert_solver_calibration_results_equal(full_df, apply_df)
     assert set(pd.read_csv(shard0)["task_index"]).isdisjoint(
         set(pd.read_csv(shard1)["task_index"])
     )
+
+    packed_dir = tmp_path / "packed_nulls"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "fit",
+            "--solver-null-n-chunks",
+            "2",
+            "--solver-null-chunk-indices",
+            "0-1",
+            "--solver-null-workers",
+            "2",
+            "--solver-null-output-dir",
+            str(packed_dir),
+            "--out-prefix",
+            str(tmp_path / "packed_fit"),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (packed_dir / "chunk0.parquet").exists()
+    assert (packed_dir / "chunk1.parquet").exists()
+    assert (packed_dir / "manifest.json").exists()
+    packed_meta = json.loads((packed_dir / "chunk0.parquet.json").read_text())
+    assert packed_meta["settings_hash"]
+    assert packed_meta["dedup_enabled"] is True
+
+    packed_apply_prefix = tmp_path / "packed_apply"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "apply",
+            "--solver-null-input",
+            str(packed_dir / "chunk*.parquet"),
+            "--out-prefix",
+            str(packed_apply_prefix),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    packed_apply_df = _sorted_solver_results(
+        tmp_path / "packed_apply_genome_wide_stats.csv"
+    )
+    _assert_solver_calibration_results_equal(full_df, packed_apply_df)
+
+    packed_single_dir = tmp_path / "packed_single_worker_nulls"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "fit",
+            "--solver-null-n-chunks",
+            "2",
+            "--solver-null-chunk-indices",
+            "0-1",
+            "--solver-null-workers",
+            "1",
+            "--solver-null-output-dir",
+            str(packed_single_dir),
+            "--out-prefix",
+            str(tmp_path / "packed_single_fit"),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    packed_single_apply_prefix = tmp_path / "packed_single_apply"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "apply",
+            "--solver-null-input",
+            str(packed_single_dir / "chunk*.parquet"),
+            "--out-prefix",
+            str(packed_single_apply_prefix),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    packed_single_apply_df = _sorted_solver_results(
+        tmp_path / "packed_single_apply_genome_wide_stats.csv"
+    )
+    _assert_solver_calibration_results_equal(full_df, packed_single_apply_df)
+
+    sequential_rows = pd.concat(
+        [pd.read_csv(shard0), pd.read_csv(shard1)], ignore_index=True
+    )
+    packed_rows = pd.concat(
+        [
+            pd.read_parquet(packed_dir / "chunk0.parquet"),
+            pd.read_parquet(packed_dir / "chunk1.parquet"),
+        ],
+        ignore_index=True,
+    )
+    packed_single_rows = pd.concat(
+        [
+            pd.read_parquet(packed_single_dir / "chunk0.parquet"),
+            pd.read_parquet(packed_single_dir / "chunk1.parquet"),
+        ],
+        ignore_index=True,
+    )
+    pd.testing.assert_frame_equal(
+        _sort_solver_null_rows(sequential_rows),
+        _sort_solver_null_rows(packed_rows),
+        check_dtype=False,
+    )
+    pd.testing.assert_frame_equal(
+        _sort_solver_null_rows(sequential_rows),
+        _sort_solver_null_rows(packed_single_rows),
+        check_dtype=False,
+    )
+
+
+def test_solver_null_packed_rerun_is_deterministic_and_resume_skips(
+    tmp_path: Path,
+):
+    prep_path, gw_path, count_path = _write_tiny_solver_calibration_inputs(tmp_path)
+    common = _tiny_solver_calibration_common_args(prep_path, gw_path, count_path)
+
+    def run_fit(output_dir: Path, out_prefix: Path, *, resume: bool = False):
+        command = [
+            *common,
+            "--solver-null-task",
+            "fit",
+            "--solver-null-n-chunks",
+            "2",
+            "--solver-null-chunk-indices",
+            "0-1",
+            "--solver-null-workers",
+            "1",
+            "--solver-null-output-dir",
+            str(output_dir),
+            "--out-prefix",
+            str(out_prefix),
+        ]
+        if resume:
+            command.append("--resume")
+        proc = subprocess.run(
+            command,
+            env=_SUBPROCESS_ENV,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc
+
+    dir_a = tmp_path / "det_a"
+    dir_b = tmp_path / "det_b"
+    run_fit(dir_a, tmp_path / "det_a_fit")
+    clean_manifest_a = json.loads((dir_a / "manifest.json").read_text())
+    before_hashes = {
+        name: _MODULE._file_sha256(dir_a / name)
+        for name in [
+            "chunk0.parquet",
+            "chunk0.parquet.json",
+            "chunk1.parquet",
+            "chunk1.parquet.json",
+        ]
+    }
+    resume_proc = run_fit(dir_a, tmp_path / "det_a_resume_fit", resume=True)
+    assert "resume: skipping completed solver-null chunk 0" in resume_proc.stdout
+    assert "resume: skipping completed solver-null chunk 1" in resume_proc.stdout
+    assert before_hashes == {
+        name: _MODULE._file_sha256(dir_a / name)
+        for name in [
+            "chunk0.parquet",
+            "chunk0.parquet.json",
+            "chunk1.parquet",
+            "chunk1.parquet.json",
+        ]
+    }
+    resume_manifest = json.loads((dir_a / "manifest.json").read_text())
+    assert resume_manifest["resume"] is True
+
+    run_fit(dir_b, tmp_path / "det_b_fit")
+
+    def normalized_manifest(output_dir: Path) -> dict:
+        payload = json.loads((output_dir / "manifest.json").read_text())
+        payload["outputs"] = [Path(path).name for path in payload["outputs"]]
+        return payload
+
+    clean_manifest_a["outputs"] = [
+        Path(path).name for path in clean_manifest_a["outputs"]
+    ]
+    assert clean_manifest_a == normalized_manifest(dir_b)
+    for chunk_name in ["chunk0.parquet", "chunk1.parquet"]:
+        meta_a = json.loads((dir_a / f"{chunk_name}.json").read_text())
+        meta_b = json.loads((dir_b / f"{chunk_name}.json").read_text())
+        assert meta_a["settings_hash"] == meta_b["settings_hash"]
+        assert meta_a["task_count_chunk"] == meta_b["task_count_chunk"]
+        assert meta_a["finite_z"] == meta_b["finite_z"]
+        assert meta_a["dedup_enabled"] == meta_b["dedup_enabled"]
+        assert meta_a["unique_signatures"] == meta_b["unique_signatures"]
+        assert meta_a["expanded_rows"] == meta_b["expanded_rows"]
+        assert meta_a["output_hash_sha256"] == meta_b["output_hash_sha256"]
+        assert _MODULE._file_sha256(dir_a / chunk_name) == _MODULE._file_sha256(
+            dir_b / chunk_name
+        )
+        pd.testing.assert_frame_equal(
+            _sort_solver_null_rows(pd.read_parquet(dir_a / chunk_name)),
+            _sort_solver_null_rows(pd.read_parquet(dir_b / chunk_name)),
+        )
 
 
 def test_cached_solver_design_reuses_identical_phenotype_design():
@@ -1365,6 +1681,41 @@ def test_solver_null_chunk_helpers_partition_tasks():
         _MODULE._solver_null_chunk_task_count(10, 3, 3)
 
 
+def test_solver_null_chunk_index_parser_and_packed_output_paths(tmp_path: Path):
+    assert _MODULE._parse_solver_null_chunk_indices("0,1,5-7,1") == [
+        0,
+        1,
+        5,
+        6,
+        7,
+    ]
+    for spec in ["", "1-", "-1", "3-2", "a", "0,,1"]:
+        with pytest.raises(ValueError, match="solver-null-chunk-indices"):
+            _MODULE._parse_solver_null_chunk_indices(spec)
+
+    args = Namespace(
+        solver_null_n_chunks=10,
+        solver_null_chunk_index=2,
+        solver_null_chunk_indices=None,
+        solver_null_output_dir=None,
+        solver_null_output=None,
+        out_prefix=str(tmp_path / "cal"),
+    )
+    assert _MODULE._resolve_solver_null_chunk_indices(args) == [2]
+    args.solver_null_chunk_indices = "0,3-4"
+    assert _MODULE._resolve_solver_null_chunk_indices(args) == [0, 3, 4]
+    args.solver_null_chunk_indices = "10"
+    with pytest.raises(ValueError, match="solver-null-chunk-index"):
+        _MODULE._resolve_solver_null_chunk_indices(args)
+
+    args.solver_null_output_dir = str(tmp_path / "chunks")
+    args.solver_null_output = None
+    assert (
+        _MODULE._solver_null_output_path(args, 5)
+        == tmp_path / "chunks" / "chunk5.parquet"
+    )
+
+
 def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
     args = Namespace(solver_null_output=None, out_prefix=str(tmp_path / "cal"))
     assert (
@@ -1411,6 +1762,228 @@ def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
     assert loaded_meta["settings_hash"] == "hash1"
     assert loaded_meta["task_count_total"] == 10
     assert loaded_meta["finite_by_mode"] == {"presence_absence": 1}
+
+
+def test_solver_null_atomic_write_does_not_publish_failed_partial(
+    tmp_path: Path, monkeypatch
+):
+    out_csv = tmp_path / "nulls.csv"
+    original_to_csv = pd.DataFrame.to_csv
+
+    def fail_to_csv(self, path, *args, **kwargs):
+        original_to_csv(self, path, *args, **kwargs)
+        raise RuntimeError("synthetic write failure")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", fail_to_csv)
+    with pytest.raises(RuntimeError, match="synthetic write failure"):
+        _MODULE._write_solver_null_rows(
+            [{"mode": "presence_absence", "bin_id": "global", "z": 1.0}],
+            out_csv,
+            atomic=True,
+        )
+
+    assert not out_csv.exists()
+    assert list(tmp_path.glob(".nulls.csv.*.tmp")) == []
+
+
+def test_solver_null_resume_validates_metadata_and_settings_hash(tmp_path: Path):
+    output = tmp_path / "chunk0.csv"
+    state = {"settings_hash": "hash1", "settings_payload": {"x": 1}}
+    rows = [
+        {
+            "mode": "presence_absence",
+            "bin_id": "global",
+            "orthogroup_id": "OG1",
+            "perm_index": 0,
+            "task_index": 0,
+            "z": 0.5,
+            "settings_hash": "hash1",
+            "signature_id": "sig1",
+            "signature_member_count": 1,
+        }
+    ]
+    _MODULE._write_solver_null_rows(rows, output, atomic=True)
+    metadata = _MODULE._solver_null_fit_metadata(
+        state=state,
+        total_task_count=1,
+        selected_task_count=1,
+        finite_z=1,
+        finite_by_mode=Counter({"presence_absence": 1}),
+        nonfinite_by_mode=Counter(),
+        error_by_mode=Counter(),
+        selected_by_mode=Counter({"presence_absence": 1}),
+        selected_by_bin=Counter({"presence_absence:global": 1}),
+        chunk_index=0,
+        n_chunks=1,
+        output_hash=_MODULE._file_sha256(output),
+    )
+    _MODULE._write_solver_null_fit_metadata(output, metadata, atomic=True)
+
+    assert _MODULE._validate_completed_solver_null_chunk(
+        output=output, state=state, n_chunks=1, chunk_index=0
+    )
+
+    meta_path = output.with_suffix(output.suffix + ".json")
+    meta_path.unlink()
+    assert not _MODULE._validate_completed_solver_null_chunk(
+        output=output, state=state, n_chunks=1, chunk_index=0
+    )
+
+    meta_path.write_text("{not-json")
+    with pytest.raises(ValueError, match="Invalid solver-null metadata JSON"):
+        _MODULE._validate_completed_solver_null_chunk(
+            output=output, state=state, n_chunks=1, chunk_index=0
+        )
+
+    metadata["settings_hash"] = "hash1"
+    metadata["output_hash_sha256"] = "wrong"
+    _MODULE._write_solver_null_fit_metadata(output, metadata, atomic=True)
+    with pytest.raises(ValueError, match="output hash mismatch"):
+        _MODULE._validate_completed_solver_null_chunk(
+            output=output, state=state, n_chunks=1, chunk_index=0
+        )
+
+    metadata["output_hash_sha256"] = None
+    _MODULE._write_solver_null_fit_metadata(output, metadata, atomic=True)
+    pd.DataFrame({"mode": ["presence_absence"], "settings_hash": ["hash1"]}).to_csv(
+        output, index=False
+    )
+    with pytest.raises(ValueError, match="required columns"):
+        _MODULE._validate_completed_solver_null_chunk(
+            output=output, state=state, n_chunks=1, chunk_index=0
+        )
+
+    _MODULE._write_solver_null_rows(rows, output, atomic=True)
+    metadata["settings_hash"] = "stale"
+    _MODULE._write_solver_null_fit_metadata(output, metadata, atomic=True)
+    with pytest.raises(ValueError, match="settings hash"):
+        _MODULE._validate_completed_solver_null_chunk(
+            output=output, state=state, n_chunks=1, chunk_index=0
+        )
+
+
+def test_solver_null_dedup_enabled_disabled_expanded_outputs_match(
+    tmp_path: Path, monkeypatch
+):
+    prep = {
+        "phenotype": np.array([1.0, 0.0, 1.0]),
+        "phylo_cov": np.eye(3),
+        "covariates": None,
+        "pc_covariates": None,
+        "busco": None,
+    }
+    common_args = dict(
+        resume=False,
+        ridge_lambda=0.25,
+        neff_threshold=15.0,
+        rho_blend=1.0,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    args = Namespace(**common_args, solver_null_dedup=True)
+    state = {
+        "settings_hash": "hash1",
+        "settings_payload": {"x": 1},
+        "resolved_binning": "global",
+        "selected_ogs": ["OG1", "OG2", "OG3"],
+        "predictor_map": {
+            "OG1": (np.array([1.0, 0.0, 1.0]), np.array([2.0, 0.0, 2.0])),
+            "OG2": (np.array([1.0, 0.0, 1.0]), np.array([2.0, 0.0, 2.0])),
+            "OG3": (
+                np.array([1.0, 0.0, 1.000001]),
+                np.array([2.0, 0.0, 2.000001]),
+            ),
+        },
+        "null_phenotypes": np.array([[1.0, 0.0, 1.0]]),
+        "null_response_permutation_indices": None,
+        "pad_length": 3,
+        "args": args,
+    }
+    calls = []
+
+    def fake_solve(_prep, _args, _state, response, family, _null_pheno):
+        calls.append((tuple(np.asarray(response, float)), family))
+        return float(np.sum(np.asarray(response, float))) + (
+            0.5 if family == "poisson" else 0.0
+        )
+
+    monkeypatch.setattr(_MODULE, "_solve_z_for_fit", fake_solve)
+    output = tmp_path / "dedup_enabled.csv"
+    _MODULE._write_solver_null_fit_chunk(
+        prep=prep,
+        args=args,
+        state=state,
+        total_task_count=6,
+        n_chunks=1,
+        chunk_index=0,
+        output=output,
+    )
+
+    out = pd.read_csv(output)
+    assert len(calls) == 4
+    assert len(out) == 6
+
+    dedup_meta = json.loads(output.with_suffix(output.suffix + ".json").read_text())
+    assert dedup_meta["dedup_enabled"] is True
+    assert dedup_meta["unique_signatures"] == 4
+    assert dedup_meta["expanded_rows"] == 6
+    assert dedup_meta["dedup_ratio"] == pytest.approx(4 / 6)
+
+    by_signature = out.groupby("signature_id").agg(
+        member_count=("signature_member_count", "first"),
+        n_rows=("orthogroup_id", "size"),
+        n_orthogroups=("orthogroup_id", "nunique"),
+    )
+    assert sorted(by_signature["member_count"].tolist()) == [1, 1, 2, 2]
+    assert sorted(by_signature["n_rows"].tolist()) == [1, 1, 2, 2]
+    assert sorted(by_signature["n_orthogroups"].tolist()) == [1, 1, 2, 2]
+
+    calls.clear()
+    no_dedup_args = Namespace(**common_args, solver_null_dedup=False)
+    no_dedup_output = tmp_path / "dedup_disabled.csv"
+    _MODULE._write_solver_null_fit_chunk(
+        prep=prep,
+        args=no_dedup_args,
+        state={**state, "args": no_dedup_args},
+        total_task_count=6,
+        n_chunks=1,
+        chunk_index=0,
+        output=no_dedup_output,
+    )
+    no_dedup_out = pd.read_csv(no_dedup_output)
+    assert len(calls) == 6
+    no_dedup_meta = json.loads(
+        no_dedup_output.with_suffix(no_dedup_output.suffix + ".json").read_text()
+    )
+    assert no_dedup_meta["dedup_enabled"] is False
+    assert no_dedup_meta["unique_signatures"] == 6
+    assert no_dedup_meta["expanded_rows"] == 6
+    pd.testing.assert_frame_equal(
+        _sort_solver_null_rows(
+            out.drop(columns=["signature_id", "signature_member_count"])
+        ),
+        _sort_solver_null_rows(
+            no_dedup_out.drop(columns=["signature_id", "signature_member_count"])
+        ),
+        check_dtype=False,
+    )
+
+    near_task = {
+        "mode": "presence_absence",
+        "bin_id": "global",
+        "response": np.array([1.0, 0.0, 1.000001]),
+        "family": "bernoulli",
+        "null_pheno": np.array([1.0, 0.0, 1.0]),
+    }
+    base_task = {
+        **near_task,
+        "response": np.array([1.0, 0.0, 1.0]),
+    }
+    assert _MODULE._solver_null_response_signature(
+        prep=prep, args=args, state=state, task=base_task
+    ) != _MODULE._solver_null_response_signature(
+        prep=prep, args=args, state=state, task=near_task
+    )
 
 
 def test_load_solver_null_pools_validates_shards(tmp_path: Path):

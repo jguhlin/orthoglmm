@@ -9,6 +9,7 @@ This documentation site is organized around the production DAG (prepare → solv
 
 ## Contents at a Glance
 - [Getting Started](getting-started.md)
+- [V1 Quickstart](v1-quickstart.md)
 - [Recommended Research Workflow](research-workflow.md)
 - [Mathematical Methods](mathematical-methods.md)
 - [Inputs & File Schemas](inputs.md)
@@ -18,6 +19,10 @@ This documentation site is organized around the production DAG (prepare → solv
 - [CLI Reference](cli-reference.md)
 - [Nulls & Calibration](nulls-and-calibration.md)
 - [Calibration QC Standards](calibration-qc-standards.md)
+- [Pfam Annotation Overlay](pfam.md)
+- [Similarity-Derived Meta-Families](meta-families.md)
+- [Comparator Positioning](comparator-positioning.md)
+- [Bacteria V1 Runbook](bacteria-v1-runbook.md)
 - [Release Validation Notes](release-validation.md)
 - [Publication Methods Notes](publication-methods.md)
 - [Results Viewer Design](results-viewer-design.md)

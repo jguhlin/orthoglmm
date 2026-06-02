@@ -50,6 +50,46 @@ python scripts/calibrate.py ... --solver-null-task apply \
 
 Use `.parquet` when PyArrow is available, or `.csv` for a dependency-light path. Each shard includes a settings hash; `apply` refuses shards generated under incompatible calibration settings.
 
+For local packed execution, prefer the scheduler-agnostic output-directory
+shape:
+
+```bash
+python scripts/calibrate.py ... --solver-null-task fit \
+  --solver-null-n-chunks 64 \
+  --solver-null-chunk-indices 0-63 \
+  --solver-null-workers 8 \
+  --solver-null-output-dir null_chunks \
+  --resume
+
+python scripts/calibrate.py ... --solver-null-task apply \
+  --solver-null-input 'null_chunks/chunk*.parquet' \
+  --out-prefix calibrated
+```
+
+This is the primitive that SLURM, Nextflow, Snakemake, or a local shell wrapper
+should call. Packed execution changes how null tasks are scheduled and stored;
+it does not change the null definition, representative-bin selection, empirical
+mid-p calculation, or final FDR calculation.
+
+Each completed chunk has a sidecar JSON file with the settings hash, chunk
+index/count, selected task count, finite row count, worker information, dedup
+diagnostics, and output hash. With `--resume`, chunks are skipped only when the
+output and metadata validate against the current settings.
+
+## Exact Deduplication
+
+Solver-null fit chunks deduplicate exact response-vector signatures before
+running the solver. The signature includes the response vector, finite species
+mask, mode, model family, calibration bin, trait hash, phylogenetic covariance
+hash, covariate and weight hashes, response transform, and solver settings that
+affect `z_beta`.
+
+Deduplication is an execution optimization only. Duplicate signatures are
+expanded back into the null shard output, so downstream apply mode sees the same
+row weighting it would have seen without deduplication. The null shards expose
+`signature_id` and `signature_member_count`; calibrated result rows expose
+`dedup_signature` and retain the standard empirical p/q behavior.
+
 ## Per-mode metadata
 The calibrator JSON now records every test mode independently:
 

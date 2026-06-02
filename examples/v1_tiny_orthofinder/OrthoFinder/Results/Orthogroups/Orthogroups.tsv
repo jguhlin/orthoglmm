@@ -1,0 +1,6 @@
+Orthogroup	SpA	SpB	SpC	SpD
+OG0001	SpA_g1, SpA_g2	-	SpC_g1, SpC_g2	-
+OG0002	SpA_g2	SpB_g1	-	-
+OG0003	-	SpB_g1	-	SpD_g1
+OG0004	SpA_g1	-	SpC_g1	SpD_g1
+OG0005	-	-	SpC_g2	-

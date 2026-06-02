@@ -14,7 +14,9 @@ import glob
 import importlib
 import importlib.util
 import json
+import platform
 import shutil
+import sys
 import tomllib
 import warnings
 from pathlib import Path
@@ -24,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from orthoglmm.statistics import mid_p_upper_array, uniform_ks, valid_p_mask
+from orthoglmm.provenance import git_state
 
 
 # ---------------------------------- doctor ----------------------------------
@@ -94,7 +97,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     else:
         print(_doctor_status("optional python module pyarrow", True))
 
-    for command in ("diamond", "mafft"):
+    for command in ("diamond", "mafft", "mmseqs", "mcl"):
         path = shutil.which(command)
         if path:
             print(_doctor_status(f"optional command {command}", True, path))
@@ -1847,9 +1850,336 @@ def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
         print(f"Wrote sequence triage {label} to {path}")
 
 
+def cmd_annotate_pfam(args: argparse.Namespace) -> None:
+    from orthoglmm.pfam_annotation import annotate_pfam_outputs
+
+    outputs = annotate_pfam_outputs(
+        results=args.results,
+        orthofinder=args.orthofinder,
+        pfam_domtblout=args.pfam_domtblout,
+        pfam_hmm_dat=args.pfam_hmm_dat,
+        out=args.out,
+        argv=sys.argv,
+    )
+    for key, value in outputs.items():
+        if isinstance(value, list):
+            for item in value:
+                print(f"Wrote Pfam {key}: {item}")
+        else:
+            print(f"Wrote Pfam {key}: {value}")
+
+
+def cmd_make_og_reps(args: argparse.Namespace) -> None:
+    from orthoglmm.meta_families import write_og_representatives
+
+    outputs = write_og_representatives(
+        orthofinder=args.orthofinder,
+        proteins=args.proteins,
+        out=args.out,
+        small_og_threshold=args.small_og_threshold,
+        large_representatives=args.large_representatives,
+        min_length=args.min_length,
+    )
+    print(f"Wrote OG representatives: {outputs['fasta']}")
+    print(f"Wrote representative metadata: {outputs['metadata']}")
+    print(f"Wrote missing protein report: {outputs['missing']}")
+
+
+def cmd_build_og_links(args: argparse.Namespace) -> None:
+    from orthoglmm.meta_families import run_mmseqs_build_links
+
+    if args.engine != "mmseqs2":
+        raise SystemExit(f"Unsupported OG-link engine: {args.engine}")
+    out = run_mmseqs_build_links(
+        og_reps=args.og_reps,
+        out=args.out,
+        mmseqs=args.mmseqs_bin,
+        evalue_max=args.evalue,
+        bitscore_min=args.bitscore,
+        query_coverage_min=args.query_coverage,
+        target_coverage_min=args.target_coverage,
+        tmp_dir=args.tmp_dir,
+    )
+    print(f"Wrote OG links: {out}")
+
+
+def cmd_cluster_og_links(args: argparse.Namespace) -> None:
+    from orthoglmm.meta_families import run_mcl_cluster_links
+
+    if args.engine != "mcl":
+        raise SystemExit(f"Unsupported OG-link clustering engine: {args.engine}")
+    out = run_mcl_cluster_links(
+        links=args.links,
+        out=args.out,
+        mcl=args.mcl_bin,
+        inflation=args.inflation,
+        include_singletons=args.include_singletons,
+        tmp_dir=args.tmp_dir,
+    )
+    print(f"Wrote OG meta-families: {out}")
+
+
+def cmd_make_meta_features(args: argparse.Namespace) -> None:
+    from orthoglmm.meta_families import make_meta_feature_matrices
+
+    outputs = make_meta_feature_matrices(
+        orthofinder=args.orthofinder,
+        meta_families=args.meta_families,
+        out=args.out,
+        pfam_feature_summary=args.pfam_feature_summary,
+    )
+    for key, value in outputs.items():
+        print(f"Wrote {key}: {value}")
+
+
+def _load_run_ridge_solver_module():
+    import importlib.util as importlib_util
+
+    name = "orthoglmm_run_ridge_solver_script"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    script_path = (
+        Path(__file__).resolve().parents[1] / "scripts" / "run_ridge_solver.py"
+    )
+    spec = importlib_util.spec_from_file_location(name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {script_path}")
+    module = importlib_util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _scan_feature_metadata_path(args: argparse.Namespace) -> str | None:
+    if args.feature_metadata:
+        return args.feature_metadata
+    if not args.feature_type:
+        return None
+    matrix = pd.read_csv(args.feature_matrix, sep=args.feature_matrix_sep, nrows=0)
+    feature_id_col = matrix.columns[0]
+    ids = pd.read_csv(
+        args.feature_matrix,
+        sep=args.feature_matrix_sep,
+        usecols=[feature_id_col],
+        dtype=str,
+    )
+    meta = pd.DataFrame(
+        {
+            "feature_id": ids[feature_id_col].astype(str),
+            "feature_type": str(args.feature_type),
+        }
+    )
+    path = Path(args.out_csv).with_suffix(".feature_metadata.tsv")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    meta.to_csv(path, sep="\t", index=False)
+    return str(path)
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    solver = _load_run_ridge_solver_module()
+    feature_metadata = _scan_feature_metadata_path(args)
+    argv = [
+        "--prep-npz",
+        args.prep_npz,
+        "--feature-matrix",
+        args.feature_matrix,
+        "--feature-matrix-sep",
+        args.feature_matrix_sep,
+        "--ridge-lambda",
+        str(args.ridge_lambda),
+        "--neff-threshold",
+        str(args.neff_threshold),
+        "--rho-blend",
+        str(args.rho_blend),
+        "--pad-length",
+        str(args.pad_length),
+        "--chunk-index",
+        str(args.chunk_index),
+        "--n-chunks",
+        str(args.n_chunks),
+        "--checkpoint-every",
+        str(args.checkpoint_every),
+        "--out-format",
+        args.out_format,
+        "--out-csv",
+        args.out_csv,
+        "--out-meta",
+        args.out_meta,
+    ]
+    if feature_metadata:
+        argv.extend(["--feature-metadata", feature_metadata])
+    if args.auto_rho:
+        argv.append("--auto-rho")
+    if args.resume:
+        argv.append("--resume")
+    if args.checkpoint_path:
+        argv.extend(["--checkpoint-path", args.checkpoint_path])
+    if args.dry_run:
+        print("Dry run: would run ridge solver")
+        print(" ".join(argv))
+        return
+    solver.main(solver.build_parser().parse_args(argv))
+
+
+def _orthoglmm_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("orthoglmm")
+    except Exception:
+        return "unknown"
+
+
+def cmd_version(args: argparse.Namespace) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    git = git_state(repo_root)
+    print(f"orthoglmm { _orthoglmm_version() }")
+    print(f"python {platform.python_version()}")
+    if git.get("head"):
+        dirty = " dirty" if git.get("dirty") else ""
+        print(f"git {git.get('head')}{dirty}")
+
+
+def cmd_make_tasks(args: argparse.Namespace) -> None:
+    from orthoglmm.task_manifest import write_solver_null_manifest
+
+    outputs = write_solver_null_manifest(
+        calibrate_args=args.calibrate_args,
+        task_output_dir=args.task_output_dir,
+    )
+    print(f"Wrote task manifest: {outputs['manifest']}")
+    print(f"Wrote task table: {outputs['task_table']}")
+
+
+def cmd_run_tasks(args: argparse.Namespace) -> None:
+    from orthoglmm.task_manifest import read_manifest, run_manifest_fit
+
+    manifest = read_manifest(args.task_manifest)
+    selected = args.chunk_indices or ",".join(str(i) for i in manifest["chunk_indices"])
+    if args.dry_run:
+        paths = run_manifest_fit(
+            manifest_path=args.task_manifest,
+            chunk_indices=args.chunk_indices,
+            workers=args.workers,
+            resume=args.resume,
+            dry_run=True,
+        )
+        print(
+            "Dry run: would run solver-null fit "
+            f"chunks={selected} workers={args.workers or manifest.get('solver_null_workers', 1)}"
+        )
+        for path in paths:
+            print(f"  output: {path}")
+        return
+    paths = run_manifest_fit(
+        manifest_path=args.task_manifest,
+        chunk_indices=args.chunk_indices,
+        workers=args.workers,
+        resume=args.resume,
+    )
+    for path in paths:
+        print(f"Wrote solver-null chunk: {path}")
+
+
+def cmd_merge_null(args: argparse.Namespace) -> None:
+    from orthoglmm.task_manifest import merge_manifest_nulls
+
+    out = merge_manifest_nulls(manifest_path=args.task_manifest, out=args.out)
+    print(f"Wrote merged nulls: {out}")
+
+
+def cmd_apply_null(args: argparse.Namespace) -> None:
+    from orthoglmm.task_manifest import (
+        args_from_manifest,
+        load_calibrate_module,
+        manifest_chunk_paths,
+        read_manifest,
+    )
+
+    manifest = read_manifest(args.task_manifest)
+    cal = load_calibrate_module()
+    cal_args = args_from_manifest(manifest)
+    cal_args.solver_null_task = "apply"
+    cal_args.solver_null_input = (
+        [args.null_input]
+        if args.null_input
+        else [str(path) for path in manifest_chunk_paths(manifest)]
+    )
+    if args.out_prefix:
+        cal_args.out_prefix = args.out_prefix
+    if args.dry_run:
+        print(
+            "Dry run: would apply solver-null shards "
+            f"inputs={cal_args.solver_null_input} out_prefix={cal_args.out_prefix}"
+        )
+        return
+    cal.main(cal_args)
+
+
+def _value_counts(series: pd.Series) -> dict[str, int]:
+    return {str(k): int(v) for k, v in series.fillna("NA").value_counts().items()}
+
+
+def cmd_summarize(args: argparse.Namespace) -> None:
+    df = pd.read_csv(args.results)
+    summary: dict[str, object] = {
+        "results": str(args.results),
+        "row_count": int(len(df)),
+        "columns": list(df.columns),
+    }
+    for col in ["test_mode", "calibration_status", "convergence_status"]:
+        if col in df.columns:
+            summary[f"{col}_counts"] = _value_counts(df[col])
+    for col in ["empirical_p", "empirical_q", "p_val_calibrated", "fdr"]:
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce")
+            summary[col] = {
+                "finite": int(np.isfinite(vals).sum()),
+                "min": float(np.nanmin(vals)) if np.isfinite(vals).any() else None,
+                "max": float(np.nanmax(vals)) if np.isfinite(vals).any() else None,
+            }
+    for col in ["calibration_null_pool_size", "n_null_replicates"]:
+        if col in df.columns:
+            vals = pd.to_numeric(df[col], errors="coerce")
+            summary[col] = {
+                "min": int(np.nanmin(vals)) if np.isfinite(vals).any() else None,
+                "max": int(np.nanmax(vals)) if np.isfinite(vals).any() else None,
+            }
+    hash_cols = [
+        col
+        for col in [
+            "settings_hash",
+            "task_manifest_hash",
+            "tree_hash",
+            "trait_hash",
+            "covariate_hash",
+            "feature_matrix_hash",
+        ]
+        if col in df.columns
+    ]
+    summary["hash_columns"] = {
+        col: sorted(str(x) for x in df[col].dropna().unique()) for col in hash_cols
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    print(f"Wrote summary: {out}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="orthoglmm.tools: consolidated utilities")
+    p.add_argument(
+        "--version",
+        action="version",
+        version=f"orthoglmm {_orthoglmm_version()}",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_version = sub.add_parser(
+        "version", help="Report OrthoGLMM version and git state."
+    )
+    p_version.set_defaults(func=cmd_version)
 
     p_doctor = sub.add_parser(
         "doctor", help="Check local environment and TOML/YAML/JSON run configs."
@@ -1889,6 +2219,155 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--metrics_csv", type=str, default=None)
     p_sum.add_argument("--markdown", action="store_true")
     p_sum.set_defaults(func=cmd_summarize_og)
+
+    p_pfam = sub.add_parser(
+        "annotate-pfam",
+        help="Append Pfam/HMMER domain summaries to OrthoGLMM result CSVs.",
+    )
+    p_pfam.add_argument(
+        "--results",
+        required=True,
+        help="Result CSV or directory of result CSVs with feature_id or orthogroup_id columns.",
+    )
+    p_pfam.add_argument(
+        "--orthofinder",
+        required=True,
+        help="OrthoFinder Results_* directory containing Orthogroups/HOG tables.",
+    )
+    p_pfam.add_argument(
+        "--pfam-domtblout",
+        required=True,
+        help="HMMER hmmscan --domtblout file, preferably generated with --cut_ga.",
+    )
+    p_pfam.add_argument(
+        "--pfam-hmm-dat",
+        required=True,
+        help="Pfam-A.hmm.dat metadata file for names/descriptions/accessions.",
+    )
+    p_pfam.add_argument("--out", required=True, help="Output directory.")
+    p_pfam.set_defaults(func=cmd_annotate_pfam)
+
+    p_reps = sub.add_parser(
+        "make-og-reps",
+        help="Select OrthoFinder OG representative proteins for meta-family links.",
+    )
+    p_reps.add_argument("--orthofinder", required=True)
+    p_reps.add_argument("--proteins", required=True)
+    p_reps.add_argument("--out", required=True)
+    p_reps.add_argument("--small-og-threshold", type=int, default=20)
+    p_reps.add_argument("--large-representatives", type=int, default=5)
+    p_reps.add_argument("--min-length", type=int, default=30)
+    p_reps.set_defaults(func=cmd_make_og_reps)
+
+    p_links = sub.add_parser(
+        "build-og-links",
+        help="Build similarity-derived OG-OG links from representative proteins.",
+    )
+    p_links.add_argument("--og-reps", required=True)
+    p_links.add_argument("--engine", choices=["mmseqs2"], default="mmseqs2")
+    p_links.add_argument("--out", required=True)
+    p_links.add_argument("--mmseqs-bin", default="mmseqs")
+    p_links.add_argument("--tmp-dir", default=None)
+    p_links.add_argument("--evalue", type=float, default=1e-5)
+    p_links.add_argument("--bitscore", type=float, default=50.0)
+    p_links.add_argument("--query-coverage", type=float, default=0.4)
+    p_links.add_argument("--target-coverage", type=float, default=0.4)
+    p_links.set_defaults(func=cmd_build_og_links)
+
+    p_cluster = sub.add_parser(
+        "cluster-og-links",
+        help="Cluster OG-OG similarity links into meta-families with MCL.",
+    )
+    p_cluster.add_argument("--links", required=True)
+    p_cluster.add_argument("--engine", choices=["mcl"], default="mcl")
+    p_cluster.add_argument("--out", required=True)
+    p_cluster.add_argument("--mcl-bin", default="mcl")
+    p_cluster.add_argument("--inflation", type=float, default=2.0)
+    p_cluster.add_argument("--include-singletons", action="store_true")
+    p_cluster.add_argument("--tmp-dir", default=None)
+    p_cluster.set_defaults(func=cmd_cluster_og_links)
+
+    p_meta = sub.add_parser(
+        "make-meta-features",
+        help="Build meta-family feature matrices from clustered OG links.",
+    )
+    p_meta.add_argument("--orthofinder", required=True)
+    p_meta.add_argument("--meta-families", required=True)
+    p_meta.add_argument("--out", required=True)
+    p_meta.add_argument("--pfam-feature-summary", default=None)
+    p_meta.set_defaults(func=cmd_make_meta_features)
+
+    p_scan = sub.add_parser(
+        "scan",
+        help="Run the deterministic solver on an existing feature matrix.",
+    )
+    p_scan.add_argument("--prep-npz", required=True)
+    p_scan.add_argument("--feature-matrix", required=True)
+    p_scan.add_argument("--feature-matrix-sep", default="\t")
+    p_scan.add_argument("--feature-metadata", default=None)
+    p_scan.add_argument("--feature-type", default=None)
+    p_scan.add_argument("--ridge-lambda", type=float, default=0.25)
+    p_scan.add_argument("--neff-threshold", type=float, default=15.0)
+    p_scan.add_argument("--rho-blend", type=float, default=0.0)
+    p_scan.add_argument("--auto-rho", action="store_true")
+    p_scan.add_argument("--pad-length", type=int, default=0)
+    p_scan.add_argument("--chunk-index", type=int, default=0)
+    p_scan.add_argument("--n-chunks", type=int, default=1)
+    p_scan.add_argument("--checkpoint-every", type=int, default=500)
+    p_scan.add_argument("--checkpoint-path", default=None)
+    p_scan.add_argument("--resume", action="store_true")
+    p_scan.add_argument(
+        "--out-format", choices=["csv", "parquet", "both"], default="csv"
+    )
+    p_scan.add_argument("--out-csv", required=True)
+    p_scan.add_argument("--out-meta", required=True)
+    p_scan.add_argument("--dry-run", action="store_true")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_make = sub.add_parser(
+        "make-tasks",
+        help="Create a solver-null calibration task manifest without running null fits.",
+    )
+    p_make.add_argument("--task-output-dir", required=True)
+    p_make.add_argument("calibrate_args", nargs=argparse.REMAINDER)
+    p_make.set_defaults(func=cmd_make_tasks)
+
+    p_run = sub.add_parser(
+        "run-tasks",
+        help="Run solver-null fit chunks described by a task manifest.",
+    )
+    p_run.add_argument("--task-manifest", required=True)
+    p_run.add_argument("--chunk-indices", default=None)
+    p_run.add_argument("--workers", type=int, default=None)
+    p_run.add_argument("--resume", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.set_defaults(func=cmd_run_tasks)
+
+    p_merge = sub.add_parser(
+        "merge-null",
+        help="Validate and merge solver-null chunks from a task manifest.",
+    )
+    p_merge.add_argument("--task-manifest", required=True)
+    p_merge.add_argument("--out", required=True)
+    p_merge.set_defaults(func=cmd_merge_null)
+
+    p_apply = sub.add_parser(
+        "apply-null",
+        help="Apply solver-null chunks from a task manifest to observed results.",
+    )
+    p_apply.add_argument("--task-manifest", required=True)
+    p_apply.add_argument("--out-prefix", default=None)
+    p_apply.add_argument("--null-input", default=None)
+    p_apply.add_argument("--dry-run", action="store_true")
+    p_apply.set_defaults(func=cmd_apply_null)
+
+    p_summary = sub.add_parser(
+        "summarize",
+        help="Summarize calibrated OrthoGLMM result tables and QC/provenance fields.",
+    )
+    p_summary.add_argument("--results", required=True)
+    p_summary.add_argument("--out", required=True)
+    p_summary.set_defaults(func=cmd_summarize)
 
     # Node calibrator from pooled node_canary_null
     p_node = sub.add_parser(
