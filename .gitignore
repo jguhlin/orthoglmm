@@ -258,6 +258,7 @@ nextflow_results/
 work/
 .nextflow*
 logs/
+dcgm-*.out
 trace_smoke.txt
 smoke_*/
 oct13_batch_*/

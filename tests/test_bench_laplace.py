@@ -55,17 +55,22 @@ def test_run_once_and_benchmark_use_solver_contract(
     assert calls[-1][0] == (4,)
     assert calls[-1][1] == (4,)
     assert calls[-1][2] == (4, 4)
-    assert calls[-1][3] == {
-        "family": "bernoulli",
-        "ridge_lambda": 0.1,
-        "rho_blend": 0.2,
-        "neff_threshold": 7.0,
-    }
+    kwargs = calls[-1][3]
+    assert kwargs["family"] == "bernoulli"
+    assert kwargs["ridge_lambda"] == 0.1
+    assert kwargs["rho_blend"] == 0.2
+    assert kwargs["neff_threshold"] == 7.0
+    assert kwargs["options"].pql_iterations == 3
+    assert kwargs["options"].maxiter == 1000
+    assert kwargs["options"].firth_policy == "always"
 
     stats = bench.benchmark(cfg)
     assert stats["n"] == 4
     assert stats["family"] == "bernoulli"
     assert stats["reps"] == 3
+    assert stats["pql_iterations"] == 3
+    assert stats["solver_maxiter"] == 1000
+    assert stats["firth_policy"] == "always"
     assert stats["per_run_sec"] >= 0.0
     assert stats["median_z"] == 4.0
     assert len(calls) == 5  # one direct run, one warmup, three benchmark reps

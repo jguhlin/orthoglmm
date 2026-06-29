@@ -30,13 +30,18 @@ class SolverOptions:
         1e-5  # minimal prior for RINT/gaussian copy-mode
     )
     use_firth: bool = True  # apply Firth bias correction to Bernoulli fixed effects
+    firth_policy: str = "always"  # always, auto, or never
     firth_max_iter: int = 25
     firth_tol: float = 1e-5
     firth_ridge_lambda: float = 1e-4
+    firth_padded_design: bool = True
+    pql_reuse_newton_hessian: bool = True
+    pql_outer_tol: float = 0.0
     use_rint_poisson: bool = True  # variance-stabilize copy-number responses
     max_pql_dim: int = (
         512  # dense Hessian guard: params are roughly n_species + fixed effects + sigma
     )
+    solver_backend: str = "auto"
 
 
 @dataclass

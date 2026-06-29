@@ -73,6 +73,17 @@ def _chunk_output_path(output_dir: Path, chunk_index: int) -> Path:
     return output_dir / "chunks" / f"chunk{int(chunk_index)}.parquet"
 
 
+def _read_result_table(module: ModuleType, path: str | Path) -> pd.DataFrame:
+    """Read a genome-wide result table through the calibrator's table reader."""
+
+    if hasattr(module, "_read_result_table"):
+        return module._read_result_table(path)
+    table_path = Path(path)
+    if table_path.suffix.lower() == ".parquet":
+        return pd.read_parquet(table_path)
+    return pd.read_csv(table_path)
+
+
 def write_solver_null_manifest(
     *,
     calibrate_args: Iterable[str],
@@ -92,7 +103,7 @@ def write_solver_null_manifest(
     args.solver_null_chunk_indices = None
     args.resume = False
 
-    df = module._ensure_test_mode_column(pd.read_csv(args.genome_wide))
+    df = module._ensure_test_mode_column(_read_result_table(module, args.genome_wide))
     prep = module._load_prep_bundle(args.prep_npz)
     module._apply_auto_rho(args, prep)
     module._validate_solver_permutation_args(args)
@@ -216,7 +227,7 @@ def run_manifest_fit(
     args.resume = bool(resume)
     if dry_run:
         return [Path(manifest["chunk_outputs"][str(int(idx))]) for idx in selected]
-    df = module._ensure_test_mode_column(pd.read_csv(args.genome_wide))
+    df = module._ensure_test_mode_column(_read_result_table(module, args.genome_wide))
     prep = module._load_prep_bundle(args.prep_npz)
     module._apply_auto_rho(args, prep)
     written = module._write_solver_null_fit(df, prep, args)
@@ -238,7 +249,7 @@ def merge_manifest_nulls(
     module = load_calibrate_module()
     manifest = read_manifest(manifest_path)
     args = args_from_manifest(manifest)
-    df = module._ensure_test_mode_column(pd.read_csv(args.genome_wide))
+    df = module._ensure_test_mode_column(_read_result_table(module, args.genome_wide))
     prep = module._load_prep_bundle(args.prep_npz)
     module._apply_auto_rho(args, prep)
     state = module._solver_state(

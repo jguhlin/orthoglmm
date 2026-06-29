@@ -18,9 +18,7 @@ import numpy as np
 import dendropy
 
 from orthoglmm.pipeline_io import (
-    load_count_matrix,
     load_prep_bundle,
-    matrix_to_predictors,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.solver_utils import assemble_design_matrix
@@ -180,11 +178,6 @@ def main(args: argparse.Namespace) -> None:
         with open(args.tree_list, "r") as f:
             tree_paths = [Path(line.strip()) for line in f if line.strip()]
     elif args.count_matrix:
-        # Count matrix mode: process all genes from the matrix
-        count_df, gene_ids, _ = load_count_matrix(
-            args.count_matrix, sep=args.count_matrix_sep
-        )
-        # In this mode, we need trees for each gene - for now, require tree glob/list
         raise NotImplementedError(
             "Count matrix mode not yet supported for elastic solver. "
             "Please provide --tree-glob or --tree-list."

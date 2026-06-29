@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 import types
@@ -316,6 +317,122 @@ def test_task_manifest_cli_wrappers_and_summary(tmp_path: Path, capsys) -> None:
         "ok": 1,
         "global_fallback": 1,
     }
+    results_parquet = tmp_path / "results.parquet"
+    pd.read_csv(results).to_parquet(results_parquet, index=False)
+    summary_parquet_path = tmp_path / "summary_parquet.json"
+    tools.main(
+        [
+            "summarize",
+            "--results",
+            str(results_parquet),
+            "--out",
+            str(summary_parquet_path),
+        ]
+    )
+    assert json.loads(summary_parquet_path.read_text())["row_count"] == 2
+
+
+def test_task_manifest_accepts_parquet_genome_wide(tmp_path: Path) -> None:
+    prep_path, gw_path, count_path, tree_path = _write_tiny_manifest_inputs(tmp_path)
+    parquet_gw = gw_path.with_suffix(".parquet")
+    pd.read_csv(gw_path).to_parquet(parquet_gw, index=False)
+    task_dir = tmp_path / "tasks_parquet_input"
+
+    tools.main(
+        [
+            "make-tasks",
+            "--task-output-dir",
+            str(task_dir),
+            "--",
+            *_tiny_manifest_calibrate_args(
+                prep_path, parquet_gw, count_path, tree_path
+            ),
+        ]
+    )
+
+    manifest = json.loads((task_dir / "manifest.json").read_text())
+    assert manifest["calibrate_args"]["genome_wide"] == str(parquet_gw)
+    assert pd.read_parquet(task_dir / "tasks.parquet")["chunk_index"].nunique() == 2
+
+    manifest_path = task_dir / "manifest.json"
+    tools.main(["run-tasks", "--task-manifest", str(manifest_path), "--workers", "1"])
+    merged = tmp_path / "merged_parquet_input.parquet"
+    tools.main(
+        ["merge-null", "--task-manifest", str(manifest_path), "--out", str(merged)]
+    )
+    assert merged.exists()
+
+
+def test_predict_null_depth_from_csv_and_manual_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    results = tmp_path / "calibrated.csv"
+    pd.DataFrame(
+        {
+            "test_mode": ["presence_absence", "presence_absence", "copy_number"],
+            "calibration_bin": ["presence_bin_0", "presence_bin_0", "global"],
+            "empirical_p": [0.005, 0.10, 0.20],
+            "empirical_q": [0.486, 0.80, 0.50],
+            "calibration_null_pool_size": [200, 200, 1000],
+        }
+    ).to_csv(results, index=False)
+    out = tmp_path / "depth.parquet"
+
+    tools.main(
+        [
+            "predict-null-depth",
+            "--results",
+            str(results),
+            "--target-q",
+            "0.05",
+            "0.01",
+            "--reps-per-bin",
+            "10",
+            "--out",
+            str(out),
+        ]
+    )
+
+    depth = pd.read_parquet(out)
+    presence = depth[
+        (depth["test_mode"] == "presence_absence")
+        & (depth["calibration_bin"] == "presence_bin_0")
+        & (depth["target_q_floor"] == 0.01)
+    ].iloc[0]
+    expected_required = int(np.ceil(0.486 * 201.0 / 0.01 - 1.0))
+    expected_recommended = int(np.ceil(expected_required * 1.05))
+    assert int(presence["required_null_pool_size"]) == expected_required
+    assert int(presence["required_perms_at_reps_per_bin"]) == int(
+        np.ceil(expected_required / 10)
+    )
+    assert presence["safety_margin"] == 0.05
+    assert int(presence["recommended_null_pool_size"]) == expected_recommended
+    assert int(presence["recommended_perms_at_reps_per_bin"]) == int(
+        np.ceil(expected_recommended / 10)
+    )
+    assert not bool(presence["current_meets_target"])
+    assert int(presence["additional_null_pool_size"]) == expected_required - 200
+    assert (
+        int(presence["recommended_additional_null_pool_size"])
+        == expected_recommended - 200
+    )
+    assert presence["projected_q_floor_at_required"] <= 0.01
+    assert "Wrote null-depth projection" in capsys.readouterr().out
+
+    tools.main(
+        [
+            "predict-null-depth",
+            "--current-q-floor",
+            "0.486",
+            "--current-null-pool-size",
+            "200",
+            "--target-q",
+            "0.01",
+        ]
+    )
+    manual = pd.read_csv(io.StringIO(capsys.readouterr().out))
+    assert int(manual.loc[0, "required_null_pool_size"]) == expected_required
+    assert int(manual.loc[0, "recommended_null_pool_size"]) == expected_recommended
 
 
 def test_task_manifest_auto_rho_hash_matches_apply(
@@ -973,6 +1090,11 @@ def _node_scan_args(**overrides):
         "neff_threshold": 20.0,
         "rho_blend": 0.75,
         "pad_length": 128,
+        "node_solver_backend": "auto",
+        "node_use_firth": True,
+        "node_pql_iterations": 3,
+        "node_solver_maxiter": 1000,
+        "node_max_pql_dim": 512,
         "seed": 123,
         "run_stepwise": True,
         "stepwise_alpha": 0.01,
@@ -1007,6 +1129,8 @@ def test_node_scan_config_validation_and_routing(
     config = tools._node_scan_config_from_args(args)
     assert config.min_clade_size == 3
     assert config.node_screen_backend == "jax-ridge"
+    assert config.node_solver_backend == "auto"
+    assert config.node_use_firth is True
     assert config.run_stepwise is True
 
     tools._validate_node_scan_args(args)
@@ -1104,6 +1228,11 @@ run_stepwise = false
 workers = 3
 worker_threads = 1
 node_screen_topk = 12
+node_solver_backend = "ridge"
+node_use_firth = false
+node_pql_iterations = 2
+node_solver_maxiter = 200
+node_max_pql_dim = 128
 """,
         encoding="utf-8",
     )
@@ -1120,6 +1249,11 @@ node_screen_topk = 12
             workers=None,
             worker_threads=None,
             node_screen_topk=None,
+            node_solver_backend=None,
+            node_use_firth=None,
+            node_pql_iterations=None,
+            node_solver_maxiter=None,
+            node_max_pql_dim=None,
         )
     )
     assert calls[-1][0] == "fit-nulls"
@@ -1128,6 +1262,11 @@ node_screen_topk = 12
     assert calls[-1][1]["out_prefix"].endswith("node_out/node_null_0")
     assert calls[-1][1]["workers"] == 3
     assert calls[-1][1]["config"].node_screen_topk == 12
+    assert calls[-1][1]["config"].node_solver_backend == "ridge"
+    assert calls[-1][1]["config"].node_use_firth is False
+    assert calls[-1][1]["config"].node_pql_iterations == 2
+    assert calls[-1][1]["config"].node_solver_maxiter == 200
+    assert calls[-1][1]["config"].node_max_pql_dim == 128
     assert calls[-1][1]["config"].run_stepwise is False
 
     calls.clear()
@@ -1145,6 +1284,11 @@ node_screen_topk = 12
             workers=None,
             worker_threads=None,
             node_screen_topk=None,
+            node_solver_backend=None,
+            node_use_firth=None,
+            node_pql_iterations=None,
+            node_solver_maxiter=None,
+            node_max_pql_dim=None,
         )
     )
     assert calls == []

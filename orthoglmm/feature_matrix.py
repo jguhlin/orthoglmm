@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -27,6 +27,16 @@ class FeatureMatrixBundle:
     counts: pd.DataFrame
     metadata: pd.DataFrame
     species_list: list[str]
+
+
+@dataclass(frozen=True)
+class FeatureMatrixRow:
+    """One species-aligned feature matrix row plus normalized metadata."""
+
+    feature_id: str
+    counts: np.ndarray
+    metadata: dict
+    row_index: int
 
 
 def _normalise_feature_metadata(
@@ -123,6 +133,142 @@ def load_feature_bundle(
         meta_df = pd.read_csv(metadata_path, sep="\t", engine="python")
     meta = _normalise_feature_metadata(feature_ids, meta_df)
     return feature_ids, counts, meta.set_index("feature_id").to_dict("index")
+
+
+def count_feature_matrix_rows(matrix_path: str | Path) -> int:
+    """Count feature rows in a matrix file without materializing the table."""
+
+    with open(matrix_path, "r", encoding="utf-8") as fh:
+        try:
+            next(fh)
+        except StopIteration:
+            return 0
+        return sum(1 for _line in fh)
+
+
+def feature_chunk_bounds(
+    n_features: int, chunk_index: int, n_chunks: int
+) -> tuple[int, int]:
+    """Return contiguous chunk bounds matching ``slice_family_chunk`` semantics."""
+
+    n_features = int(n_features)
+    n_chunks = int(n_chunks)
+    chunk_index = int(chunk_index)
+    if n_chunks <= 1:
+        return 0, n_features
+    chunk_size = (n_features + n_chunks - 1) // n_chunks
+    start = chunk_index * chunk_size
+    end = min(start + chunk_size, n_features)
+    return start, end
+
+
+def _metadata_subset_by_id(
+    metadata_path: str | Path | None,
+    feature_ids: Iterable[str],
+    *,
+    chunksize: int,
+) -> dict[str, dict]:
+    ids = [str(x) for x in feature_ids]
+    if not ids:
+        return {}
+    if metadata_path is None:
+        meta = _normalise_feature_metadata(ids, None)
+        return meta.set_index("feature_id").to_dict("index")
+
+    wanted = set(ids)
+    chunksize = max(1, int(chunksize))
+    pieces: list[pd.DataFrame] = []
+    for chunk in pd.read_csv(
+        metadata_path, sep="\t", engine="python", chunksize=chunksize
+    ):
+        if "feature_id" not in chunk.columns:
+            first = chunk.columns[0]
+            chunk = chunk.rename(columns={first: "feature_id"})
+        mask = chunk["feature_id"].astype(str).isin(wanted)
+        if mask.any():
+            pieces.append(chunk.loc[mask].copy())
+    meta_df = pd.concat(pieces, ignore_index=True) if pieces else None
+    meta = _normalise_feature_metadata(ids, meta_df)
+    return meta.set_index("feature_id").to_dict("index")
+
+
+def load_feature_metadata_subset(
+    metadata_path: str | Path | None,
+    feature_ids: Iterable[str],
+    *,
+    chunksize: int = 20000,
+) -> dict[str, dict]:
+    """Load normalized metadata for a requested feature-id subset."""
+
+    return _metadata_subset_by_id(metadata_path, feature_ids, chunksize=chunksize)
+
+
+def iter_feature_matrix_rows(
+    matrix_path: str | Path,
+    species_list: list[str],
+    *,
+    metadata_path: str | Path | None = None,
+    sep: str | None = "\t",
+    chunksize: int = 20000,
+    row_start: int = 0,
+    row_end: int | None = None,
+    feature_ids: Iterable[str] | None = None,
+) -> Iterator[FeatureMatrixRow]:
+    """Yield species-aligned feature rows without loading the whole matrix.
+
+    Missing species columns are zero-filled identically to eager loading.
+    Metadata is normalized for the selected rows only.
+    """
+
+    chunksize = max(1, int(chunksize))
+    row_start = max(0, int(row_start))
+    wanted_ids = None if feature_ids is None else {str(x) for x in feature_ids}
+    chunk_start = 0
+    for chunk in pd.read_csv(
+        matrix_path, sep=sep, engine="python", chunksize=chunksize
+    ):
+        chunk_len = int(len(chunk))
+        chunk_stop = chunk_start + chunk_len
+        if row_end is not None and chunk_start >= int(row_end):
+            break
+        if chunk_stop <= row_start:
+            chunk_start = chunk_stop
+            continue
+
+        local_start = max(0, row_start - chunk_start)
+        local_end = (
+            chunk_len if row_end is None else min(chunk_len, int(row_end) - chunk_start)
+        )
+        sub = chunk.iloc[local_start:local_end].copy()
+        if sub.empty:
+            chunk_start = chunk_stop
+            continue
+        first_col = sub.columns[0]
+        sub_ids = sub[first_col].astype(str)
+        if wanted_ids is not None:
+            sub = sub.loc[sub_ids.isin(wanted_ids)].copy()
+            if sub.empty:
+                chunk_start = chunk_stop
+                continue
+
+        feature_id_list, counts = align_count_matrix_dataframe(sub, species_list)
+        if not np.isfinite(counts).all():
+            raise ValueError("feature matrix contains NaN or infinite values")
+        if np.any(counts < 0):
+            raise ValueError("feature matrix contains negative values")
+        metadata = _metadata_subset_by_id(
+            metadata_path, feature_id_list, chunksize=chunksize
+        )
+        for absolute_index, feature_id, row in zip(
+            sub.index.to_numpy(dtype=int), feature_id_list, counts
+        ):
+            yield FeatureMatrixRow(
+                feature_id=str(feature_id),
+                counts=np.asarray(row, float),
+                metadata=metadata.get(str(feature_id), {}),
+                row_index=chunk_start + int(absolute_index - chunk.index[0]),
+            )
+        chunk_start = chunk_stop
 
 
 def mode_specs_for_feature(

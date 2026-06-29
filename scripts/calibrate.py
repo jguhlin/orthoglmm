@@ -23,6 +23,7 @@ import jax
 from orthoglmm.statistics import (
     CHI2_MEDIAN_1DF as _CHI2_MEDIAN_1DF,
     bh_fdr as _bh_fdr,
+    bh_fdr_testable_neutral,
     lambda_gc_from_p,
     lambda_gc_from_z as _lambda_gc_from_z,
     lambda_tail_from_chi2,
@@ -47,14 +48,18 @@ from orthoglmm.pipeline_io import (
     load_prep_bundle as _pipeline_load_prep_bundle,
     matrix_to_predictors,
 )
+from orthoglmm.matrix_store import MatrixStore
 from orthoglmm.feature_matrix import (
     is_presence_mode,
+    iter_feature_matrix_rows,
     load_feature_bundle,
     mode_specs_for_feature,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
+from orthoglmm.solver_screen import solve_reverse_score, solve_reverse_score_batch
+from orthoglmm.solver_types import SolverOptions
 from orthoglmm.solver_utils import assemble_design_matrix, find_optimal_rho
 
 
@@ -62,9 +67,46 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     return _bh_fdr(pvals)
 
 
+def _result_testable_mask(df: pd.DataFrame) -> pd.Series:
+    if "testable" not in df.columns:
+        z_score = _safe_numeric_series(df, "z_score")
+        if "wald_p" in df.columns or "p_value" in df.columns:
+            p_value = (
+                _safe_numeric_series(df, "wald_p")
+                if "wald_p" in df.columns
+                else _safe_numeric_series(df, "p_value")
+            )
+            return pd.Series(
+                np.isfinite(z_score) & np.isfinite(p_value), index=df.index
+            )
+        return pd.Series(np.isfinite(z_score), index=df.index)
+    values = df["testable"]
+    if pd.api.types.is_bool_dtype(values):
+        return values.fillna(False).astype(bool)
+    if pd.api.types.is_numeric_dtype(values):
+        numeric = pd.to_numeric(values, errors="coerce")
+        return (numeric.fillna(0) != 0).astype(bool)
+    normalized = values.astype(str).str.strip().str.lower()
+    return normalized.isin({"1", "true", "t", "yes", "y"})
+
+
+def _mark_not_testable_calibration(
+    out_df: pd.DataFrame, sub: pd.DataFrame
+) -> tuple[pd.DataFrame, int]:
+    mask = _result_testable_mask(sub)
+    not_testable = sub.index[~mask.to_numpy()]
+    if len(not_testable):
+        out_df.loc[not_testable, "p_val_calibrated"] = 1.0
+        out_df.loc[not_testable, "calibration_bin"] = "not_testable"
+        out_df.loc[not_testable, "calibration_null_pool_size"] = 0
+    return sub.loc[mask], int(len(not_testable))
+
+
 def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
     """Rank calibrated hits with deterministic tie-breaking at empirical floors."""
     ranked = df.copy()
+    if "testable" in ranked.columns:
+        ranked = ranked.loc[_result_testable_mask(ranked)].copy()
     ranked["_rank_p_calibrated"] = pd.to_numeric(
         ranked["p_val_calibrated"], errors="coerce"
     )
@@ -252,8 +294,22 @@ def _load_prep_bundle(prep_path: str) -> dict:
     return _pipeline_load_prep_bundle(prep_path)
 
 
-def _use_pc_fallback(prep: dict, neff_threshold: float) -> bool:
+def _use_pc_fallback(
+    prep: dict,
+    neff_threshold: float,
+    *,
+    solver_backend: str = "auto",
+    max_pql_dim: int = 512,
+) -> bool:
     pcs = prep.get("pc_covariates", None)
+    if pcs is None or getattr(pcs, "size", 0) <= 0:
+        return False
+    if str(solver_backend) in {"pc_ridge", "pc_score", "reverse_score"}:
+        return True
+    if str(solver_backend) == "auto" and int(max_pql_dim) > 0:
+        n = len(prep.get("phenotype", []))
+        if n + 3 + int(getattr(pcs, "shape", [0, 0])[1]) > int(max_pql_dim):
+            return True
     return bool(
         pcs is not None
         and getattr(pcs, "size", 0) > 0
@@ -474,6 +530,222 @@ def _build_solver_bin_metadata(
     return mode_meta, bin_payload
 
 
+def _feature_matrix_paths_for_args(
+    args: argparse.Namespace,
+) -> tuple[str | None, str | None]:
+    feature_matrix = getattr(args, "feature_matrix", None)
+    feature_metadata = getattr(args, "feature_metadata", None)
+    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
+        with open(args.solver_meta) as fh:
+            meta = json.load(fh)
+        feature_matrix = feature_matrix or meta.get("feature_matrix")
+        feature_metadata = feature_metadata or meta.get("feature_metadata")
+    return feature_matrix, feature_metadata
+
+
+def _stream_feature_solver_metadata(
+    args: argparse.Namespace,
+    species_list: list[str],
+    candidate_ids: set[str],
+    *,
+    presence_bins: int,
+    copy_bins: int,
+) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
+    """Summarize feature predictors for null representative selection."""
+
+    feature_matrix, feature_metadata = _feature_matrix_paths_for_args(args)
+    if not feature_matrix:
+        raise ValueError("No feature matrix is available for streaming metadata")
+
+    mode_meta: dict[str, dict[str, dict]] = {}
+    count_stats: dict[str, dict[str, list[float]]] = {}
+    global_meta: list[dict[str, object]] = []
+    seen_global: set[str] = set()
+    metadata_by_id: dict[str, dict] = {}
+    if getattr(args, "matrix_cache", None):
+        store = MatrixStore(
+            matrix_path=None,
+            cache_path=getattr(args, "matrix_cache", None),
+            species_list=species_list,
+            metadata_path=feature_metadata,
+            sep=getattr(args, "feature_matrix_sep", "\t"),
+            chunksize=getattr(args, "matrix_read_batch_size", 20000),
+            default_feature_type=getattr(args, "feature_type", "orthogroup"),
+        )
+        feature_iter = store.iter_rows(row_ids=candidate_ids)
+    else:
+        feature_iter = iter_feature_matrix_rows(
+            feature_matrix,
+            species_list,
+            metadata_path=feature_metadata,
+            sep=getattr(args, "feature_matrix_sep", "\t"),
+            chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
+            feature_ids=candidate_ids,
+        )
+
+    for feature in feature_iter:
+        feature_id = getattr(feature, "feature_id", None)
+        if feature_id is None:
+            feature_id = feature.row_id
+        og_id = str(feature_id)
+        metadata = feature.metadata
+        counts = np.asarray(feature.counts, float)
+        metadata_by_id[og_id] = metadata
+        feature_type = str(metadata.get("feature_type", "orthogroup"))
+        for mode_name, response, _family in mode_specs_for_feature(
+            counts, feature_type
+        ):
+            values = np.asarray(response, dtype=float)
+            n = max(int(values.size), 1)
+            if og_id not in seen_global:
+                first_present = int(np.sum(values > 0))
+                if first_present > 0:
+                    global_meta.append(
+                        {
+                            "og_id": og_id,
+                            "n_present": first_present,
+                            "prevalence": float(first_present / n),
+                        }
+                    )
+                seen_global.add(og_id)
+            mode_meta.setdefault(mode_name, {})
+            if is_presence_mode(mode_name):
+                n_present = int(np.sum(values > 0))
+                prevalence = float(n_present / n)
+                mode_meta[mode_name][og_id] = {
+                    "bin": _presence_bin_id(prevalence, presence_bins),
+                    "prevalence": prevalence,
+                    "n_present": n_present,
+                    "valid_representative": bool(0 < n_present < n),
+                }
+            else:
+                mean_count = float(np.nanmean(values)) if values.size else float("nan")
+                zero_fraction = (
+                    float(np.mean(values <= 0)) if values.size else float("nan")
+                )
+                count_stats.setdefault(mode_name, {"means": [], "zeros": []})
+                count_stats[mode_name]["means"].append(mean_count)
+                count_stats[mode_name]["zeros"].append(zero_fraction)
+                mode_meta[mode_name][og_id] = {
+                    "mean_count": mean_count,
+                    "zero_fraction": zero_fraction,
+                    "valid_representative": bool(
+                        np.isfinite(mean_count) and np.nanvar(values) > 0
+                    ),
+                }
+
+    args._feature_metadata_by_id = metadata_by_id
+    bin_payload: dict[str, object] = {}
+    for mode_name, entries in mode_meta.items():
+        if is_presence_mode(mode_name):
+            bin_payload[mode_name] = {
+                "type": "fixed_prevalence",
+                "n_bins": max(1, int(presence_bins)),
+                "edges": np.linspace(0.0, 1.0, max(1, int(presence_bins)) + 1).tolist(),
+            }
+            continue
+        stats = count_stats.get(mode_name, {"means": [], "zeros": []})
+        mean_edges = _quantile_edges(stats["means"], copy_bins)
+        zero_edges = _quantile_edges(stats["zeros"], copy_bins)
+        for meta in entries.values():
+            mean_bin = _edge_bin(float(meta["mean_count"]), mean_edges)
+            zero_bin = _edge_bin(float(meta["zero_fraction"]), zero_edges)
+            meta["bin"] = f"m{mean_bin:02d}_z{zero_bin:02d}"
+        bin_payload[mode_name] = {
+            "type": "quantile_mean_count_x_zero_fraction",
+            "n_bins": max(1, int(copy_bins)),
+            "mean_count_edges": mean_edges,
+            "zero_fraction_edges": zero_edges,
+        }
+    return mode_meta, bin_payload, global_meta
+
+
+def _stream_count_solver_metadata(
+    args: argparse.Namespace,
+    species_list: list[str],
+    candidate_ids: set[str],
+    *,
+    presence_bins: int,
+    copy_bins: int,
+) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
+    """Summarize count-matrix predictors without materializing the matrix."""
+
+    store = MatrixStore(
+        matrix_path=getattr(args, "count_matrix", None),
+        cache_path=getattr(args, "matrix_cache", None),
+        species_list=species_list,
+        sep=getattr(args, "count_matrix_sep", None),
+        chunksize=getattr(args, "matrix_read_batch_size", 20000),
+        default_feature_type="orthogroup",
+    )
+    predictor_map: dict[str, object] = {}
+    for row in store.iter_rows(row_ids=candidate_ids):
+        predictor_map[str(row.row_id)] = tuple(
+            np.asarray(x, float) for x in matrix_to_predictors(row.counts)
+        )
+    return _build_solver_bin_metadata(
+        predictor_map,
+        candidate_ids,
+        presence_bins=presence_bins,
+        copy_bins=copy_bins,
+        args=args,
+    ) + (
+        [
+            {
+                "og_id": og_id,
+                "n_present": int(np.sum(pred[0] > 0)),
+                "prevalence": float(np.mean(pred[0] > 0)),
+            }
+            for og_id, pred in predictor_map.items()
+            if int(np.sum(pred[0] > 0)) > 0
+        ],
+    )
+
+
+def _select_solver_null_orthogroups_from_meta(
+    meta: list[dict[str, object]],
+    n_select: int,
+    seed: int,
+) -> list[str]:
+    if not meta:
+        raise ValueError(
+            "No overlapping orthogroups available for solver-permutation calibration"
+        )
+    if n_select <= 0 or n_select >= len(meta):
+        return sorted(str(m["og_id"]) for m in meta)
+
+    rng = np.random.default_rng(seed)
+    p_vals = np.array([float(m["prevalence"]) for m in meta], dtype=float)
+    n_vals = np.array([float(m["n_present"]) for m in meta], dtype=float)
+    p_edges = np.quantile(p_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
+    n_edges = np.quantile(n_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
+
+    def _bin(value: float, edges: np.ndarray) -> int:
+        for i in range(len(edges) - 1):
+            if value <= edges[i + 1] or i == len(edges) - 2:
+                return i
+        return len(edges) - 2
+
+    bins: dict[tuple[int, int], list[str]] = {}
+    for item in meta:
+        key = (
+            _bin(float(item["prevalence"]), p_edges),
+            _bin(float(item["n_present"]), n_edges),
+        )
+        bins.setdefault(key, []).append(str(item["og_id"]))
+
+    non_empty = [k for k, v in bins.items() if v]
+    base = n_select // len(non_empty)
+    rem = n_select % len(non_empty)
+    selected: list[str] = []
+    for idx, key in enumerate(sorted(non_empty)):
+        pool = bins[key][:]
+        rng.shuffle(pool)
+        quota = base + (1 if idx < rem else 0)
+        selected.extend(pool[: min(len(pool), quota)])
+    return sorted(set(selected))
+
+
 def _attach_solver_raw_p_metadata(
     mode_meta: dict[str, dict[str, dict]],
     df: pd.DataFrame,
@@ -585,6 +857,8 @@ def _cached_solver_design(
     neff_threshold: float,
     bridge_scale: float,
     bridge_r2_disable: float,
+    solver_backend: str = "auto",
+    max_pql_dim: int = 512,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Cache null-phenotype design matrices and bridge weights.
 
@@ -596,7 +870,22 @@ def _cached_solver_design(
     """
 
     phenotype_arr = np.asarray(phenotype, dtype=np.float64).reshape(-1)
-    use_pc = _use_pc_fallback(prep, neff_threshold)
+    scalable_backend = str(solver_backend) in {
+        "pc_ridge",
+        "ridge",
+        "pc_score",
+        "reverse_score",
+    } or (
+        str(solver_backend) == "auto"
+        and int(max_pql_dim) > 0
+        and phenotype_arr.shape[0] + 3 > int(max_pql_dim)
+    )
+    use_pc = _use_pc_fallback(
+        prep,
+        neff_threshold,
+        solver_backend=solver_backend,
+        max_pql_dim=max_pql_dim,
+    )
     pcs = prep.get("pc_covariates", None)
     base_covs = prep.get("covariates")
     busco = prep.get("busco")
@@ -612,6 +901,8 @@ def _cached_solver_design(
         round(float(neff_threshold), 12),
         round(float(bridge_scale), 12),
         round(float(bridge_r2_disable), 12),
+        str(solver_backend),
+        int(max_pql_dim),
     )
     cached = _SOLVER_DESIGN_CACHE.get(key)
     if cached is not None:
@@ -627,7 +918,7 @@ def _cached_solver_design(
         extra_covariates=extra_covs,
     )
     weights = None
-    if not use_pc:
+    if not use_pc and not scalable_backend:
         weights = compute_bridge_weights(
             phenotype_arr,
             np.asarray(phylo_cov, float),
@@ -652,6 +943,13 @@ def _solver_result_for_mode(
     pad_length: int,
     bridge_scale: float,
     bridge_r2_disable: float,
+    solver_backend: str = "auto",
+    max_pql_dim: int = 512,
+    pql_iterations: int = 3,
+    solver_maxiter: int = 1000,
+    firth_policy: str = "always",
+    firth_max_iter: int = 25,
+    firth_tol: float = 1e-5,
 ) -> dict:
     x_pheno, covs, weights = _cached_solver_design(
         prep=prep,
@@ -659,7 +957,19 @@ def _solver_result_for_mode(
         neff_threshold=neff_threshold,
         bridge_scale=bridge_scale,
         bridge_r2_disable=bridge_r2_disable,
+        solver_backend=solver_backend,
+        max_pql_dim=max_pql_dim,
     )
+
+    if str(solver_backend) in {"reverse_score", "pc_score"}:
+        return solve_reverse_score(
+            x_pheno,
+            np.asarray(response, float),
+            covariates=covs,
+            sample_weight=weights,
+            ridge_lambda=ridge_lambda,
+            feature_family=family,
+        )
 
     return solve_glmm_robust(
         x_pheno,
@@ -672,11 +982,25 @@ def _solver_result_for_mode(
         neff_threshold=neff_threshold,
         rho_blend=rho_blend,
         pad_to_n=pad_length,
+        solver_backend=solver_backend,
+        options=SolverOptions(
+            ridge_lambda=ridge_lambda,
+            max_pql_dim=int(max_pql_dim),
+            solver_backend=str(solver_backend),
+            pql_iterations=int(pql_iterations),
+            maxiter=int(solver_maxiter),
+            firth_policy=str(firth_policy),
+            use_firth=str(firth_policy).lower() != "never",
+            firth_max_iter=int(firth_max_iter),
+            firth_tol=float(firth_tol),
+        ),
     )
 
 
 def _load_predictor_map(
-    args: argparse.Namespace, species_list: list[str]
+    args: argparse.Namespace,
+    species_list: list[str],
+    feature_id_subset: set[str] | list[str] | None = None,
 ) -> dict[str, object]:
     predictors: dict[str, object] = {}
     feature_matrix = getattr(args, "feature_matrix", None)
@@ -687,6 +1011,41 @@ def _load_predictor_map(
         feature_matrix = feature_matrix or meta.get("feature_matrix")
         feature_metadata = feature_metadata or meta.get("feature_metadata")
     if feature_matrix:
+        requested = (
+            None if feature_id_subset is None else {str(x) for x in feature_id_subset}
+        )
+        if getattr(args, "matrix_cache", None):
+            store = MatrixStore(
+                matrix_path=None,
+                cache_path=getattr(args, "matrix_cache", None),
+                species_list=species_list,
+                metadata_path=feature_metadata,
+                sep=getattr(args, "feature_matrix_sep", "\t"),
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type=getattr(args, "feature_type", "orthogroup"),
+            )
+            metadata = {}
+            for row in store.iter_rows(row_ids=requested):
+                predictors[str(row.row_id)] = np.asarray(row.counts, float)
+                metadata[str(row.row_id)] = row.metadata
+            args._feature_metadata_by_id = metadata
+            return predictors
+
+        if requested is not None:
+            metadata: dict[str, dict] = {}
+            for feature in iter_feature_matrix_rows(
+                feature_matrix,
+                species_list,
+                metadata_path=feature_metadata,
+                sep=getattr(args, "feature_matrix_sep", "\t"),
+                chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
+                feature_ids=requested,
+            ):
+                predictors[str(feature.feature_id)] = np.asarray(feature.counts, float)
+                metadata[str(feature.feature_id)] = feature.metadata
+            args._feature_metadata_by_id = metadata
+            return predictors
+
         feature_ids, counts, metadata = load_feature_bundle(
             feature_matrix,
             species_list,
@@ -699,6 +1058,27 @@ def _load_predictor_map(
         return predictors
 
     if getattr(args, "count_matrix", None):
+        requested = (
+            None if feature_id_subset is None else {str(x) for x in feature_id_subset}
+        )
+        if requested is not None or getattr(args, "matrix_cache", None):
+            store = MatrixStore(
+                matrix_path=(
+                    args.count_matrix
+                    if not getattr(args, "matrix_cache", None)
+                    else None
+                ),
+                cache_path=getattr(args, "matrix_cache", None),
+                species_list=species_list,
+                sep=args.count_matrix_sep,
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type="orthogroup",
+            )
+            for row in store.iter_rows(row_ids=requested):
+                predictors[str(row.row_id)] = tuple(
+                    np.asarray(x, float) for x in matrix_to_predictors(row.counts)
+                )
+            return predictors
         family_ids, counts = load_count_matrix(
             args.count_matrix, species_list, sep=args.count_matrix_sep
         )
@@ -762,6 +1142,99 @@ def _mode_responses_for_predictor(
             np.asarray(predictor, float), feature_type
         )
     }
+
+
+def _iter_predictor_batches(
+    args: argparse.Namespace,
+    species_list: list[str],
+    feature_ids: set[str],
+    *,
+    batch_size: int,
+):
+    """Yield predictor batches without forcing large matrices fully into memory."""
+
+    feature_matrix, feature_metadata = _feature_matrix_paths_for_args(args)
+    requested = {str(x) for x in feature_ids}
+    batch: list[tuple[str, object]] = []
+
+    def _emit(item: tuple[str, object]):
+        batch.append(item)
+        if len(batch) >= max(1, int(batch_size)):
+            out = batch[:]
+            batch.clear()
+            return out
+        return None
+
+    if feature_matrix:
+        if getattr(args, "matrix_cache", None):
+            store = MatrixStore(
+                matrix_path=None,
+                cache_path=getattr(args, "matrix_cache", None),
+                species_list=species_list,
+                metadata_path=feature_metadata,
+                sep=getattr(args, "feature_matrix_sep", "\t"),
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type=getattr(args, "feature_type", "orthogroup"),
+            )
+            metadata = {}
+            for row in store.iter_rows(row_ids=requested):
+                row_id = str(row.row_id)
+                metadata[row_id] = row.metadata
+                emitted = _emit((row_id, np.asarray(row.counts, float)))
+                if emitted is not None:
+                    args._feature_metadata_by_id = metadata
+                    yield emitted
+            args._feature_metadata_by_id = metadata
+        else:
+            metadata = {}
+            for feature in iter_feature_matrix_rows(
+                feature_matrix,
+                species_list,
+                metadata_path=feature_metadata,
+                sep=getattr(args, "feature_matrix_sep", "\t"),
+                chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
+                feature_ids=requested,
+            ):
+                row_id = str(feature.feature_id)
+                metadata[row_id] = feature.metadata
+                emitted = _emit((row_id, np.asarray(feature.counts, float)))
+                if emitted is not None:
+                    args._feature_metadata_by_id = metadata
+                    yield emitted
+            args._feature_metadata_by_id = metadata
+    elif getattr(args, "count_matrix", None) or getattr(args, "matrix_cache", None):
+        store = MatrixStore(
+            matrix_path=(
+                getattr(args, "count_matrix", None)
+                if not getattr(args, "matrix_cache", None)
+                else None
+            ),
+            cache_path=getattr(args, "matrix_cache", None),
+            species_list=species_list,
+            sep=getattr(args, "count_matrix_sep", None),
+            chunksize=getattr(args, "matrix_read_batch_size", 20000),
+            default_feature_type="orthogroup",
+        )
+        for row in store.iter_rows(row_ids=requested):
+            emitted = _emit(
+                (
+                    str(row.row_id),
+                    tuple(
+                        np.asarray(x, float) for x in matrix_to_predictors(row.counts)
+                    ),
+                )
+            )
+            if emitted is not None:
+                yield emitted
+    else:
+        predictor_map = _load_predictor_map(args, species_list, requested)
+        for item in predictor_map.items():
+            emitted = _emit(item)
+            if emitted is not None:
+                yield emitted
+
+    if batch:
+        yield batch
 
 
 def _select_solver_null_orthogroups(
@@ -869,6 +1342,392 @@ def _calibrate_mode_from_pooled_null(
         "z": z_grid.tolist(),
         "p": p_grid.tolist(),
     }
+
+
+PVAL_ADD_COLUMNS = [
+    "pval_adds_version",
+    "score_beta",
+    "score_se",
+    "score_z",
+    "score_p_asymptotic",
+    "score_status",
+    "score_p_empirical",
+    "score_q_empirical",
+    "score_null_pool_size",
+    "score_empirical_status",
+    "score_p_spa",
+    "score_spa_status",
+    "score_spa_iterations",
+    "p_tail_extrapolated",
+    "tail_fit_status",
+    "tail_fit_n_exceedances",
+    "tail_fit_threshold_abs_z",
+    "rank_abs_z",
+    "rank_score_p_asymptotic",
+    "rank_score_p_spa",
+    "rank_score_p_empirical",
+    "rank_tail_extrapolated",
+    "rank_empirical_then_abs_z",
+]
+
+
+def _empty_pval_add_columns(out: pd.DataFrame) -> pd.DataFrame:
+    out["pval_adds_version"] = "v1"
+    for col in [
+        "score_beta",
+        "score_se",
+        "score_z",
+        "score_p_asymptotic",
+        "score_p_empirical",
+        "score_q_empirical",
+        "score_null_pool_size",
+        "score_p_spa",
+        "score_spa_iterations",
+        "p_tail_extrapolated",
+        "tail_fit_n_exceedances",
+        "tail_fit_threshold_abs_z",
+    ]:
+        out[col] = np.nan
+    out["score_status"] = "not_computed"
+    out["score_empirical_status"] = "not_computed"
+    out["score_spa_status"] = "not_computed"
+    out["tail_fit_status"] = "not_computed"
+    return out
+
+
+def _add_observed_score_fields(
+    out: pd.DataFrame,
+    *,
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict,
+) -> pd.DataFrame:
+    species_list = prep.get("species_list")
+    if not species_list or "orthogroup_id" not in out.columns:
+        out["score_status"] = "feature_source_missing"
+        return out
+    feature_matrix, _feature_metadata = _feature_matrix_paths_for_args(args)
+    has_feature_source = bool(
+        feature_matrix
+        or getattr(args, "count_matrix", None)
+        or getattr(args, "matrix_cache", None)
+        or getattr(args, "gene_tree_list", None)
+        or getattr(args, "gene_tree_glob", None)
+    )
+    if not has_feature_source:
+        out["score_status"] = "feature_source_missing"
+        return out
+
+    wanted_pairs = {
+        (str(row.orthogroup_id), str(row.test_mode))
+        for row in out[["orthogroup_id", "test_mode"]].itertuples(index=False)
+    }
+    wanted_ids = {og_id for og_id, _mode in wanted_pairs}
+    observed: dict[tuple[str, str], dict[str, object]] = {}
+    x_pheno, covs, weights = _cached_solver_design(
+        prep=prep,
+        phenotype=np.asarray(prep["phenotype"], float),
+        neff_threshold=args.neff_threshold,
+        bridge_scale=args.bridge_scale,
+        bridge_r2_disable=args.bridge_r2_disable,
+        solver_backend="reverse_score",
+        max_pql_dim=getattr(args, "max_pql_dim", 512),
+    )
+
+    batch_size = max(1, int(getattr(args, "pval_adds_batch_size", 20000)))
+    for predictor_batch in _iter_predictor_batches(
+        args, species_list, wanted_ids, batch_size=batch_size
+    ):
+        by_mode: dict[str, list[tuple[str, np.ndarray, str]]] = {}
+        for og_id, predictor in predictor_batch:
+            for mode_name, (response, family) in _mode_responses_for_predictor(
+                og_id, predictor, args
+            ).items():
+                if (og_id, mode_name) in wanted_pairs:
+                    by_mode.setdefault(mode_name, []).append(
+                        (og_id, np.asarray(response, float), family)
+                    )
+        for mode_name, rows in by_mode.items():
+            features = np.vstack([row[1] for row in rows])
+            families = [row[2] for row in rows]
+            try:
+                results = solve_reverse_score_batch(
+                    x_pheno,
+                    features,
+                    covariates=covs,
+                    sample_weight=weights,
+                    ridge_lambda=args.ridge_lambda,
+                    trait_family="auto",
+                    feature_families=families,
+                )
+            except Exception as exc:
+                for og_id, _response, _family in rows:
+                    observed[(og_id, mode_name)] = {
+                        "score_status": f"error:{type(exc).__name__}"
+                    }
+                continue
+            for (og_id, _response, _family), res in zip(rows, results):
+                z_val = float(res.get("z_beta", np.nan))
+                observed[(og_id, mode_name)] = {
+                    "score_beta": res.get("beta", np.nan),
+                    "score_se": res.get("se_beta", np.nan),
+                    "score_z": z_val,
+                    "score_p_asymptotic": res.get("p_value", np.nan),
+                    "score_p_spa": res.get("score_p_spa", np.nan),
+                    "score_spa_status": res.get("score_spa_status", "not_computed"),
+                    "score_spa_iterations": res.get("score_spa_iterations", 0),
+                    "score_status": (
+                        "ok"
+                        if bool(res.get("success")) and np.isfinite(z_val)
+                        else str(res.get("solver_condition", "failed"))
+                    ),
+                }
+
+    keys = list(zip(out["orthogroup_id"].astype(str), out["test_mode"].astype(str)))
+    for col in [
+        "score_beta",
+        "score_se",
+        "score_z",
+        "score_p_asymptotic",
+        "score_p_spa",
+        "score_spa_iterations",
+    ]:
+        out[col] = [observed.get(key, {}).get(col, np.nan) for key in keys]
+    out["score_status"] = [
+        observed.get(key, {}).get("score_status", "feature_missing") for key in keys
+    ]
+    out["score_spa_status"] = [
+        observed.get(key, {}).get("score_spa_status", "feature_missing") for key in keys
+    ]
+    return out
+
+
+def _load_solver_null_pools_for_column(
+    paths: list[Path],
+    expected_hash: str | set[str] | list[str],
+    *,
+    column: str,
+) -> dict[str, dict[str, list[float]]] | None:
+    pools: dict[str, dict[str, list[float]]] = {
+        "presence_absence": {},
+        "copy_number": {},
+    }
+    found = False
+    for path in paths:
+        sub = _read_solver_null_shard(path)
+        _validate_solver_null_shard(sub, path, expected_hash)
+        if column not in sub.columns:
+            continue
+        found = True
+        for row in sub.itertuples(index=False):
+            mode = str(getattr(row, "mode"))
+            bin_id = str(getattr(row, "bin_id"))
+            value = float(getattr(row, column))
+            if np.isfinite(value):
+                pools.setdefault(mode, {}).setdefault(bin_id, []).append(value)
+    return pools if found else None
+
+
+def _pool_for_calibration_row(
+    pools: dict[str, dict[str, list[float]]] | None,
+    mode_name: str,
+    calibration_bin: object,
+) -> np.ndarray:
+    if pools is None:
+        return np.asarray([], dtype=float)
+    mode_pools = pools.get(str(mode_name), {})
+    label = "" if pd.isna(calibration_bin) else str(calibration_bin)
+    if label == "global":
+        return np.asarray(mode_pools.get("global", []), dtype=float)
+    if "global_fallback" in label or label.endswith(":global"):
+        return _flatten_mode_null_pool(pools, str(mode_name))
+    prefix = f"{mode_name}:"
+    if label.startswith(prefix):
+        bin_id = label[len(prefix) :].split(":", 1)[0]
+        return np.asarray(mode_pools.get(bin_id, []), dtype=float)
+    if label in mode_pools:
+        return np.asarray(mode_pools.get(label, []), dtype=float)
+    return _flatten_mode_null_pool(pools, str(mode_name))
+
+
+def _apply_score_empirical_fields(
+    out: pd.DataFrame,
+    *,
+    score_pools: dict[str, dict[str, list[float]]] | None,
+) -> pd.DataFrame:
+    if score_pools is None:
+        out["score_empirical_status"] = "null_score_missing"
+        return out
+    p_emp = np.full(len(out), np.nan, dtype=float)
+    pool_sizes = np.zeros(len(out), dtype=float)
+    statuses = np.full(len(out), "null_score_missing", dtype=object)
+    for pos, row in enumerate(out.itertuples(index=False)):
+        obs = float(getattr(row, "score_z", np.nan))
+        mode_name = str(getattr(row, "test_mode"))
+        cal_bin = getattr(row, "calibration_bin", "")
+        pool = _pool_for_calibration_row(score_pools, mode_name, cal_bin)
+        pool = pool[np.isfinite(pool)]
+        pool_sizes[pos] = float(pool.size)
+        if not np.isfinite(obs):
+            statuses[pos] = "score_missing"
+        elif pool.size == 0:
+            statuses[pos] = "null_score_missing"
+        else:
+            p_emp[pos] = _mid_p_from_abs(obs, pool)
+            statuses[pos] = "ok"
+    out["score_p_empirical"] = p_emp
+    out["score_null_pool_size"] = pool_sizes
+    out["score_empirical_status"] = statuses
+    q_emp = np.full(len(out), np.nan, dtype=float)
+    ok = statuses == "ok"
+    if np.any(ok):
+        q_emp[ok] = bh_fdr(p_emp[ok])
+    out["score_q_empirical"] = q_emp
+    return out
+
+
+def _tail_extrapolated_p(
+    abs_obs: float, null_pool: np.ndarray
+) -> tuple[float, str, int, float]:
+    pool = np.abs(np.asarray(null_pool, dtype=float))
+    pool = pool[np.isfinite(pool)]
+    if pool.size < 1000:
+        return np.nan, "insufficient_null_pool", 0, np.nan
+    threshold = float(np.quantile(pool, 0.95))
+    exceed = pool[pool > threshold] - threshold
+    if exceed.size < 100:
+        return np.nan, "insufficient_tail_exceedances", int(exceed.size), threshold
+    if not np.isfinite(abs_obs):
+        return np.nan, "observed_stat_missing", int(exceed.size), threshold
+    if abs_obs <= threshold:
+        return np.nan, "below_tail_threshold", int(exceed.size), threshold
+    try:
+        from scipy.stats import genpareto
+
+        shape, loc, scale = genpareto.fit(exceed, floc=0.0)
+        if not np.isfinite(scale) or scale <= 0:
+            return np.nan, "tail_fit_failed", int(exceed.size), threshold
+        tail_fraction = exceed.size / pool.size
+        tail_p = tail_fraction * genpareto.sf(
+            abs_obs - threshold, shape, loc=loc, scale=scale
+        )
+        tail_p = float(min(max(tail_p, np.nextafter(0.0, 1.0)), 1.0))
+        return tail_p, "ok_gpd_95pct", int(exceed.size), threshold
+    except Exception:
+        return np.nan, "tail_fit_failed", int(exceed.size), threshold
+
+
+def _apply_tail_fields(
+    out: pd.DataFrame,
+    *,
+    z_pools: dict[str, dict[str, list[float]]] | None,
+) -> pd.DataFrame:
+    p_tail = np.full(len(out), np.nan, dtype=float)
+    statuses = np.full(len(out), "null_pool_missing", dtype=object)
+    n_exceed = np.full(len(out), np.nan, dtype=float)
+    thresholds = np.full(len(out), np.nan, dtype=float)
+    model_cache: dict[
+        tuple[str, str],
+        tuple[str, int, float, tuple[float, float, float] | None, float],
+    ] = {}
+    for pos, row in enumerate(out.itertuples(index=False)):
+        mode_name = str(getattr(row, "test_mode"))
+        cal_bin = getattr(row, "calibration_bin", "")
+        obs = abs(float(getattr(row, "z_score", np.nan)))
+        label = "" if pd.isna(cal_bin) else str(cal_bin)
+        key = (mode_name, label)
+        if key not in model_cache:
+            pool = _pool_for_calibration_row(z_pools, mode_name, cal_bin)
+            abs_pool = np.abs(np.asarray(pool, dtype=float))
+            abs_pool = abs_pool[np.isfinite(abs_pool)]
+            if abs_pool.size < 1000:
+                model_cache[key] = ("insufficient_null_pool", 0, np.nan, None, np.nan)
+            else:
+                threshold = float(np.quantile(abs_pool, 0.95))
+                exceed = abs_pool[abs_pool > threshold] - threshold
+                if exceed.size < 100:
+                    model_cache[key] = (
+                        "insufficient_tail_exceedances",
+                        int(exceed.size),
+                        threshold,
+                        None,
+                        np.nan,
+                    )
+                else:
+                    try:
+                        from scipy.stats import genpareto
+
+                        shape, loc, scale = genpareto.fit(exceed, floc=0.0)
+                        if not np.isfinite(scale) or scale <= 0:
+                            model_cache[key] = (
+                                "tail_fit_failed",
+                                int(exceed.size),
+                                threshold,
+                                None,
+                                np.nan,
+                            )
+                        else:
+                            model_cache[key] = (
+                                "ok_gpd_95pct",
+                                int(exceed.size),
+                                threshold,
+                                (float(shape), float(loc), float(scale)),
+                                float(exceed.size / abs_pool.size),
+                            )
+                    except Exception:
+                        model_cache[key] = (
+                            "tail_fit_failed",
+                            int(exceed.size),
+                            threshold,
+                            None,
+                            np.nan,
+                        )
+        status, n_tail, threshold, params, tail_fraction = model_cache[key]
+        p_val = np.nan
+        if status == "ok_gpd_95pct":
+            if not np.isfinite(obs):
+                status = "observed_stat_missing"
+            elif obs <= threshold:
+                status = "below_tail_threshold"
+            else:
+                from scipy.stats import genpareto
+
+                shape, loc, scale = params or (np.nan, np.nan, np.nan)
+                p_val = tail_fraction * genpareto.sf(
+                    obs - threshold, shape, loc=loc, scale=scale
+                )
+                p_val = float(min(max(p_val, np.nextafter(0.0, 1.0)), 1.0))
+        p_tail[pos] = p_val
+        statuses[pos] = status
+        n_exceed[pos] = float(n_tail) if n_tail else np.nan
+        thresholds[pos] = threshold
+    out["p_tail_extrapolated"] = p_tail
+    out["tail_fit_status"] = statuses
+    out["tail_fit_n_exceedances"] = n_exceed
+    out["tail_fit_threshold_abs_z"] = thresholds
+    return out
+
+
+def _add_pval_fields(
+    df: pd.DataFrame,
+    *,
+    prep: dict,
+    args: argparse.Namespace,
+    state: dict | None = None,
+    z_pools: dict[str, dict[str, list[float]]] | None = None,
+    score_pools: dict[str, dict[str, list[float]]] | None = None,
+) -> pd.DataFrame:
+    out = _empty_pval_add_columns(df.copy())
+    if state is None:
+        state = {
+            "pad_length": (
+                args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
+            )
+        }
+    out = _add_observed_score_fields(out, prep=prep, args=args, state=state)
+    out = _apply_score_empirical_fields(out, score_pools=score_pools)
+    out = _apply_tail_fields(out, z_pools=z_pools)
+    return out
 
 
 def _expand_paths(patterns: list[str]) -> list[Path]:
@@ -999,12 +1858,20 @@ def _solver_settings_payload(
         "solver_copy_bins": args.solver_copy_bins,
         "solver_reps_per_bin": args.solver_reps_per_bin,
         "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
+        "add_pval_fields": bool(getattr(args, "add_pval_fields", False)),
         "clade_blocks": _clade_blocks_payload(clade_blocks),
         "clade_blocks_target": args.clade_blocks,
         "seed": args.seed,
         "rho_blend": args.rho_blend,
         "ridge_lambda": args.ridge_lambda,
         "neff_threshold": args.neff_threshold,
+        "solver_backend": getattr(args, "solver_backend", "auto"),
+        "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
+        "pql_iterations": int(getattr(args, "pql_iterations", 3)),
+        "solver_maxiter": int(getattr(args, "solver_maxiter", 1000)),
+        "firth_policy": str(getattr(args, "firth_policy", "always")),
+        "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
+        "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
         "pad_length": state["pad_length"],
         "bridge_scale": args.bridge_scale,
         "bridge_r2_disable": args.bridge_r2_disable,
@@ -1025,11 +1892,24 @@ def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[
     refitting already-compatible null z-scores.
     """
 
+    import copy as _copy
+
     hashes = {str(state["settings_hash"])}
+    if bool(getattr(args, "add_pval_fields", False)):
+        legacy_args = _copy.copy(args)
+        legacy_args.add_pval_fields = False
+        legacy_payload = _solver_settings_payload(
+            args=legacy_args,
+            state=state,
+            predictor_map=state["predictor_map"],
+            clade_blocks=state.get("clade_blocks"),
+            resolved_scheme=str(state["resolved_scheme"]),
+            resolved_binning=str(state["resolved_binning"]),
+        )
+        hashes.add(str(hash_jsonable(legacy_payload)))
+
     if state.get("resolved_binning") != "hybrid":
         return hashes
-
-    import copy as _copy
 
     matched_args = _copy.copy(args)
     matched_args.solver_null_binning = "matched"
@@ -1044,6 +1924,18 @@ def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[
         resolved_binning="matched",
     )
     hashes.add(str(hash_jsonable(matched_payload)))
+    if bool(getattr(args, "add_pval_fields", False)):
+        legacy_matched_args = _copy.copy(matched_args)
+        legacy_matched_args.add_pval_fields = False
+        legacy_matched_payload = _solver_settings_payload(
+            args=legacy_matched_args,
+            state=matched_state,
+            predictor_map=state["predictor_map"],
+            clade_blocks=state.get("clade_blocks"),
+            resolved_scheme=str(state["resolved_scheme"]),
+            resolved_binning="matched",
+        )
+        hashes.add(str(hash_jsonable(legacy_matched_payload)))
     return hashes
 
 
@@ -1114,15 +2006,16 @@ def _add_calibration_diagnostics(
     lambda90_raw_map: dict[str, float] = {}
     lambda90_cal_map: dict[str, float] = {}
     for mode_name, sub in out.groupby("test_mode"):
-        raw_stats = uniform_ks(sub["p_value_raw"])
-        cal_stats = uniform_ks(sub["p_value_calibrated"])
+        testable_sub = sub.loc[_result_testable_mask(sub)]
+        raw_stats = uniform_ks(testable_sub["p_value_raw"])
+        cal_stats = uniform_ks(testable_sub["p_value_calibrated"])
         if "z_score" in sub.columns:
             lambda90_raw = lambda_gc_tail90_from_chi2(
-                sub["z_score"].to_numpy(dtype=float) ** 2
+                testable_sub["z_score"].to_numpy(dtype=float) ** 2
             )
         else:
-            lambda90_raw = lambda_gc_tail90_from_p(sub["p_value_raw"])
-        lambda90_cal = lambda_gc_tail90_from_p(sub["p_value_calibrated"])
+            lambda90_raw = lambda_gc_tail90_from_p(testable_sub["p_value_raw"])
+        lambda90_cal = lambda_gc_tail90_from_p(testable_sub["p_value_calibrated"])
 
         ks_raw_map[mode_name] = raw_stats
         ks_cal_map[mode_name] = cal_stats
@@ -1131,6 +2024,7 @@ def _add_calibration_diagnostics(
 
         payload = mode_payload.get(mode_name)
         if payload is not None:
+            payload["not_testable_rows"] = int(len(sub) - len(testable_sub))
             payload["ks_d_raw"] = raw_stats["ks_d"]
             payload["ks_p_raw"] = raw_stats["ks_p"]
             payload["ks_n_raw"] = raw_stats["ks_n"]
@@ -1247,6 +2141,8 @@ def _calibration_result_provenance_fields(
         "solver_representative_min_raw_p": getattr(
             args, "solver_representative_min_raw_p", None
         ),
+        "add_pval_fields": bool(getattr(args, "add_pval_fields", False)),
+        "pval_adds_batch_size": getattr(args, "pval_adds_batch_size", None),
         "ridge_lambda": getattr(args, "ridge_lambda", None),
         "neff_threshold": getattr(args, "neff_threshold", None),
         "pad_length": getattr(args, "pad_length", None),
@@ -1282,10 +2178,12 @@ def _calibration_status_series(args: argparse.Namespace, df: pd.DataFrame) -> pd
         if "calibration_bin" in df.columns
         else pd.Series("", index=df.index)
     )
+    testable = _result_testable_mask(df)
     status = pd.Series("ok", index=df.index)
     status.loc[bins.str.contains("global_fallback", na=False)] = "global_fallback"
     status.loc[bins.str.contains("unavailable", na=False)] = "unavailable"
-    status.loc[(pool <= 0) | ~np.isfinite(p_cal)] = "failed"
+    status.loc[testable & ((pool <= 0) | ~np.isfinite(p_cal))] = "failed"
+    status.loc[~testable] = "not_testable"
     return status
 
 
@@ -1386,6 +2284,92 @@ def _standardize_v1_result_columns(
         out["solver_failed"] = ~testable_default
     if "convergence_warning" not in out.columns:
         out["convergence_warning"] = out["convergence_status"].eq("warning")
+    solver_method = (
+        out["solver_method"].astype(str)
+        if "solver_method" in out.columns
+        else pd.Series("", index=out.index)
+    )
+    if "firth_status" not in out.columns:
+        out["firth_status"] = np.where(
+            solver_method.eq("firth"), "firth_refit", "not_applied"
+        )
+    if "firth_p" not in out.columns:
+        out["firth_p"] = np.where(
+            out["firth_status"].eq("firth_refit"),
+            _safe_numeric_series(out, "wald_p"),
+            np.nan,
+        )
+    if "firth_beta" not in out.columns:
+        out["firth_beta"] = np.where(
+            out["firth_status"].eq("firth_refit"), beta, np.nan
+        )
+    if "score_p_spa" not in out.columns:
+        out["score_p_spa"] = np.nan
+    if "score_spa_status" not in out.columns:
+        out["score_spa_status"] = "not_computed"
+    if "score_spa_iterations" not in out.columns:
+        out["score_spa_iterations"] = np.nan
+    if "rank_abs_z" not in out.columns:
+        abs_z_for_rank = _safe_numeric_series(out, "z_score").abs()
+        out["rank_abs_z"] = (
+            abs_z_for_rank.groupby(out["test_mode"])
+            .rank(method="first", ascending=False, na_option="bottom")
+            .astype("Int64")
+        )
+    if "rank_score_p_asymptotic" not in out.columns:
+        score_p = _safe_numeric_series(out, "score_p_asymptotic")
+        out["rank_score_p_asymptotic"] = (
+            score_p.groupby(out["test_mode"])
+            .rank(method="first", ascending=True, na_option="bottom")
+            .astype("Int64")
+        )
+    if "rank_score_p_spa" not in out.columns:
+        score_spa = _safe_numeric_series(out, "score_p_spa")
+        out["rank_score_p_spa"] = (
+            score_spa.groupby(out["test_mode"])
+            .rank(method="first", ascending=True, na_option="bottom")
+            .astype("Int64")
+        )
+    if "rank_score_p_empirical" not in out.columns:
+        score_emp = _safe_numeric_series(out, "score_p_empirical")
+        out["rank_score_p_empirical"] = (
+            score_emp.groupby(out["test_mode"])
+            .rank(method="first", ascending=True, na_option="bottom")
+            .astype("Int64")
+        )
+    if "rank_tail_extrapolated" not in out.columns:
+        tail_p = _safe_numeric_series(out, "p_tail_extrapolated")
+        out["rank_tail_extrapolated"] = (
+            tail_p.groupby(out["test_mode"])
+            .rank(method="first", ascending=True, na_option="bottom")
+            .astype("Int64")
+        )
+    if "rank_empirical_then_abs_z" not in out.columns:
+        rank_series = pd.Series(pd.NA, index=out.index, dtype="Int64")
+        q_rank = _safe_numeric_series(out, "empirical_q")
+        p_rank = _safe_numeric_series(out, "p_value_calibrated")
+        abs_z_rank = _safe_numeric_series(out, "z_score").abs()
+        sort_frame = pd.DataFrame(
+            {
+                "test_mode": out["test_mode"],
+                "q": q_rank,
+                "p": p_rank,
+                "neg_abs_z": -abs_z_rank,
+                "orthogroup_id": out.get(
+                    "orthogroup_id", pd.Series("", index=out.index)
+                ).astype(str),
+                "index": out.index,
+            }
+        )
+        for _mode, sub in sort_frame.groupby("test_mode", sort=False):
+            ordered = sub.sort_values(
+                ["q", "p", "neg_abs_z", "orthogroup_id", "index"],
+                na_position="last",
+            )
+            rank_series.loc[ordered["index"].to_numpy()] = np.arange(
+                1, len(ordered) + 1
+            )
+        out["rank_empirical_then_abs_z"] = rank_series
     provenance_fields = _calibration_result_provenance_fields(args, prep)
     for key, value in provenance_fields.items():
         out[key] = value
@@ -1499,6 +2483,22 @@ def _apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
         args.rho_blend = solver_meta["rho_blend"]
         print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
         return
+    n = len(prep.get("phenotype", []))
+    pql_dim = n + 3
+    if getattr(args, "solver_backend", "auto") in {
+        "pc_ridge",
+        "ridge",
+        "pc_score",
+        "reverse_score",
+    } or (
+        getattr(args, "solver_backend", "auto") == "auto"
+        and int(getattr(args, "max_pql_dim", 512)) > 0
+        and pql_dim > int(getattr(args, "max_pql_dim", 512))
+    ):
+        print(
+            "Auto-rho: skipped dense tuning because scalable solver backend is active"
+        )
+        return
     rho_opt = find_optimal_rho(
         np.asarray(prep["phylo_cov"], float), target_neff=args.neff_threshold
     )
@@ -1544,11 +2544,22 @@ def _calibration_output_paths(out_prefix: str) -> dict[str, Path | str]:
 
     return {
         "genome_wide": Path(out_prefix + "_genome_wide_stats.csv"),
+        "genome_wide_parquet": Path(out_prefix + "_genome_wide_stats.parquet"),
         "top_candidates": Path(out_prefix + "_top_candidates.csv"),
+        "top_candidates_parquet": Path(out_prefix + "_top_candidates.parquet"),
         "calibrator": Path(out_prefix + "_calibrator.json"),
         "null_archive": out_prefix + "_null_z.npy",
         "provenance": out_prefix + "_provenance.json",
     }
+
+
+def _read_result_table(path: str | Path) -> pd.DataFrame:
+    """Read a CSV or Parquet result table based on suffix."""
+
+    table_path = Path(path)
+    if table_path.suffix.lower() == ".parquet":
+        return pd.read_parquet(table_path)
+    return pd.read_csv(table_path)
 
 
 def _write_calibration_artifacts(
@@ -1564,7 +2575,9 @@ def _write_calibration_artifacts(
 
     paths = _calibration_output_paths(args.out_prefix)
     df.to_csv(paths["genome_wide"], index=False)
+    df.to_parquet(paths["genome_wide_parquet"], index=False)
     top.to_csv(paths["top_candidates"], index=False)
+    top.to_parquet(paths["top_candidates_parquet"], index=False)
     cal_payload, parquet_map = _build_calibrator_payload(
         args=args, prep=prep, mode_payload=mode_payload, lam_hat=lam_hat
     )
@@ -1582,7 +2595,9 @@ def _calibration_provenance_outputs(paths: dict[str, Path | str]) -> list[Path |
     """Return calibration artifacts that should be recorded in provenance."""
     return [
         paths["genome_wide"],
+        paths["genome_wide_parquet"],
         paths["top_candidates"],
+        paths["top_candidates_parquet"],
         paths["calibrator"],
         paths["null_archive"],
     ]
@@ -1622,7 +2637,9 @@ def _finalize_calibration_results(
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Path | str]]:
     """Attach diagnostics, compute FDR/top rows, and write calibration outputs."""
     df = _add_calibration_diagnostics(df, mode_payload, lambda_raw_map, lambda_cal_map)
-    df["fdr"] = bh_fdr(df["p_val_calibrated"].to_numpy())
+    df["fdr"] = bh_fdr_testable_neutral(
+        df["p_val_calibrated"].to_numpy(), _result_testable_mask(df).to_numpy()
+    )
     df = _standardize_v1_result_columns(df, args=args, prep=prep)
     top = rank_top_candidates(df, args.top_n)
     paths, _, _ = _write_calibration_artifacts(
@@ -1644,8 +2661,13 @@ def _solver_state(
         raise ValueError(
             "prep NPZ must include species_list for solver-permutation calibration"
         )
-    predictor_map = _load_predictor_map(args, species_list)
     candidate_ids = set(df["orthogroup_id"].astype(str))
+    feature_matrix, _feature_metadata = _feature_matrix_paths_for_args(args)
+    stream_feature_selection = bool(feature_matrix)
+    stream_count_selection = bool(
+        getattr(args, "count_matrix", None) or getattr(args, "matrix_cache", None)
+    )
+    predictor_map: dict[str, object] = {}
     lam_hat, _ = estimate_pagels_lambda(
         np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float)
     )
@@ -1710,25 +2732,73 @@ def _solver_state(
     }
 
     if resolved_binning == "global":
-        selected_ogs = _select_solver_null_orthogroups(
-            predictor_map,
-            candidate_ids,
-            args.solver_null_ogs,
-            args.seed,
-        )
+        if stream_feature_selection:
+            _mode_meta_unused, _bin_payload_unused, global_meta = (
+                _stream_feature_solver_metadata(
+                    args,
+                    species_list,
+                    candidate_ids,
+                    presence_bins=args.solver_presence_bins,
+                    copy_bins=args.solver_copy_bins,
+                )
+            )
+            selected_ogs = _select_solver_null_orthogroups_from_meta(
+                global_meta, args.solver_null_ogs, args.seed
+            )
+            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
+        elif stream_count_selection:
+            _mode_meta_unused, _bin_payload_unused, global_meta = (
+                _stream_count_solver_metadata(
+                    args,
+                    species_list,
+                    candidate_ids,
+                    presence_bins=args.solver_presence_bins,
+                    copy_bins=args.solver_copy_bins,
+                )
+            )
+            selected_ogs = _select_solver_null_orthogroups_from_meta(
+                global_meta, args.solver_null_ogs, args.seed
+            )
+            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
+        else:
+            predictor_map = _load_predictor_map(args, species_list)
+            selected_ogs = _select_solver_null_orthogroups(
+                predictor_map,
+                candidate_ids,
+                args.solver_null_ogs,
+                args.seed,
+            )
         if not selected_ogs:
             raise ValueError(
                 "Solver-permutation calibration did not select any orthogroups"
             )
         state["selected_ogs"] = selected_ogs
     elif resolved_binning in {"matched", "hybrid"}:
-        mode_meta, bin_payload = _build_solver_bin_metadata(
-            predictor_map,
-            candidate_ids,
-            presence_bins=args.solver_presence_bins,
-            copy_bins=args.solver_copy_bins,
-            args=args,
-        )
+        if stream_feature_selection:
+            mode_meta, bin_payload, _global_meta = _stream_feature_solver_metadata(
+                args,
+                species_list,
+                candidate_ids,
+                presence_bins=args.solver_presence_bins,
+                copy_bins=args.solver_copy_bins,
+            )
+        elif stream_count_selection:
+            mode_meta, bin_payload, _global_meta = _stream_count_solver_metadata(
+                args,
+                species_list,
+                candidate_ids,
+                presence_bins=args.solver_presence_bins,
+                copy_bins=args.solver_copy_bins,
+            )
+        else:
+            predictor_map = _load_predictor_map(args, species_list)
+            mode_meta, bin_payload = _build_solver_bin_metadata(
+                predictor_map,
+                candidate_ids,
+                presence_bins=args.solver_presence_bins,
+                copy_bins=args.solver_copy_bins,
+                args=args,
+            )
         _attach_solver_raw_p_metadata(mode_meta, df)
         selected_by_mode: dict[str, dict[str, list[str]]] = {}
         for mode_offset, (mode_name, meta_by_id) in enumerate(
@@ -1748,9 +2818,18 @@ def _solver_state(
         state["mode_meta"] = mode_meta
         state["bin_payload"] = bin_payload
         state["selected_by_mode"] = selected_by_mode
+        if stream_feature_selection or stream_count_selection:
+            selected_ids = {
+                og_id
+                for by_bin in selected_by_mode.values()
+                for ogs in by_bin.values()
+                for og_id in ogs
+            }
+            predictor_map = _load_predictor_map(args, species_list, selected_ids)
     else:
         raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
 
+    state["predictor_map"] = predictor_map
     settings_payload = _solver_settings_payload(
         args=args,
         state=state,
@@ -1784,6 +2863,13 @@ def _solve_z_for_fit(
         pad_length=int(state["pad_length"]),
         bridge_scale=args.bridge_scale,
         bridge_r2_disable=args.bridge_r2_disable,
+        solver_backend=getattr(args, "solver_backend", "auto"),
+        max_pql_dim=getattr(args, "max_pql_dim", 512),
+        pql_iterations=getattr(args, "pql_iterations", 3),
+        solver_maxiter=getattr(args, "solver_maxiter", 1000),
+        firth_policy=getattr(args, "firth_policy", "always"),
+        firth_max_iter=getattr(args, "firth_max_iter", 25),
+        firth_tol=getattr(args, "firth_tol", 1e-5),
     )
     return float(res.get("z_beta", float("nan")))
 
@@ -1976,6 +3062,11 @@ _SOLVER_NULL_COLUMNS = [
     "perm_index",
     "task_index",
     "z",
+    "score_z",
+    "score_p_asymptotic",
+    "score_p_spa",
+    "score_spa_status",
+    "score_spa_iterations",
     "settings_hash",
     "signature_id",
     "signature_member_count",
@@ -2215,6 +3306,13 @@ def _solver_null_response_signature(
             "ridge_lambda": args.ridge_lambda,
             "neff_threshold": args.neff_threshold,
             "rho_blend": args.rho_blend,
+            "solver_backend": getattr(args, "solver_backend", "auto"),
+            "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
+            "pql_iterations": int(getattr(args, "pql_iterations", 3)),
+            "solver_maxiter": int(getattr(args, "solver_maxiter", 1000)),
+            "firth_policy": str(getattr(args, "firth_policy", "always")),
+            "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
+            "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
             "pad_length": int(state["pad_length"]),
             "bridge_scale": args.bridge_scale,
             "bridge_r2_disable": args.bridge_r2_disable,
@@ -2352,6 +3450,7 @@ def _write_solver_null_fit_chunk(
     )
 
     z_by_signature: dict[str, float] = {}
+    score_by_signature: dict[str, tuple[float, float, float, str, int]] = {}
     solves_done = 0
     for pos, (task_index, task) in enumerate(selected_tasks):
         mode_key = str(task["mode"])
@@ -2359,7 +3458,21 @@ def _write_solver_null_fit_chunk(
         member_count = int(signature_counts[sig]) if dedup_enabled else 1
         if dedup_enabled and sig in z_by_signature:
             z_val = z_by_signature[sig]
+            (
+                score_z_val,
+                score_p_val,
+                score_spa_val,
+                score_spa_status,
+                score_spa_iterations,
+            ) = score_by_signature.get(
+                sig, (float("nan"), float("nan"), float("nan"), "not_computed", 0)
+            )
         else:
+            score_z_val = float("nan")
+            score_p_val = float("nan")
+            score_spa_val = float("nan")
+            score_spa_status = "not_computed"
+            score_spa_iterations = 0
             try:
                 z_val = _solve_z_for_fit(
                     prep,
@@ -2379,6 +3492,50 @@ def _write_solver_null_fit_chunk(
                     )
             if dedup_enabled:
                 z_by_signature[sig] = float(z_val)
+            if bool(getattr(args, "add_pval_fields", False)):
+                try:
+                    score_res = _solver_result_for_mode(
+                        prep=prep,
+                        phenotype=task["null_pheno"],
+                        response=task["response"],
+                        family=task["family"],
+                        ridge_lambda=args.ridge_lambda,
+                        neff_threshold=args.neff_threshold,
+                        rho_blend=args.rho_blend,
+                        pad_length=int(state["pad_length"]),
+                        bridge_scale=args.bridge_scale,
+                        bridge_r2_disable=args.bridge_r2_disable,
+                        solver_backend="reverse_score",
+                        max_pql_dim=getattr(args, "max_pql_dim", 512),
+                        pql_iterations=getattr(args, "pql_iterations", 3),
+                        solver_maxiter=getattr(args, "solver_maxiter", 1000),
+                        firth_policy=getattr(args, "firth_policy", "always"),
+                        firth_max_iter=getattr(args, "firth_max_iter", 25),
+                        firth_tol=getattr(args, "firth_tol", 1e-5),
+                    )
+                    score_z_val = float(score_res.get("z_beta", float("nan")))
+                    score_p_val = float(score_res.get("p_value", float("nan")))
+                    score_spa_val = float(score_res.get("score_p_spa", float("nan")))
+                    score_spa_status = str(
+                        score_res.get("score_spa_status", "not_computed")
+                    )
+                    score_spa_iterations = int(
+                        score_res.get("score_spa_iterations", 0) or 0
+                    )
+                except Exception as exc:
+                    if error_by_mode[mode_key] <= 3:
+                        _emit(
+                            f"[calibrate] score warning mode={mode_key} bin={task['bin_id']} "
+                            f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
+                        )
+                if dedup_enabled:
+                    score_by_signature[sig] = (
+                        score_z_val,
+                        score_p_val,
+                        score_spa_val,
+                        score_spa_status,
+                        score_spa_iterations,
+                    )
             solves_done += 1
         if np.isfinite(z_val):
             finite_by_mode[mode_key] += 1
@@ -2390,6 +3547,11 @@ def _write_solver_null_fit_chunk(
                     "perm_index": int(task["perm_index"]),
                     "task_index": int(task_index),
                     "z": float(z_val),
+                    "score_z": float(score_z_val),
+                    "score_p_asymptotic": float(score_p_val),
+                    "score_p_spa": float(score_spa_val),
+                    "score_spa_status": score_spa_status,
+                    "score_spa_iterations": int(score_spa_iterations),
                     "settings_hash": state["settings_hash"],
                     "signature_id": sig if dedup_enabled else None,
                     "signature_member_count": member_count,
@@ -2749,7 +3911,8 @@ def _apply_solver_pools_to_df(
     selected_by_mode = state.get("selected_by_mode", {})
 
     for mode_name, sub in out_df.groupby("test_mode"):
-        obs_z = sub["z_score"].to_numpy(dtype=float)
+        sub_testable, not_testable_count = _mark_not_testable_calibration(out_df, sub)
+        obs_z = sub_testable["z_score"].to_numpy(dtype=float)
         if _mode_uses_global_solver_pool(resolved_binning, mode_name):
             null_pool = (
                 np.asarray(bin_pools.get(mode_name, {}).get("global", []), dtype=float)
@@ -2763,12 +3926,15 @@ def _apply_solver_pools_to_df(
                 state=state,
                 mode_name=mode_name,
             )
-            out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-            out_df.loc[sub.index, "calibration_bin"] = (
+            out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
+            out_df.loc[sub_testable.index, "calibration_bin"] = (
                 "global" if resolved_binning == "global" else f"{mode_name}:global"
             )
-            out_df.loc[sub.index, "calibration_null_pool_size"] = int(null_pool.size)
+            out_df.loc[sub_testable.index, "calibration_null_pool_size"] = int(
+                null_pool.size
+            )
             payload["mode_null_binning"] = "global"
+            payload["not_testable_rows"] = not_testable_count
             if resolved_binning == "hybrid":
                 payload["source_bins"] = {
                     bin_id: int(len(vals))
@@ -2789,15 +3955,15 @@ def _apply_solver_pools_to_df(
             unavailable_count,
             global_pool,
         ) = _calibrate_binned_solver_rows(
-            sub,
+            sub_testable,
             mode_name=mode_name,
             mode_meta=mode_meta,
             bin_pools=bin_pools,
             min_pool=args.solver_null_min_pool,
         )
-        out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-        out_df.loc[sub.index, "calibration_bin"] = row_bins
-        out_df.loc[sub.index, "calibration_null_pool_size"] = row_pool_sizes
+        out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
+        out_df.loc[sub_testable.index, "calibration_bin"] = row_bins
+        out_df.loc[sub_testable.index, "calibration_null_pool_size"] = row_pool_sizes
         lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
         payload = _binned_solver_pool_payload(
             args=args,
@@ -2813,6 +3979,7 @@ def _apply_solver_pools_to_df(
             lambda_gc_cal=lambda_gc_cal,
         )
         payload["mode_null_binning"] = "matched"
+        payload["not_testable_rows"] = not_testable_count
         lambda_cal_map[mode_name] = lambda_gc_cal
         mode_payload[mode_name] = payload
     return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(state["lam_hat"])
@@ -2925,8 +4092,13 @@ def _solver_permutation_calibration(
         raise ValueError(
             "prep NPZ must include species_list for solver-permutation calibration"
         )
-    predictor_map = _load_predictor_map(args, species_list)
     candidate_ids = set(df["orthogroup_id"].astype(str))
+    feature_matrix, _feature_metadata = _feature_matrix_paths_for_args(args)
+    stream_feature_selection = bool(feature_matrix)
+    stream_count_selection = bool(
+        getattr(args, "count_matrix", None) or getattr(args, "matrix_cache", None)
+    )
+    predictor_map: dict[str, object] = {}
     lam_hat, _ = estimate_pagels_lambda(
         np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float)
     )
@@ -3000,16 +4172,53 @@ def _solver_permutation_calibration(
             pad_length=pad_length,
             bridge_scale=args.bridge_scale,
             bridge_r2_disable=args.bridge_r2_disable,
+            solver_backend=getattr(args, "solver_backend", "auto"),
+            max_pql_dim=getattr(args, "max_pql_dim", 512),
+            pql_iterations=getattr(args, "pql_iterations", 3),
+            solver_maxiter=getattr(args, "solver_maxiter", 1000),
+            firth_policy=getattr(args, "firth_policy", "always"),
+            firth_max_iter=getattr(args, "firth_max_iter", 25),
+            firth_tol=getattr(args, "firth_tol", 1e-5),
         )
         return float(res.get("z_beta", float("nan")))
 
     if resolved_binning == "global":
-        selected_ogs = _select_solver_null_orthogroups(
-            predictor_map,
-            candidate_ids,
-            args.solver_null_ogs,
-            args.seed,
-        )
+        if stream_feature_selection:
+            _mode_meta_unused, _bin_payload_unused, global_meta = (
+                _stream_feature_solver_metadata(
+                    args,
+                    species_list,
+                    candidate_ids,
+                    presence_bins=args.solver_presence_bins,
+                    copy_bins=args.solver_copy_bins,
+                )
+            )
+            selected_ogs = _select_solver_null_orthogroups_from_meta(
+                global_meta, args.solver_null_ogs, args.seed
+            )
+            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
+        elif stream_count_selection:
+            _mode_meta_unused, _bin_payload_unused, global_meta = (
+                _stream_count_solver_metadata(
+                    args,
+                    species_list,
+                    candidate_ids,
+                    presence_bins=args.solver_presence_bins,
+                    copy_bins=args.solver_copy_bins,
+                )
+            )
+            selected_ogs = _select_solver_null_orthogroups_from_meta(
+                global_meta, args.solver_null_ogs, args.seed
+            )
+            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
+        else:
+            predictor_map = _load_predictor_map(args, species_list)
+            selected_ogs = _select_solver_null_orthogroups(
+                predictor_map,
+                candidate_ids,
+                args.solver_null_ogs,
+                args.seed,
+            )
         if not selected_ogs:
             raise ValueError(
                 "Solver-permutation calibration did not select any orthogroups"
@@ -3047,7 +4256,10 @@ def _solver_permutation_calibration(
         )
 
         for mode_name, sub in out_df.groupby("test_mode"):
-            obs_z = sub["z_score"].to_numpy(dtype=float)
+            sub_testable, not_testable_count = _mark_not_testable_calibration(
+                out_df, sub
+            )
+            obs_z = sub_testable["z_score"].to_numpy(dtype=float)
             lambda_gc = lambda_gc_from_z(obs_z)
             lambda_raw_map[mode_name] = lambda_gc
             null_pool = np.asarray(pooled_nulls.get(mode_name, []), dtype=float)
@@ -3065,11 +4277,14 @@ def _solver_permutation_calibration(
                     "solver_null_perms": int(null_phenotypes.shape[0]),
                     "solver_null_error_count": int(sum(solve_errors.values())),
                     "solver_null_errors_by_mode": dict(solve_errors),
+                    "not_testable_rows": not_testable_count,
                 }
             )
-            out_df.loc[sub.index, "p_val_calibrated"] = p_cal
-            out_df.loc[sub.index, "calibration_bin"] = "global"
-            out_df.loc[sub.index, "calibration_null_pool_size"] = int(null_pool.size)
+            out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
+            out_df.loc[sub_testable.index, "calibration_bin"] = "global"
+            out_df.loc[sub_testable.index, "calibration_null_pool_size"] = int(
+                null_pool.size
+            )
             lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
             payload["lambda_gc"] = lambda_gc
             payload["lambda_gc_raw"] = lambda_gc
@@ -3081,13 +4296,31 @@ def _solver_permutation_calibration(
     if resolved_binning not in {"matched", "hybrid"}:
         raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
 
-    mode_meta, bin_payload = _build_solver_bin_metadata(
-        predictor_map,
-        candidate_ids,
-        presence_bins=args.solver_presence_bins,
-        copy_bins=args.solver_copy_bins,
-        args=args,
-    )
+    if stream_feature_selection:
+        mode_meta, bin_payload, _global_meta = _stream_feature_solver_metadata(
+            args,
+            species_list,
+            candidate_ids,
+            presence_bins=args.solver_presence_bins,
+            copy_bins=args.solver_copy_bins,
+        )
+    elif stream_count_selection:
+        mode_meta, bin_payload, _global_meta = _stream_count_solver_metadata(
+            args,
+            species_list,
+            candidate_ids,
+            presence_bins=args.solver_presence_bins,
+            copy_bins=args.solver_copy_bins,
+        )
+    else:
+        predictor_map = _load_predictor_map(args, species_list)
+        mode_meta, bin_payload = _build_solver_bin_metadata(
+            predictor_map,
+            candidate_ids,
+            presence_bins=args.solver_presence_bins,
+            copy_bins=args.solver_copy_bins,
+            args=args,
+        )
     _attach_solver_raw_p_metadata(mode_meta, df)
     selected_by_mode: dict[str, dict[str, list[str]]] = {}
     for mode_offset, (mode_name, meta_by_id) in enumerate(sorted(mode_meta.items())):
@@ -3102,6 +4335,14 @@ def _solver_permutation_calibration(
         raise ValueError(
             "Matched solver-permutation calibration did not select any representative orthogroups"
         )
+    if stream_feature_selection or stream_count_selection:
+        selected_ids = {
+            og_id
+            for by_bin in selected_by_mode.values()
+            for ogs in by_bin.values()
+            for og_id in ogs
+        }
+        predictor_map = _load_predictor_map(args, species_list, selected_ids)
 
     _solves_total = int(null_phenotypes.shape[0]) * sum(
         len(ogs) for by_bin in selected_by_mode.values() for ogs in by_bin.values()
@@ -3220,8 +4461,16 @@ def _parametric_calibration(
         raise ValueError("No test_mode column found in genome-wide stats")
 
     for offset, (mode_name, sub) in enumerate(grouped):
-        obs_z = sub["z_score"].to_numpy(dtype=float)
+        sub_testable, not_testable_count = _mark_not_testable_calibration(out_df, sub)
+        obs_z = sub_testable["z_score"].to_numpy(dtype=float)
         if obs_z.size == 0:
+            mode_payload[mode_name] = {
+                "mode": "no_testable_rows",
+                "z_input": "abs_z_score",
+                "not_testable_rows": not_testable_count,
+            }
+            lambda_raw_map[mode_name] = float("nan")
+            lambda_cal_map[mode_name] = float("nan")
             continue
 
         plan_seed = args.seed + offset
@@ -3302,7 +4551,7 @@ def _parametric_calibration(
                 "p": [],
             }
 
-        out_df.loc[sub.index, "p_val_calibrated"] = p_cal
+        out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
         lambda_gc = lambda_gc_from_z(obs_z)
         payload["lambda_gc"] = lambda_gc
         payload["lambda_gc_raw"] = lambda_gc
@@ -3317,6 +4566,7 @@ def _parametric_calibration(
             parquet_map[mode_name] = None
         payload["null_mode_counts"] = mode_counts
         payload["pool_size"] = pool_size
+        payload["not_testable_rows"] = not_testable_count
         mode_payload[mode_name] = payload
 
     mode_payload["_parquet"] = (
@@ -3333,7 +4583,7 @@ def _parametric_calibration(
 
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    df = _ensure_test_mode_column(pd.read_csv(args.genome_wide))
+    df = _ensure_test_mode_column(_read_result_table(args.genome_wide))
     prep = _load_prep_bundle(args.prep_npz)
 
     _apply_auto_rho(args, prep)
@@ -3354,16 +4604,29 @@ def main(args: argparse.Namespace) -> None:
         if args.solver_null_task == "apply":
             state = _solver_state(df, prep, args, include_nulls=False)
             inputs = _expand_paths(args.solver_null_input or [])
-            bin_pools = _load_solver_null_pools(
-                inputs, _solver_apply_expected_hashes(args, state)
-            )
+            expected_hashes = _solver_apply_expected_hashes(args, state)
+            bin_pools = _load_solver_null_pools(inputs, expected_hashes)
             df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
                 _apply_solver_pools_to_df(df, args, state, bin_pools)
             )
+            if bool(getattr(args, "add_pval_fields", False)):
+                score_pools = _load_solver_null_pools_for_column(
+                    inputs, expected_hashes, column="score_z"
+                )
+                df = _add_pval_fields(
+                    df,
+                    prep=prep,
+                    args=args,
+                    state=state,
+                    z_pools=bin_pools,
+                    score_pools=score_pools,
+                )
         else:
             df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
                 _solver_permutation_calibration(df, prep, args)
             )
+            if bool(getattr(args, "add_pval_fields", False)):
+                df = _add_pval_fields(df, prep=prep, args=args)
     else:
         if args.solver_null_task != "full":
             raise ValueError(
@@ -3377,6 +4640,8 @@ def main(args: argparse.Namespace) -> None:
         df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
             _parametric_calibration(df, prep, args)
         )
+        if bool(getattr(args, "add_pval_fields", False)):
+            df = _add_pval_fields(df, prep=prep, args=args)
 
     df, top, paths = _finalize_calibration_results(
         args=args,
@@ -3589,6 +4854,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="For matched solver nulls, prefer representative OGs with raw p at or above this threshold within each bin; fallback uses highest raw p available",
     )
+    p.add_argument(
+        "--add-pval-fields",
+        action="store_true",
+        help=(
+            "Append pragmatic v1 score, Firth-status, tail, and ranking fields. "
+            "Fit shards also include score null statistics for later empirical score calibration."
+        ),
+    )
+    p.add_argument(
+        "--pval-adds-batch-size",
+        type=int,
+        default=20000,
+        help="Feature rows per batch when adding observed score-test fields",
+    )
     group = p.add_mutually_exclusive_group()
     group.add_argument(
         "--gene-tree-glob",
@@ -3620,11 +4899,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional feature metadata TSV for --feature-matrix",
     )
     p.add_argument(
+        "--feature-matrix-read-chunksize",
+        type=int,
+        default=20000,
+        help="Rows per pandas chunk when streaming --feature-matrix predictors",
+    )
+    p.add_argument(
+        "--matrix-cache",
+        default=None,
+        help="Optional Parquet matrix cache directory for solver-permutation predictors",
+    )
+    p.add_argument(
+        "--matrix-read-batch-size",
+        type=int,
+        default=20000,
+        help="Rows per batch when streaming text matrices or reading matrix caches",
+    )
+    p.add_argument(
+        "--matrix-cache-layout",
+        choices=["dense", "sparse"],
+        default="dense",
+        help="Matrix cache layout expected when a cache is built by an upstream step",
+    )
+    p.add_argument(
         "--ridge-lambda",
         type=float,
         default=0.25,
         help="Solver ridge penalty for solver-permutation calibration",
     )
+    p.add_argument(
+        "--solver-backend",
+        choices=["auto", "exact_pql", "pc_ridge", "ridge", "pc_score", "reverse_score"],
+        default="auto",
+        help=(
+            "Solver backend for solver-permutation calibration. "
+            "reverse_score/pc_score calibrate the fast trait-as-response score screen."
+        ),
+    )
+    p.add_argument(
+        "--max-pql-dim",
+        type=int,
+        default=512,
+        help="Maximum dense PQL parameter dimension before auto uses scalable PC/ridge",
+    )
+    p.add_argument("--pql-iterations", type=int, default=3)
+    p.add_argument("--solver-maxiter", type=int, default=1000)
+    p.add_argument(
+        "--firth-policy",
+        choices=["always", "auto", "never"],
+        default="always",
+        help="When to run Bernoulli Firth refits for exact PQL calibration fits",
+    )
+    p.add_argument("--firth-max-iter", type=int, default=25)
+    p.add_argument("--firth-tol", type=float, default=1e-5)
     p.add_argument(
         "--rho-blend",
         type=float,

@@ -41,6 +41,24 @@ def _build_firth_design(
     return X, n_cov
 
 
+def _build_firth_design_padded(
+    x: Array, covariates: Optional[Array]
+) -> tuple[np.ndarray, int]:
+    cols: list[np.ndarray] = [
+        np.ones(len(x), dtype=np.float64),
+        np.asarray(x, dtype=np.float64),
+    ]
+    n_cov = 0
+    if covariates is not None:
+        cov_np = np.asarray(covariates, dtype=np.float64)
+        if cov_np.ndim == 1:
+            cov_np = cov_np.reshape(-1, 1)
+        n_cov = int(cov_np.shape[1])
+        for j in range(n_cov):
+            cols.append(cov_np[:, j])
+    return np.column_stack(cols), n_cov
+
+
 def _firth_loss(
     beta: Array, X: Array, y: Array, offset: Array, weights: Array, ridge_lambda: float
 ) -> Array:
@@ -223,15 +241,28 @@ def _run_firth_refit(
     if bool(np.all(mask <= 0)):
         return None
 
-    X, _ = _build_firth_design(x, covariates, mask)
+    use_padded = bool(getattr(opts, "firth_padded_design", True))
+    X, _ = (
+        _build_firth_design_padded(x, covariates)
+        if use_padded
+        else _build_firth_design(x, covariates, mask)
+    )
     if X.size == 0:
         return None
 
     mask_np = np.asarray(mask) > 0
-    y_vec = np.asarray(y, dtype=np.float64)[mask_np]
-    offset_vec = np.asarray(offset, dtype=np.float64)[mask_np]
-    weights_vec = np.asarray(weights, dtype=np.float64)[mask_np]
-    weights_vec = np.clip(weights_vec, 1e-6, None)
+    if use_padded:
+        y_vec = np.asarray(y, dtype=np.float64)
+        offset_vec = np.asarray(offset, dtype=np.float64)
+        weights_vec = np.asarray(weights, dtype=np.float64)
+        weights_vec = np.where(mask_np, np.clip(weights_vec, 1e-6, None), 0.0)
+        X = np.asarray(X, dtype=np.float64).copy()
+        X[~mask_np, :] = 0.0
+    else:
+        y_vec = np.asarray(y, dtype=np.float64)[mask_np]
+        offset_vec = np.asarray(offset, dtype=np.float64)[mask_np]
+        weights_vec = np.asarray(weights, dtype=np.float64)[mask_np]
+        weights_vec = np.clip(weights_vec, 1e-6, None)
 
     X_j = jnp.asarray(X, dtype=jnp.float64)
     y_j = jnp.asarray(y_vec, dtype=jnp.float64)

@@ -22,6 +22,7 @@ from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from orthoglmm.matrix_store import MatrixStore
 from orthoglmm.pipeline_io import load_prep_bundle
 from orthoglmm.statistics import bh_fdr, mannwhitneyu_greater
 
@@ -362,11 +363,23 @@ def _load_trait_and_meta(
 
 
 def _resolve_count_species(
-    count_matrix: Path, trait: pd.Series, species_subset: list[str] | None = None
+    count_matrix: Path | None,
+    trait: pd.Series,
+    species_subset: list[str] | None = None,
+    *,
+    matrix_cache: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return count-matrix header and species usable for this analysis."""
 
-    header = pd.read_csv(count_matrix, sep="\t", nrows=0).columns.tolist()
+    if matrix_cache is not None:
+        import json
+
+        manifest = json.loads((Path(matrix_cache) / "manifest.json").read_text())
+        header = ["feature_id", *[str(x) for x in manifest.get("species", [])]]
+    elif count_matrix is not None:
+        header = pd.read_csv(count_matrix, sep="\t", nrows=0).columns.tolist()
+    else:
+        raise ValueError("count_matrix or matrix_cache is required")
     trait_species = set(trait.index)
     species = [s for s in header[1:] if s in trait_species]
     if species_subset is not None:
@@ -380,14 +393,33 @@ def _resolve_count_species(
 
 
 def _load_count_subset(
-    count_matrix: Path, ogs: list[str], header: list[str], species: list[str]
+    count_matrix: Path | None,
+    ogs: list[str],
+    header: list[str],
+    species: list[str],
+    *,
+    matrix_cache: Path | None = None,
+    matrix_read_batch_size: int = 20000,
 ) -> pd.DataFrame:
     """Load only selected OG rows and selected species columns."""
 
-    usecols = [header[0], *species]
-    counts_df = pd.read_csv(count_matrix, sep="\t", usecols=usecols)
-    counts_df[header[0]] = counts_df[header[0]].astype(str)
-    return counts_df.loc[counts_df[header[0]].isin(ogs)].set_index(header[0])
+    store = MatrixStore(
+        matrix_path=count_matrix,
+        cache_path=matrix_cache,
+        species_list=species,
+        sep="\t",
+        chunksize=matrix_read_batch_size,
+        default_feature_type="orthogroup",
+    )
+    rows = store.get_rows(ogs)
+    records = [
+        {"orthogroup_id": og, **dict(zip(species, rows[og].counts))}
+        for og in ogs
+        if og in rows
+    ]
+    if not records:
+        return pd.DataFrame(columns=species).rename_axis(header[0])
+    return pd.DataFrame(records).set_index("orthogroup_id")
 
 
 def _load_node_summary(node_summary: Path | None) -> pd.DataFrame:
@@ -496,6 +528,8 @@ def classify_toolkits(
     node_alpha: float = 0.05,
     out_plot: Path | None = None,
     prep_npz: Path | None = None,
+    matrix_cache: Path | None = None,
+    matrix_read_batch_size: int = 20000,
 ) -> pd.DataFrame:
     stats_df = pd.read_csv(calibrated_stats)
     ogs = _top_ogs(stats_df, top_n=top_n, fdr_threshold=fdr_threshold)
@@ -508,8 +542,17 @@ def classify_toolkits(
         prep_npz=prep_npz,
     )
 
-    header, species = _resolve_count_species(count_matrix, trait, species_subset)
-    counts_df = _load_count_subset(count_matrix, ogs, header, species)
+    header, species = _resolve_count_species(
+        count_matrix, trait, species_subset, matrix_cache=matrix_cache
+    )
+    counts_df = _load_count_subset(
+        count_matrix,
+        ogs,
+        header,
+        species,
+        matrix_cache=matrix_cache,
+        matrix_read_batch_size=matrix_read_batch_size,
+    )
     node_df = _load_node_summary(node_summary)
     rows = _build_toolkit_rows(
         ogs=ogs,
@@ -555,6 +598,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--calibrated-stats", type=Path, required=True)
     p.add_argument("--count-matrix", type=Path, required=True)
+    p.add_argument("--matrix-cache", type=Path)
+    p.add_argument("--matrix-read-batch-size", type=int, default=20000)
+    p.add_argument(
+        "--matrix-cache-layout", choices=["dense", "sparse"], default="dense"
+    )
     p.add_argument("--phenotype-file", type=Path, required=True)
     p.add_argument("--out-csv", type=Path, required=True)
     p.add_argument("--phenotype-column", default="Eusocial_binary")
@@ -592,6 +640,8 @@ def main(argv: list[str] | None = None) -> None:
         node_alpha=args.node_alpha,
         out_plot=args.out_plot,
         prep_npz=args.prep_npz,
+        matrix_cache=args.matrix_cache,
+        matrix_read_batch_size=args.matrix_read_batch_size,
     )
     print(f"Wrote {len(out)} rows to {args.out_csv}")
 

@@ -1,0 +1,773 @@
+"""Fast matrix-free screening statistics for large OrthoGLMM scans."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from collections.abc import Sequence
+
+import numpy as np
+
+from orthoglmm.solver_utils import _array_content_cache_key
+
+
+@dataclass(frozen=True)
+class ReverseScoreContext:
+    """Null-model quantities for reverse-regression score tests."""
+
+    trait_family: str
+    y: np.ndarray
+    covariates: np.ndarray
+    weights: np.ndarray
+    mu: np.ndarray
+    residual: np.ndarray
+    working_weight: np.ndarray
+    nuisance_info: np.ndarray
+    sigma2: float
+    ridge_lambda: float
+
+
+_REVERSE_SCORE_CONTEXT_CACHE: dict[tuple, ReverseScoreContext] = {}
+
+
+def _normal_two_sided_p(z_score: float) -> float:
+    if not np.isfinite(z_score):
+        return float("nan")
+    return float(math.erfc(abs(float(z_score)) / math.sqrt(2.0)))
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * math.erfc(-float(x) / math.sqrt(2.0))
+
+
+def _normal_pdf(x: float) -> float:
+    return math.exp(-0.5 * float(x) * float(x)) / math.sqrt(2.0 * math.pi)
+
+
+def _bernoulli_score_spa(
+    score: float,
+    coeff: np.ndarray,
+    mu: np.ndarray,
+    *,
+    max_iter: int = 80,
+    tol: float = 1e-10,
+) -> tuple[float, str, int]:
+    """Two-sided saddlepoint p-value for a Bernoulli score statistic.
+
+    The statistic is U = sum_i coeff_i * (Y_i - mu_i) under the fitted
+    nuisance-only Bernoulli model. The implementation returns explicit status
+    codes instead of falling back silently to a normal approximation.
+    """
+
+    u = float(score)
+    a = np.asarray(coeff, dtype=np.float64).reshape(-1)
+    p = np.asarray(mu, dtype=np.float64).reshape(-1)
+    mask = np.isfinite(a) & np.isfinite(p) & (p > 0.0) & (p < 1.0)
+    a = a[mask]
+    p = np.clip(p[mask], 1e-12, 1.0 - 1e-12)
+    if a.size < 3:
+        return float("nan"), "insufficient_observations", 0
+    if not np.isfinite(u):
+        return float("nan"), "nonfinite_score", 0
+    var = float(np.sum((a * a) * p * (1.0 - p)))
+    if not np.isfinite(var) or var <= 0.0:
+        return float("nan"), "insufficient_variance", 0
+    if abs(u) <= tol * math.sqrt(var):
+        return 1.0, "ok", 0
+
+    lower_bound = float(np.sum(np.minimum(a * (0.0 - p), a * (1.0 - p))))
+    upper_bound = float(np.sum(np.maximum(a * (0.0 - p), a * (1.0 - p))))
+    if u <= lower_bound or u >= upper_bound:
+        return 0.0, "ok_boundary", 0
+
+    b0 = -a * p
+    b1 = a * (1.0 - p)
+
+    def k_terms(t: float) -> tuple[float, float, float]:
+        x0 = t * b0
+        x1 = t * b1
+        m = np.maximum(x0, x1)
+        e0 = (1.0 - p) * np.exp(x0 - m)
+        e1 = p * np.exp(x1 - m)
+        denom = e0 + e1
+        prob1_t = e1 / denom
+        mean = b0 * (1.0 - prob1_t) + b1 * prob1_t
+        var_t = ((b0 - mean) ** 2) * (1.0 - prob1_t) + ((b1 - mean) ** 2) * prob1_t
+        k = float(np.sum(m + np.log(denom)))
+        kp = float(np.sum(mean))
+        kpp = float(np.sum(var_t))
+        return k, kp, kpp
+
+    direction = 1.0 if u > 0.0 else -1.0
+    lo = 0.0
+    hi = direction
+    iterations = 0
+    for _ in range(80):
+        _k_hi, kp_hi, _kpp_hi = k_terms(hi)
+        if (direction > 0.0 and kp_hi >= u) or (direction < 0.0 and kp_hi <= u):
+            break
+        lo = hi
+        hi *= 2.0
+        iterations += 1
+        if abs(hi) > 1e6:
+            return float("nan"), "saddlepoint_no_root", iterations
+    else:
+        return float("nan"), "saddlepoint_no_root", iterations
+
+    t = 0.5 * (lo + hi)
+    for _ in range(max_iter):
+        k, kp, kpp = k_terms(t)
+        diff = kp - u
+        if abs(diff) <= tol * max(1.0, abs(u)):
+            break
+        if not np.isfinite(kpp) or kpp <= 0.0:
+            return float("nan"), "saddlepoint_numeric_failure", iterations
+        new_t = t - diff / kpp
+        if not np.isfinite(new_t) or not (min(lo, hi) < new_t < max(lo, hi)):
+            new_t = 0.5 * (lo + hi)
+        if (direction > 0.0 and kp < u) or (direction < 0.0 and kp > u):
+            lo = t
+        else:
+            hi = t
+        t = new_t
+        iterations += 1
+
+    k, _kp, kpp = k_terms(t)
+    radicand = 2.0 * (t * u - k)
+    if not np.isfinite(radicand) or radicand < 0.0 or kpp <= 0.0:
+        return float("nan"), "saddlepoint_numeric_failure", iterations
+    w = math.copysign(math.sqrt(max(radicand, 0.0)), t)
+    v = t * math.sqrt(kpp)
+    if abs(w) < 1e-8 or abs(v) < 1e-8:
+        p_norm = _normal_two_sided_p(u / math.sqrt(var))
+        return p_norm, "normal_fallback_near_mean", iterations
+
+    cdf = _normal_cdf(w) + _normal_pdf(w) * (1.0 / w - 1.0 / v)
+    cdf = min(max(cdf, 0.0), 1.0)
+    one_sided = 1.0 - cdf if u > 0.0 else cdf
+    p_two = min(1.0, max(0.0, 2.0 * min(one_sided, 1.0 - one_sided)))
+    return float(p_two), "ok", iterations
+
+
+def _as_2d_covariates(covariates: np.ndarray | None, n: int) -> np.ndarray:
+    if covariates is None:
+        return np.empty((n, 0), dtype=np.float64)
+    cov = np.asarray(covariates, dtype=np.float64)
+    if cov.ndim == 1:
+        cov = cov.reshape(-1, 1)
+    if cov.shape[0] != n:
+        raise ValueError(f"covariates shape {cov.shape} incompatible with n={n}")
+    return cov
+
+
+def _trait_family_auto(trait: np.ndarray) -> str:
+    finite = np.asarray(trait, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    vals = np.unique(finite)
+    if vals.size == 2 and np.all(np.isin(vals, [0.0, 1.0])):
+        return "bernoulli"
+    return "gaussian"
+
+
+def _failed_reverse_score(error: str, *, n_input: int, n_solver: int) -> dict:
+    return {
+        "beta": float("nan"),
+        "se_beta": float("nan"),
+        "z_beta": float("nan"),
+        "wald_p": float("nan"),
+        "p_value": float("nan"),
+        "sigma_phylo": 0.0,
+        "converged": False,
+        "success": False,
+        "max_grad": float("nan"),
+        "n_iter": 0,
+        "fun": float("nan"),
+        "hessian_ok": False,
+        "method": "reverse_score",
+        "error": error,
+        "note": error,
+        "solver_method": "reverse_score",
+        "solver_iterations": 0,
+        "solver_condition": "invalid_screen_inputs",
+        "score_p_spa": float("nan"),
+        "score_spa_status": "not_computed",
+        "score_spa_iterations": 0,
+        "screen_backend": "reverse_score",
+        "screen_statistic": "covariate_adjusted_score",
+        "n_eff": float("nan"),
+        "rho_used": float("nan"),
+        "rho_blend": float("nan"),
+        "n_input_observations": int(n_input),
+        "n_solver_observations": int(n_solver),
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
+
+
+def _not_testable_reverse_score(
+    reason: str,
+    *,
+    condition: str,
+    n_input: int,
+    n_solver: int,
+    feature_family: str | None = None,
+) -> dict:
+    return {
+        "beta": float("nan"),
+        "se_beta": float("nan"),
+        "z_beta": 0.0,
+        "wald_p": 1.0,
+        "p_value": 1.0,
+        "sigma_phylo": 0.0,
+        "converged": False,
+        "success": True,
+        "max_grad": 0.0,
+        "n_iter": 0,
+        "fun": float("nan"),
+        "hessian_ok": False,
+        "method": "reverse_score",
+        "error": None,
+        "note": reason,
+        "solver_method": "reverse_score",
+        "solver_iterations": 0,
+        "solver_condition": condition,
+        "score_p_spa": float("nan"),
+        "score_spa_status": "not_testable",
+        "score_spa_iterations": 0,
+        "convergence_status": "not_testable",
+        "convergence_warning": False,
+        "testable": False,
+        "solver_failed": False,
+        "feature_family": feature_family,
+        "screen_backend": "reverse_score",
+        "screen_feature_family": feature_family,
+        "screen_statistic": "covariate_adjusted_score",
+        "screen_feature_standardized": False,
+        "n_eff": float(n_solver),
+        "rho_used": float("nan"),
+        "rho_blend": float("nan"),
+        "n_input_observations": int(n_input),
+        "n_solver_observations": int(n_solver),
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
+
+
+def _fit_logistic_null(
+    design: np.ndarray,
+    y: np.ndarray,
+    weights: np.ndarray,
+    ridge_lambda: float,
+    *,
+    max_iter: int = 40,
+    tol: float = 1e-8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, bool]:
+    q = design.shape[1]
+    beta = np.zeros(q, dtype=np.float64)
+    p_mean = np.average(y, weights=weights)
+    p_mean = float(np.clip(p_mean, 1e-5, 1.0 - 1e-5))
+    beta[0] = math.log(p_mean / (1.0 - p_mean))
+    penalty = np.diag(np.r_[0.0, np.full(q - 1, float(ridge_lambda))])
+    converged = False
+    n_iter = 0
+    for n_iter in range(1, max_iter + 1):
+        eta = np.clip(design @ beta, -30.0, 30.0)
+        mu = 1.0 / (1.0 + np.exp(-eta))
+        work = np.clip(weights * mu * (1.0 - mu), 1e-10, None)
+        grad = design.T @ (weights * (y - mu)) - penalty @ beta
+        info = design.T @ (work[:, None] * design) + penalty
+        try:
+            step = np.linalg.solve(info, grad)
+        except np.linalg.LinAlgError:
+            step = np.linalg.pinv(info) @ grad
+        beta = beta + step
+        if float(np.max(np.abs(step))) < tol:
+            converged = True
+            break
+    eta = np.clip(design @ beta, -30.0, 30.0)
+    mu = 1.0 / (1.0 + np.exp(-eta))
+    work = np.clip(weights * mu * (1.0 - mu), 1e-10, None)
+    info = design.T @ (work[:, None] * design) + penalty
+    return beta, mu, work, info, n_iter, converged
+
+
+def _fit_gaussian_null(
+    design: np.ndarray,
+    y: np.ndarray,
+    weights: np.ndarray,
+    ridge_lambda: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    q = design.shape[1]
+    penalty = np.diag(np.r_[0.0, np.full(q - 1, float(ridge_lambda))])
+    info = design.T @ (weights[:, None] * design) + penalty
+    rhs = design.T @ (weights * y)
+    try:
+        beta = np.linalg.solve(info, rhs)
+    except np.linalg.LinAlgError:
+        beta = np.linalg.pinv(info) @ rhs
+    mu = design @ beta
+    resid = y - mu
+    dof = max(y.size - q, 1)
+    sigma2 = float(np.sum(weights * resid**2) / dof)
+    if not np.isfinite(sigma2) or sigma2 <= 0:
+        sigma2 = 1.0
+    return beta, mu, weights, info, sigma2
+
+
+def build_reverse_score_context(
+    trait: np.ndarray,
+    *,
+    covariates: np.ndarray | None = None,
+    sample_weight: np.ndarray | None = None,
+    ridge_lambda: float = 0.25,
+    trait_family: str = "auto",
+) -> ReverseScoreContext:
+    """Fit/cache the nuisance-only reverse-regression null model."""
+
+    y_input = np.asarray(trait, dtype=np.float64).reshape(-1)
+    n_input = y_input.shape[0]
+    cov_input = _as_2d_covariates(covariates, n_input)
+    weights_input = (
+        np.ones(n_input, dtype=np.float64)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+    )
+    if weights_input.shape[0] != n_input:
+        raise ValueError(
+            f"sample_weight length {weights_input.shape[0]} != n={n_input}"
+        )
+
+    mask = np.isfinite(y_input) & np.isfinite(weights_input)
+    if cov_input.size:
+        mask &= np.all(np.isfinite(cov_input), axis=1)
+    y = y_input[mask]
+    cov = cov_input[mask]
+    weights = weights_input[mask]
+    weights = np.clip(weights, 1e-12, None)
+    if y.size < 3:
+        raise ValueError("fewer than three finite observations for reverse score null")
+
+    family = _trait_family_auto(y) if trait_family == "auto" else str(trait_family)
+    if family not in {"bernoulli", "gaussian"}:
+        raise ValueError(f"Unsupported reverse-score trait family: {family}")
+    if family == "bernoulli" and np.unique(y).size < 2:
+        raise ValueError("bernoulli trait has fewer than two classes")
+
+    design = np.column_stack([np.ones(y.size, dtype=np.float64), cov])
+    y_key_arr, y_key = _array_content_cache_key(y)
+    cov_key_arr, cov_key = _array_content_cache_key(cov)
+    weight_key_arr, weight_key = _array_content_cache_key(weights)
+    key = (
+        "reverse_score",
+        family,
+        y_key,
+        cov_key,
+        weight_key,
+        round(float(ridge_lambda), 12),
+    )
+    cached = _REVERSE_SCORE_CONTEXT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if family == "bernoulli":
+        _beta, mu, work, nuisance_info, _nit, _ok = _fit_logistic_null(
+            design, y_key_arr, weight_key_arr, float(ridge_lambda)
+        )
+        residual = weight_key_arr * (y_key_arr - mu)
+        sigma2 = 1.0
+    else:
+        _beta, mu, work, nuisance_info, sigma2 = _fit_gaussian_null(
+            design, y_key_arr, weight_key_arr, float(ridge_lambda)
+        )
+        residual = weight_key_arr * (y_key_arr - mu)
+
+    ctx = ReverseScoreContext(
+        trait_family=family,
+        y=y_key_arr,
+        covariates=cov_key_arr,
+        weights=weight_key_arr,
+        mu=mu,
+        residual=residual,
+        working_weight=work,
+        nuisance_info=nuisance_info,
+        sigma2=float(sigma2),
+        ridge_lambda=float(ridge_lambda),
+    )
+    _REVERSE_SCORE_CONTEXT_CACHE[key] = ctx
+    return ctx
+
+
+def solve_reverse_score(
+    trait: np.ndarray,
+    feature: np.ndarray,
+    *,
+    covariates: np.ndarray | None = None,
+    sample_weight: np.ndarray | None = None,
+    ridge_lambda: float = 0.25,
+    trait_family: str = "auto",
+    feature_family: str | None = None,
+) -> dict:
+    """Test ``trait ~ feature + covariates`` with a nuisance-adjusted score test.
+
+    This is intended as a fast tier-1 screen for large scans. It preserves row
+    schema compatibility, but it is not the same estimand as the primary
+    feature-as-response GLMM.
+    """
+
+    trait_arr = np.asarray(trait, dtype=np.float64).reshape(-1)
+    feature_arr = np.asarray(feature, dtype=np.float64).reshape(-1)
+    n_input = trait_arr.shape[0]
+    if feature_arr.shape[0] != n_input:
+        raise ValueError(
+            f"feature length {feature_arr.shape[0]} != trait length {n_input}"
+        )
+    cov_arr = _as_2d_covariates(covariates, n_input)
+    weights_arr = (
+        np.ones(n_input, dtype=np.float64)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+    )
+    if weights_arr.shape[0] != n_input:
+        raise ValueError(f"sample_weight length {weights_arr.shape[0]} != n={n_input}")
+
+    mask = np.isfinite(trait_arr) & np.isfinite(feature_arr) & np.isfinite(weights_arr)
+    if cov_arr.size:
+        mask &= np.all(np.isfinite(cov_arr), axis=1)
+    n_solver = int(np.sum(mask))
+    if n_solver < 3:
+        return _failed_reverse_score(
+            "fewer than three finite observations after filtering",
+            n_input=n_input,
+            n_solver=n_solver,
+        )
+
+    y = trait_arr[mask]
+    z_raw = feature_arr[mask]
+    cov = cov_arr[mask]
+    weights = weights_arr[mask]
+    if np.nanstd(z_raw) <= 0:
+        return _not_testable_reverse_score(
+            "feature is constant after filtering",
+            condition="not_testable_constant_feature",
+            n_input=n_input,
+            n_solver=n_solver,
+            feature_family=feature_family,
+        )
+
+    z_mean = float(np.average(z_raw, weights=np.clip(weights, 1e-12, None)))
+    z_centered = z_raw - z_mean
+    z_sd = float(
+        np.sqrt(np.average(z_centered**2, weights=np.clip(weights, 1e-12, None)))
+    )
+    if not np.isfinite(z_sd) or z_sd <= 0:
+        return _not_testable_reverse_score(
+            "feature has zero weighted variance after filtering",
+            condition="not_testable_zero_variance",
+            n_input=n_input,
+            n_solver=n_solver,
+            feature_family=feature_family,
+        )
+    z = z_centered / z_sd
+
+    try:
+        ctx = build_reverse_score_context(
+            y,
+            covariates=cov,
+            sample_weight=weights,
+            ridge_lambda=ridge_lambda,
+            trait_family=trait_family,
+        )
+    except ValueError as exc:
+        return _failed_reverse_score(str(exc), n_input=n_input, n_solver=n_solver)
+
+    design = np.column_stack([np.ones(ctx.y.size, dtype=np.float64), ctx.covariates])
+    if design.shape[0] != z.size:
+        return _failed_reverse_score(
+            "internal reverse-score context alignment error",
+            n_input=n_input,
+            n_solver=n_solver,
+        )
+
+    wz = ctx.working_weight * z
+    nuisance_cross = design.T @ wz
+    try:
+        projected = np.linalg.solve(ctx.nuisance_info, nuisance_cross)
+    except np.linalg.LinAlgError:
+        projected = np.linalg.pinv(ctx.nuisance_info) @ nuisance_cross
+    info = float(z @ wz - nuisance_cross @ projected)
+    if ctx.trait_family == "gaussian":
+        denom_var = ctx.sigma2 * info
+    else:
+        denom_var = info
+    if not np.isfinite(denom_var) or denom_var <= 0:
+        return _failed_reverse_score(
+            "non-positive score information",
+            n_input=n_input,
+            n_solver=n_solver,
+        )
+
+    score = float(z @ ctx.residual)
+    z_adjusted = z - design @ projected
+    if ctx.trait_family == "bernoulli":
+        spa_p, spa_status, spa_iterations = _bernoulli_score_spa(
+            score, ctx.weights * z_adjusted, ctx.mu
+        )
+    else:
+        spa_p, spa_status, spa_iterations = (
+            float("nan"),
+            "not_applicable_trait_family",
+            0,
+        )
+    beta = float(score / max(info, 1e-12))
+    se = float(math.sqrt(max(denom_var, 1e-12)) / max(info, 1e-12))
+    z_score = float(score / math.sqrt(denom_var))
+    p_value = _normal_two_sided_p(z_score)
+    return {
+        "beta": beta,
+        "se_beta": se,
+        "z_beta": z_score,
+        "wald_p": p_value,
+        "p_value": p_value,
+        "sigma_phylo": 0.0,
+        "converged": True,
+        "success": True,
+        "max_grad": 0.0,
+        "n_iter": 0,
+        "fun": 0.0,
+        "hessian_ok": True,
+        "method": "reverse_score",
+        "error": None,
+        "note": (
+            "reverse-regression tier-1 score screen; "
+            "effect is standardized trait~feature score coefficient"
+        ),
+        "solver_method": "reverse_score",
+        "solver_iterations": 0,
+        "solver_condition": "screen_score",
+        "score_p_spa": spa_p,
+        "score_spa_status": spa_status,
+        "score_spa_iterations": int(spa_iterations),
+        "family_fit": ctx.trait_family,
+        "feature_family": feature_family,
+        "screen_backend": "reverse_score",
+        "screen_trait_family": ctx.trait_family,
+        "screen_feature_family": feature_family,
+        "screen_statistic": "covariate_adjusted_score",
+        "screen_feature_standardized": True,
+        "n_eff": float(ctx.y.size),
+        "rho_used": float("nan"),
+        "rho_blend": float("nan"),
+        "n_input_observations": int(n_input),
+        "n_solver_observations": int(n_solver),
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
+
+
+def solve_reverse_score_batch(
+    trait: np.ndarray,
+    features: np.ndarray,
+    *,
+    covariates: np.ndarray | None = None,
+    sample_weight: np.ndarray | None = None,
+    ridge_lambda: float = 0.25,
+    trait_family: str = "auto",
+    feature_families: Sequence[str | None] | None = None,
+) -> list[dict]:
+    """Vectorized reverse-score tests for many feature rows.
+
+    ``features`` is shaped ``(n_features, n_observations)``. Rows containing
+    non-finite feature values are delegated to ``solve_reverse_score`` so the
+    filtering semantics stay identical to the scalar path.
+    """
+
+    trait_arr = np.asarray(trait, dtype=np.float64).reshape(-1)
+    feature_arr = np.asarray(features, dtype=np.float64)
+    if feature_arr.ndim == 1:
+        feature_arr = feature_arr.reshape(1, -1)
+    if feature_arr.ndim != 2:
+        raise ValueError("features must be a 1D or 2D array")
+    n_features, n_input = feature_arr.shape
+    if trait_arr.shape[0] != n_input:
+        raise ValueError(
+            f"features width {n_input} != trait length {trait_arr.shape[0]}"
+        )
+
+    if feature_families is None:
+        families = [None] * n_features
+    else:
+        families = list(feature_families)
+        if len(families) != n_features:
+            raise ValueError(
+                f"feature_families length {len(families)} != n_features {n_features}"
+            )
+
+    cov_arr = _as_2d_covariates(covariates, n_input)
+    weights_arr = (
+        np.ones(n_input, dtype=np.float64)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+    )
+    if weights_arr.shape[0] != n_input:
+        raise ValueError(f"sample_weight length {weights_arr.shape[0]} != n={n_input}")
+
+    if not np.isfinite(feature_arr).all():
+        return [
+            solve_reverse_score(
+                trait_arr,
+                row,
+                covariates=cov_arr,
+                sample_weight=weights_arr,
+                ridge_lambda=ridge_lambda,
+                trait_family=trait_family,
+                feature_family=families[index],
+            )
+            for index, row in enumerate(feature_arr)
+        ]
+
+    mask = np.isfinite(trait_arr) & np.isfinite(weights_arr)
+    if cov_arr.size:
+        mask &= np.all(np.isfinite(cov_arr), axis=1)
+    n_solver = int(np.sum(mask))
+    if n_solver < 3:
+        error = "fewer than three finite observations after filtering"
+        return [
+            _failed_reverse_score(error, n_input=n_input, n_solver=n_solver)
+            for _ in range(n_features)
+        ]
+
+    y = trait_arr[mask]
+    z_raw = feature_arr[:, mask]
+    cov = cov_arr[mask]
+    weights = weights_arr[mask]
+    weights = np.clip(weights, 1e-12, None)
+
+    try:
+        ctx = build_reverse_score_context(
+            y,
+            covariates=cov,
+            sample_weight=weights,
+            ridge_lambda=ridge_lambda,
+            trait_family=trait_family,
+        )
+    except ValueError as exc:
+        return [
+            _failed_reverse_score(str(exc), n_input=n_input, n_solver=n_solver)
+            for _ in range(n_features)
+        ]
+
+    design = np.column_stack([np.ones(ctx.y.size, dtype=np.float64), ctx.covariates])
+    if design.shape[0] != z_raw.shape[1]:
+        error = "internal reverse-score context alignment error"
+        return [
+            _failed_reverse_score(error, n_input=n_input, n_solver=n_solver)
+            for _ in range(n_features)
+        ]
+
+    raw_std = np.std(z_raw, axis=1)
+    raw_constant = (~np.isfinite(raw_std)) | (raw_std <= 0)
+    z_mean = (z_raw @ weights) / float(np.sum(weights))
+    z_centered = z_raw - z_mean[:, None]
+    z_var = (z_centered**2 @ weights) / float(np.sum(weights))
+    z_sd = np.sqrt(z_var)
+    weighted_bad = (~np.isfinite(z_sd)) | (z_sd <= 0)
+    valid = ~(raw_constant | weighted_bad)
+
+    results: list[dict | None] = [None] * n_features
+    for index in np.flatnonzero(raw_constant):
+        family = families[int(index)]
+        results[int(index)] = _not_testable_reverse_score(
+            "feature is constant after filtering",
+            condition="not_testable_constant_feature",
+            n_input=n_input,
+            n_solver=n_solver,
+            feature_family=family,
+        )
+    for index in np.flatnonzero(~raw_constant & weighted_bad):
+        family = families[int(index)]
+        results[int(index)] = _not_testable_reverse_score(
+            "feature has zero weighted variance after filtering",
+            condition="not_testable_zero_variance",
+            n_input=n_input,
+            n_solver=n_solver,
+            feature_family=family,
+        )
+
+    valid_idx = np.flatnonzero(valid)
+    if valid_idx.size:
+        z = z_centered[valid_idx] / z_sd[valid_idx, None]
+        wz = z * ctx.working_weight[None, :]
+        nuisance_cross = wz @ design
+        try:
+            projected = np.linalg.solve(ctx.nuisance_info, nuisance_cross.T).T
+        except np.linalg.LinAlgError:
+            projected = (np.linalg.pinv(ctx.nuisance_info) @ nuisance_cross.T).T
+        z_adjusted = z - projected @ design.T
+        info = np.sum(z * wz, axis=1) - np.sum(nuisance_cross * projected, axis=1)
+        denom_var = info * (ctx.sigma2 if ctx.trait_family == "gaussian" else 1.0)
+        score = z @ ctx.residual
+
+        for local_index, feature_index in enumerate(valid_idx):
+            info_i = float(info[local_index])
+            denom_i = float(denom_var[local_index])
+            if not np.isfinite(denom_i) or denom_i <= 0:
+                results[int(feature_index)] = _failed_reverse_score(
+                    "non-positive score information",
+                    n_input=n_input,
+                    n_solver=n_solver,
+                )
+                continue
+            score_i = float(score[local_index])
+            beta = float(score_i / max(info_i, 1e-12))
+            se = float(math.sqrt(max(denom_i, 1e-12)) / max(info_i, 1e-12))
+            z_score = float(score_i / math.sqrt(denom_i))
+            p_value = _normal_two_sided_p(z_score)
+            if ctx.trait_family == "bernoulli":
+                spa_p, spa_status, spa_iterations = _bernoulli_score_spa(
+                    score_i, ctx.weights * z_adjusted[local_index], ctx.mu
+                )
+            else:
+                spa_p, spa_status, spa_iterations = (
+                    float("nan"),
+                    "not_applicable_trait_family",
+                    0,
+                )
+            family = families[int(feature_index)]
+            results[int(feature_index)] = {
+                "beta": beta,
+                "se_beta": se,
+                "z_beta": z_score,
+                "wald_p": p_value,
+                "p_value": p_value,
+                "sigma_phylo": 0.0,
+                "converged": True,
+                "success": True,
+                "max_grad": 0.0,
+                "n_iter": 0,
+                "fun": 0.0,
+                "hessian_ok": True,
+                "method": "reverse_score",
+                "error": None,
+                "note": (
+                    "reverse-regression tier-1 score screen; "
+                    "effect is standardized trait~feature score coefficient"
+                ),
+                "solver_method": "reverse_score",
+                "solver_iterations": 0,
+                "solver_condition": "screen_score",
+                "score_p_spa": spa_p,
+                "score_spa_status": spa_status,
+                "score_spa_iterations": int(spa_iterations),
+                "family_fit": ctx.trait_family,
+                "feature_family": family,
+                "screen_backend": "reverse_score",
+                "screen_trait_family": ctx.trait_family,
+                "screen_feature_family": family,
+                "screen_statistic": "covariate_adjusted_score",
+                "screen_feature_standardized": True,
+                "n_eff": float(ctx.y.size),
+                "rho_used": float("nan"),
+                "rho_blend": float("nan"),
+                "n_input_observations": int(n_input),
+                "n_solver_observations": int(n_solver),
+                "n_solver_dropped_nonfinite": int(n_input - n_solver),
+            }
+
+    return [result for result in results if result is not None]

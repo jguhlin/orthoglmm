@@ -1,6 +1,7 @@
 import numpy as np
 
 from orthoglmm.solver_core import fit_glmm_laplace
+from orthoglmm.solver_firth import _run_firth_refit
 from orthoglmm.solver_smoke import simple_smoke_test
 from orthoglmm.solver_types import SolverOptions
 from orthoglmm.solver_utils import assemble_design_matrix, get_bridge_weights
@@ -137,3 +138,104 @@ def test_firth_refit_reduces_separation_bias():
     assert np.isfinite(res_no.beta) and np.isfinite(res_yes.beta)
     assert abs(res_yes.beta) <= abs(res_no.beta) + 1e-6
     assert "firth_refit" in res_yes.message
+
+
+def test_firth_padded_design_matches_compact_masked_refit():
+    x = np.array([-2.0, -1.0, 0.0, 0.5, 1.0, 2.0])
+    y = np.array([0, 0, 0, 1, 1, 1], dtype=float)
+    cov = np.column_stack([np.linspace(0.0, 1.0, x.size)])
+    mask = np.array([1, 1, 0, 1, 1, 1], dtype=float)
+    offset = np.zeros_like(x)
+    weights = np.linspace(0.7, 1.3, x.size)
+    beta0 = np.zeros(3)
+
+    compact = _run_firth_refit(
+        x,
+        y,
+        cov,
+        offset,
+        weights,
+        mask,
+        beta0,
+        SolverOptions(firth_padded_design=False, firth_max_iter=60),
+    )
+    padded = _run_firth_refit(
+        x,
+        y,
+        cov,
+        offset,
+        weights,
+        mask,
+        beta0,
+        SolverOptions(firth_padded_design=True, firth_max_iter=60),
+    )
+
+    assert compact and padded
+    np.testing.assert_allclose(padded["beta"], compact["beta"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(padded["cov"], compact["cov"], rtol=1e-5, atol=1e-5)
+
+
+def test_firth_auto_skips_easy_case_and_triggers_on_separation():
+    rng = np.random.default_rng(5)
+    n = 80
+    x = rng.standard_normal(n)
+    y = rng.binomial(1, 0.5, size=n)
+    L = np.eye(n)
+    opts_easy = SolverOptions(
+        maxiter=20,
+        pql_iterations=1,
+        use_newton=False,
+        use_firth=True,
+        firth_policy="auto",
+        grad_tol=10.0,
+    )
+    easy = fit_glmm_laplace(x, y, L, family="bernoulli", options=opts_easy)
+    assert "firth_skipped_auto" in easy.message
+
+    x_sep, y_sep, L_sep = _gen_separation_case(n=40)
+    opts_sep = SolverOptions(
+        maxiter=12,
+        pql_iterations=1,
+        use_newton=False,
+        use_firth=True,
+        firth_policy="auto",
+        firth_max_iter=60,
+    )
+    separated = fit_glmm_laplace(
+        x_sep, y_sep, L_sep, family="bernoulli", options=opts_sep
+    )
+    assert "firth_refit" in separated.message
+
+
+def test_pql_newton_hessian_reuse_matches_legacy_step_path():
+    rng = np.random.default_rng(8)
+    n = 24
+    x = rng.standard_normal(n)
+    p = 1.0 / (1.0 + np.exp(-(0.1 + 0.4 * x)))
+    y = rng.binomial(1, p, size=n)
+    L = np.eye(n)
+    base = dict(
+        maxiter=8,
+        pql_iterations=1,
+        use_newton=True,
+        use_firth=False,
+        grad_tol=0.2,
+    )
+
+    reused = fit_glmm_laplace(
+        x,
+        y,
+        L,
+        family="bernoulli",
+        options=SolverOptions(**base, pql_reuse_newton_hessian=True),
+    )
+    legacy = fit_glmm_laplace(
+        x,
+        y,
+        L,
+        family="bernoulli",
+        options=SolverOptions(**base, pql_reuse_newton_hessian=False),
+    )
+
+    np.testing.assert_allclose(reused.beta, legacy.beta, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(reused.z_beta, legacy.z_beta, rtol=1e-6, atol=1e-6)

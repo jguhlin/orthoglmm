@@ -18,6 +18,7 @@ from orthoglmm.nulls import (
     simulate_liability_threshold_nulls,
     simulate_rank_matched_nulls,
 )
+from orthoglmm.matrix_store import build_matrix_cache
 
 
 _CALIBRATE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "calibrate.py"
@@ -42,6 +43,7 @@ _select_representatives_by_bin = _MODULE._select_representatives_by_bin
 _solver_state = _MODULE._solver_state
 _solver_null_tasks = _MODULE._solver_null_tasks
 _solver_null_task_count = _MODULE._solver_null_task_count
+_solver_result_for_mode = _MODULE._solver_result_for_mode
 
 
 def _write_tiny_solver_calibration_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -225,12 +227,24 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
     assert out_df["calibration_failed"].tolist() == [False, False]
     assert top["orthogroup_id"].tolist() == ["OG2"]
     assert Path(paths["genome_wide"]).exists()
+    assert Path(paths["genome_wide_parquet"]).exists()
     assert Path(paths["top_candidates"]).exists()
+    assert Path(paths["top_candidates_parquet"]).exists()
     assert Path(paths["calibrator"]).exists()
     assert Path(paths["null_archive"]).exists()
+    parquet_df = pd.read_parquet(paths["genome_wide_parquet"])
+    csv_df = pd.read_csv(paths["genome_wide"])
+    assert list(parquet_df.columns) == list(csv_df.columns)
+    assert len(parquet_df) == len(csv_df)
+    np.testing.assert_allclose(
+        parquet_df["p_val_calibrated"], csv_df["p_val_calibrated"]
+    )
+    np.testing.assert_allclose(parquet_df["fdr"], csv_df["fdr"])
     assert _MODULE._calibration_provenance_outputs(paths) == [
         paths["genome_wide"],
+        paths["genome_wide_parquet"],
         paths["top_candidates"],
+        paths["top_candidates_parquet"],
         paths["calibrator"],
         paths["null_archive"],
     ]
@@ -298,6 +312,174 @@ def test_solver_bin_metadata_and_tasks_support_dynamic_feature_modes(tmp_path: P
         "xenolog_count",
     ]
     assert _MODULE._solver_null_task_count(state) == 4
+
+
+def test_feature_matrix_predictor_subset_streams_only_requested_ids(tmp_path: Path):
+    matrix = tmp_path / "features.tsv"
+    matrix.write_text(
+        "feature_id\tA\tB\tC\n" "OG1\t1\t0\t0\n" "OG2\t0\t2\t0\n" "OG3\t3\t0\t1\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "features_meta.tsv"
+    metadata.write_text(
+        "feature_id\tfeature_type\tparent_orthogroup_id\n"
+        "OG2\tduplication_event\tP2\n"
+        "OG3\txenolog_orthogroup\tP3\n",
+        encoding="utf-8",
+    )
+    args = Namespace(
+        feature_matrix=str(matrix),
+        feature_metadata=str(metadata),
+        feature_matrix_sep="\t",
+        feature_matrix_read_chunksize=1,
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        solver_meta=None,
+    )
+
+    predictor_map = _MODULE._load_predictor_map(args, ["A", "B", "C"], {"OG3"})
+
+    assert set(predictor_map) == {"OG3"}
+    np.testing.assert_array_equal(predictor_map["OG3"], np.array([3.0, 0.0, 1.0]))
+    assert args._feature_metadata_by_id["OG3"]["feature_type"] == "xenolog_orthogroup"
+
+
+def test_feature_matrix_predictor_subset_uses_matrix_cache(tmp_path: Path):
+    matrix = tmp_path / "features.tsv"
+    matrix.write_text(
+        "feature_id\tA\tB\tC\n" "OG1\t1\t0\t0\n" "OG2\t0\t2\t0\n" "OG3\t3\t0\t1\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "features_meta.tsv"
+    metadata.write_text(
+        "feature_id\tfeature_type\tparent_orthogroup_id\n"
+        "OG2\tduplication_event\tP2\n"
+        "OG3\txenolog_orthogroup\tP3\n",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "features.sparse.cache"
+    build_matrix_cache(
+        matrix,
+        cache,
+        ["A", "B", "C"],
+        metadata_path=metadata,
+        chunksize=1,
+        matrix_kind="feature",
+        layout="sparse",
+    )
+    args = Namespace(
+        feature_matrix=str(matrix),
+        feature_metadata=str(metadata),
+        feature_matrix_sep="\t",
+        feature_matrix_read_chunksize=1,
+        matrix_cache=str(cache),
+        matrix_read_batch_size=1,
+        count_matrix=None,
+        count_matrix_sep=None,
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        solver_meta=None,
+    )
+
+    predictor_map = _MODULE._load_predictor_map(args, ["C", "A"], {"OG3"})
+
+    assert set(predictor_map) == {"OG3"}
+    np.testing.assert_array_equal(predictor_map["OG3"], np.array([1.0, 3.0]))
+    assert args._feature_metadata_by_id["OG3"]["feature_type"] == "xenolog_orthogroup"
+
+
+def test_stream_feature_solver_metadata_uses_matrix_cache(tmp_path: Path):
+    matrix = tmp_path / "features.tsv"
+    matrix.write_text(
+        "feature_id\tA\tB\tC\n" "OG1\t1\t0\t0\n" "OG2\t0\t2\t0\n" "OG3\t3\t0\t1\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "features_meta.tsv"
+    metadata.write_text(
+        "feature_id\tfeature_type\tparent_orthogroup_id\n"
+        "OG2\tduplication_event\tP2\n"
+        "OG3\txenolog_orthogroup\tP3\n",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "features.sparse.cache"
+    build_matrix_cache(
+        matrix,
+        cache,
+        ["A", "B", "C"],
+        metadata_path=metadata,
+        chunksize=1,
+        matrix_kind="feature",
+        layout="sparse",
+    )
+    args = Namespace(
+        feature_matrix=str(matrix),
+        feature_metadata=str(metadata),
+        feature_matrix_sep="\t",
+        feature_matrix_read_chunksize=1,
+        matrix_cache=str(cache),
+        matrix_read_batch_size=1,
+        solver_meta=None,
+    )
+
+    mode_meta, bin_payload, global_meta = _MODULE._stream_feature_solver_metadata(
+        args,
+        ["C", "A"],
+        {"OG3"},
+        presence_bins=2,
+        copy_bins=2,
+    )
+
+    assert set(mode_meta) == {"xenolog_presence", "xenolog_count"}
+    assert mode_meta["xenolog_presence"]["OG3"]["valid_representative"] is False
+    assert mode_meta["xenolog_count"]["OG3"]["valid_representative"] is True
+    assert bin_payload["xenolog_count"]["type"] == "quantile_mean_count_x_zero_fraction"
+    assert global_meta[0]["og_id"] == "OG3"
+    assert args._feature_metadata_by_id["OG3"]["feature_type"] == "xenolog_orthogroup"
+
+
+def test_stream_feature_solver_metadata_matches_eager_bins(tmp_path: Path):
+    matrix = tmp_path / "features.tsv"
+    matrix.write_text(
+        "feature_id\tA\tB\tC\n" "DUP1\t1\t0\t2\n" "XENO1\t0\t1\t1\n" "META1\t2\t2\t0\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "features_meta.tsv"
+    metadata.write_text(
+        "feature_id\tfeature_type\tparent_orthogroup_id\n"
+        "DUP1\tduplication_event\tOG1\n"
+        "XENO1\txenolog_orthogroup\tOG2\n"
+        "META1\tmeta_family_copy_burden\tMF1\n",
+        encoding="utf-8",
+    )
+    args = Namespace(
+        feature_matrix=str(matrix),
+        feature_metadata=str(metadata),
+        feature_matrix_sep="\t",
+        feature_matrix_read_chunksize=1,
+        solver_meta=None,
+    )
+
+    predictor_map = _MODULE._load_predictor_map(args, ["A", "B", "C"])
+    eager_meta, eager_payload = _MODULE._build_solver_bin_metadata(
+        predictor_map,
+        set(predictor_map),
+        presence_bins=2,
+        copy_bins=2,
+        args=args,
+    )
+    stream_meta, stream_payload, global_meta = _MODULE._stream_feature_solver_metadata(
+        args,
+        ["A", "B", "C"],
+        set(predictor_map),
+        presence_bins=2,
+        copy_bins=2,
+    )
+
+    assert stream_meta == eager_meta
+    assert stream_payload == eager_payload
+    assert [item["og_id"] for item in global_meta] == ["DUP1", "XENO1", "META1"]
 
 
 def test_parametric_null_plan_and_stats_edge_paths():
@@ -675,6 +857,22 @@ def test_rank_top_candidates_breaks_calibrated_p_ties_by_abs_z():
     out = rank_top_candidates(df, top_n=1)
 
     assert out["orthogroup_id"].tolist() == ["HIGH"]
+
+
+def test_rank_top_candidates_excludes_not_testable_rows():
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["CONST", "HIT"],
+            "test_mode": ["presence_absence", "presence_absence"],
+            "p_val_calibrated": [0.0, 0.05],
+            "z_score": [0.0, 2.0],
+            "testable": [False, True],
+        }
+    )
+
+    out = rank_top_candidates(df, top_n=2)
+
+    assert out["orthogroup_id"].tolist() == ["HIT"]
 
 
 @settings(max_examples=100, deadline=None)
@@ -1539,6 +1737,92 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
     )
 
 
+def test_solver_permutation_add_pval_fields_fit_apply(tmp_path: Path):
+    prep_path, gw_path, count_path = _write_tiny_solver_calibration_inputs(tmp_path)
+    common = [
+        *_tiny_solver_calibration_common_args(prep_path, gw_path, count_path),
+        "--add-pval-fields",
+    ]
+    shard = tmp_path / "null_adds.csv"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "fit",
+            "--solver-null-output",
+            str(shard),
+            "--out-prefix",
+            str(tmp_path / "fit_adds"),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    shard_df = pd.read_csv(shard)
+    assert {
+        "score_z",
+        "score_p_asymptotic",
+        "score_p_spa",
+        "score_spa_status",
+        "score_spa_iterations",
+    }.issubset(shard_df.columns)
+    assert shard_df["score_z"].notna().any()
+
+    apply_prefix = tmp_path / "apply_adds"
+    proc = subprocess.run(
+        [
+            *common,
+            "--solver-null-task",
+            "apply",
+            "--solver-null-input",
+            str(shard),
+            "--out-prefix",
+            str(apply_prefix),
+        ],
+        env=_SUBPROCESS_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = pd.read_csv(tmp_path / "apply_adds_genome_wide_stats.csv")
+    expected = {
+        "score_z",
+        "score_p_asymptotic",
+        "score_p_empirical",
+        "score_q_empirical",
+        "score_empirical_status",
+        "score_p_spa",
+        "score_spa_status",
+        "score_spa_iterations",
+        "firth_status",
+        "firth_p",
+        "rank_abs_z",
+        "rank_score_p_asymptotic",
+        "rank_score_p_spa",
+        "rank_score_p_empirical",
+        "rank_tail_extrapolated",
+        "rank_empirical_then_abs_z",
+        "p_tail_extrapolated",
+        "tail_fit_status",
+    }
+    assert expected.issubset(out.columns)
+    assert out["score_status"].eq("ok").any()
+    assert out["score_empirical_status"].eq("ok").any()
+    assert (
+        out["score_spa_status"]
+        .isin(["ok", "normal_fallback_near_mean", "ok_boundary", "not_testable"])
+        .any()
+    )
+    spa_ok = out["score_spa_status"].isin(
+        ["ok", "normal_fallback_near_mean", "ok_boundary"]
+    )
+    assert out.loc[spa_ok, "score_p_spa"].between(0.0, 1.0).all()
+    assert out["rank_empirical_then_abs_z"].notna().all()
+
+
 def test_solver_null_packed_rerun_is_deterministic_and_resume_skips(
     tmp_path: Path,
 ):
@@ -1659,6 +1943,53 @@ def test_cached_solver_design_reuses_identical_phenotype_design():
     assert first[0] is second[0]
     assert first[1] is second[1]
     assert first[2] is second[2]
+
+
+def test_solver_result_for_mode_forwards_exact_solver_options(monkeypatch):
+    captured = {}
+
+    def fake_solve_glmm_robust(_x, _y, _P, **kwargs):
+        captured.update(kwargs)
+        return {"z_beta": 1.0, "method": "fake"}
+
+    monkeypatch.setattr(_MODULE, "solve_glmm_robust", fake_solve_glmm_robust)
+    prep = {
+        "species_list": ["A", "B", "C", "D"],
+        "phenotype": np.array([1.0, 0.0, 1.0, 0.0]),
+        "phylo_cov": np.eye(4),
+        "busco": None,
+        "covariates": None,
+        "pc_covariates": None,
+    }
+
+    _solver_result_for_mode(
+        prep=prep,
+        phenotype=np.array([1.0, 0.0, 1.0, 0.0]),
+        response=np.array([0.0, 1.0, 0.0, 1.0]),
+        family="bernoulli",
+        ridge_lambda=0.2,
+        neff_threshold=12.0,
+        rho_blend=0.0,
+        pad_length=4,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+        solver_backend="exact_pql",
+        max_pql_dim=88,
+        pql_iterations=2,
+        solver_maxiter=111,
+        firth_policy="auto",
+        firth_max_iter=19,
+        firth_tol=3e-4,
+    )
+
+    opts = captured["options"]
+    assert captured["solver_backend"] == "exact_pql"
+    assert opts.max_pql_dim == 88
+    assert opts.pql_iterations == 2
+    assert opts.maxiter == 111
+    assert opts.firth_policy == "auto"
+    assert opts.firth_max_iter == 19
+    assert opts.firth_tol == 3e-4
 
 
 def test_solver_null_chunk_helpers_partition_tasks():
@@ -2212,6 +2543,64 @@ def test_apply_solver_pools_to_df_global_and_matched_paths():
     assert lam == 0.7
 
 
+def test_apply_solver_pools_to_df_neutralizes_not_testable_rows():
+    args = Namespace(
+        solver_null_min_pool=1,
+        solver_null_scheme="phylo_matched",
+        solver_null_perms=3,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.0,
+        calibration_backend="solver_permutation",
+        top_n=10,
+    )
+    prep = {"phenotype": np.array([0.0, 1.0])}
+    df = pd.DataFrame(
+        {
+            "orthogroup_id": ["OG_const", "OG_hit", "OG_mid"],
+            "test_mode": ["presence_absence"] * 3,
+            "z_score": [0.0, 2.0, 0.5],
+            "wald_p": [1.0, 0.01, 0.4],
+            "testable": [False, True, True],
+            "solver_failed": [False, False, False],
+        }
+    )
+    state = {
+        "resolved_scheme": "liability",
+        "resolved_binning": "global",
+        "selected_ogs": ["OG_hit"],
+        "lam_hat": 0.4,
+    }
+
+    out, payload, raw, cal, lam = _MODULE._apply_solver_pools_to_df(
+        df,
+        args,
+        state,
+        {"presence_absence": {"global": [-2.0, 0.0, 2.0]}},
+    )
+    diagnosed = _MODULE._add_calibration_diagnostics(out, payload, raw, cal)
+    diagnosed["fdr"] = _MODULE.bh_fdr_testable_neutral(
+        diagnosed["p_val_calibrated"].to_numpy(),
+        _MODULE._result_testable_mask(diagnosed).to_numpy(),
+    )
+    final = _MODULE._standardize_v1_result_columns(diagnosed, args=args, prep=prep)
+    top = rank_top_candidates(final, args.top_n)
+
+    const = final.loc[final["orthogroup_id"].eq("OG_const")].iloc[0]
+    assert const["p_val_calibrated"] == 1.0
+    assert const["empirical_p"] == 1.0
+    assert const["fdr"] == 1.0
+    assert const["empirical_q"] == 1.0
+    assert const["calibration_status"] == "not_testable"
+    assert const["calibration_failed"] == False
+    assert const["solver_failed"] == False
+    assert payload["presence_absence"]["not_testable_rows"] == 1
+    assert "OG_const" not in set(top["orthogroup_id"])
+
+    testable = final["orthogroup_id"].isin(["OG_hit", "OG_mid"])
+    expected = bh_fdr(final.loc[testable, "p_val_calibrated"].to_numpy())
+    np.testing.assert_allclose(final.loc[testable, "fdr"], expected, rtol=0, atol=1e-12)
+
+
 def test_apply_solver_pools_to_df_hybrid_uses_mode_specific_binning():
     args = Namespace(
         solver_null_min_pool=1,
@@ -2525,6 +2914,78 @@ def test_solver_apply_expected_hashes_accepts_legacy_matched_for_hybrid():
     assert str(state["settings_hash"]) in hashes
     assert str(matched_hash) in hashes
     assert len(hashes) == 2
+
+
+def test_solver_apply_expected_hashes_add_pval_fields_accepts_legacy_hashes():
+    predictor_map = {
+        "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
+        "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
+    }
+    args = Namespace(
+        solver_null_scheme="fixed_trait_clade",
+        solver_null_binning="hybrid",
+        solver_null_ogs=2,
+        solver_null_perms=3,
+        solver_presence_bins=4,
+        solver_copy_bins=2,
+        solver_reps_per_bin=1,
+        solver_representative_min_raw_p=0.1,
+        add_pval_fields=True,
+        pval_adds_batch_size=20000,
+        clade_blocks=2,
+        seed=11,
+        rho_blend=0.5,
+        ridge_lambda=1e-4,
+        neff_threshold=15.0,
+        solver_backend="auto",
+        max_pql_dim=512,
+        pql_iterations=3,
+        solver_maxiter=1000,
+        firth_policy="always",
+        firth_max_iter=25,
+        firth_tol=1e-5,
+        bridge_scale=5.0,
+        bridge_r2_disable=0.95,
+    )
+    state = {
+        "resolved_scheme": "fixed_trait_clade",
+        "resolved_binning": "hybrid",
+        "pad_length": 2,
+        "predictor_map": predictor_map,
+        "clade_blocks": [np.array([0, 1])],
+        "selected_by_mode": {
+            "presence_absence": {"p00": ["OG1"]},
+            "copy_number": {"m00_z00": ["OG2"]},
+        },
+    }
+    state["settings_payload"] = _MODULE._solver_settings_payload(
+        args=args,
+        state=state,
+        predictor_map=predictor_map,
+        clade_blocks=state["clade_blocks"],
+        resolved_scheme="fixed_trait_clade",
+        resolved_binning="hybrid",
+    )
+    state["settings_hash"] = _MODULE.hash_jsonable(state["settings_payload"])
+
+    hashes = _MODULE._solver_apply_expected_hashes(args, state)
+
+    legacy_args = Namespace(**vars(args))
+    legacy_args.add_pval_fields = False
+    legacy_args.pval_adds_batch_size = None
+    legacy_hash = _MODULE.hash_jsonable(
+        _MODULE._solver_settings_payload(
+            args=legacy_args,
+            state=state,
+            predictor_map=predictor_map,
+            clade_blocks=state["clade_blocks"],
+            resolved_scheme="fixed_trait_clade",
+            resolved_binning="hybrid",
+        )
+    )
+    assert str(state["settings_hash"]) in hashes
+    assert str(legacy_hash) in hashes
+    assert len(hashes) == 4
 
 
 def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(

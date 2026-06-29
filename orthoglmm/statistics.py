@@ -49,6 +49,28 @@ def bh_fdr(pvals) -> np.ndarray:
     return out
 
 
+def bh_fdr_testable_neutral(
+    pvals, testable, *, neutral_value: float = 1.0
+) -> np.ndarray:
+    """Benjamini-Hochberg FDR on testable rows, neutralizing untestable rows.
+
+    Invalid p-values among testable rows remain NaN. Rows marked untestable are
+    assigned ``neutral_value`` and excluded from the multiple-testing
+    denominator.
+    """
+
+    p = _as_float_array(pvals)
+    mask = np.asarray(testable, dtype=bool)
+    if mask.shape != p.shape:
+        raise ValueError("testable mask must have the same shape as pvals")
+    out = np.full(p.shape, np.nan, dtype=float)
+    out[~mask] = float(neutral_value)
+    valid = mask & valid_p_mask(p)
+    if np.any(valid):
+        out[valid] = bh_fdr(p[valid])
+    return out
+
+
 def storey_qvalues(pvals, lam: float = 0.5) -> np.ndarray:
     """Storey q-values with pi0 estimated at the supplied lambda."""
 
@@ -276,6 +298,74 @@ def max_stat_empirical_p(obs_stat: float, null_stats) -> float:
     if pool.size == 0 or not np.isfinite(obs):
         return float("nan")
     return float((1.0 + np.sum(pool >= obs)) / (1.0 + pool.size))
+
+
+def empirical_p_floor(null_pool_size: int | float) -> float:
+    """Smallest empirical p-value possible with +1 smoothing."""
+
+    try:
+        n = float(null_pool_size)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not np.isfinite(n) or n < 0:
+        return float("nan")
+    return float(1.0 / (np.floor(n) + 1.0))
+
+
+def projected_empirical_q_floor(
+    current_q_floor: float,
+    current_null_pool_size: int | float,
+    target_null_pool_size: int | float,
+) -> float:
+    """Project empirical q-floor after increasing null depth.
+
+    This preserves the observed FDR rank and scales the floor by the empirical
+    p-value resolution ratio, so it is a planning approximation rather than a
+    replacement for rerunning calibration.
+    """
+
+    try:
+        q = float(current_q_floor)
+        n_current = float(current_null_pool_size)
+        n_target = float(target_null_pool_size)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not (
+        np.isfinite(q)
+        and np.isfinite(n_current)
+        and np.isfinite(n_target)
+        and 0.0 <= q <= 1.0
+        and n_current >= 0
+        and n_target >= 0
+    ):
+        return float("nan")
+    return float(q * (np.floor(n_current) + 1.0) / (np.floor(n_target) + 1.0))
+
+
+def required_null_pool_size_for_q_floor(
+    current_q_floor: float,
+    current_null_pool_size: int | float,
+    target_q_floor: float,
+) -> int:
+    """Null pool size needed to project the empirical q-floor at or below target."""
+
+    try:
+        q = float(current_q_floor)
+        n_current = float(current_null_pool_size)
+        target = float(target_q_floor)
+    except (TypeError, ValueError):
+        return -1
+    if not (
+        np.isfinite(q)
+        and np.isfinite(n_current)
+        and np.isfinite(target)
+        and 0.0 <= q <= 1.0
+        and n_current >= 0
+        and 0.0 < target <= 1.0
+    ):
+        return -1
+    required = np.ceil(q * (np.floor(n_current) + 1.0) / target - 1.0)
+    return int(max(0, required))
 
 
 def two_sided_p_from_z(z_vals) -> np.ndarray:

@@ -368,9 +368,71 @@ def test_solve_glmm_robust_uses_ridge_when_pql_dimension_exceeds_guard():
         options=opts,
     )
 
-    assert out["solver_condition"] == "pql_dim_guard"
-    assert out["solver_method"] == "ridge"
+    assert out["solver_condition"] == "large_n_pc_ridge"
+    assert out["solver_method"] == "pc_ridge"
     assert out["pql_dim"] > out["max_pql_dim"]
+
+
+def test_solve_glmm_robust_filters_nan_covariate_before_pc_ridge():
+    n = 12
+    x = np.linspace(-1.0, 1.0, n)
+    y = np.array([0.0, 1.0] * 6, dtype=float)
+    covariates = np.column_stack([np.linspace(0.0, 1.0, n), np.ones(n)])
+    covariates[3, 0] = np.nan
+    P = np.eye(n, dtype=float)
+
+    out = solver.solve_glmm_robust(
+        x,
+        y,
+        P,
+        family="bernoulli",
+        covariates=covariates,
+        options=solver.SolverOptions(max_pql_dim=8, ridge_lambda=0.1),
+    )
+
+    assert out["solver_condition"] == "large_n_pc_ridge"
+    assert out["n_input_observations"] == n
+    assert out["n_solver_observations"] == n - 1
+    assert out["n_solver_dropped_nonfinite"] == 1
+    assert "Input X contains NaN" not in str(out.get("error", ""))
+
+
+def test_solve_glmm_robust_reports_untestable_after_nan_filtering():
+    n = 6
+    x = np.linspace(-1.0, 1.0, n)
+    y = np.array([0.0, np.nan, np.nan, np.nan, np.nan, 0.0], dtype=float)
+
+    out = solver.solve_glmm_robust(
+        x,
+        y,
+        np.eye(n, dtype=float),
+        family="bernoulli",
+        options=solver.SolverOptions(max_pql_dim=4, ridge_lambda=0.1),
+    )
+
+    assert out["solver_condition"] == "invalid_inputs"
+    assert out["success"] is False
+    assert np.isnan(out["wald_p"])
+    assert out["n_input_observations"] == n
+    assert out["n_solver_observations"] == 2
+    assert out["n_solver_dropped_nonfinite"] == 4
+
+
+def test_large_n_auto_guard_does_not_blend_dense_covariance(monkeypatch):
+    def fail_blend(*_args, **_kwargs):
+        raise AssertionError("dense covariance blend should not be called")
+
+    monkeypatch.setattr(solver, "_cached_blended_covariance", fail_blend)
+    n = 20
+    out = solver.solve_glmm_robust(
+        np.linspace(-1.0, 1.0, n),
+        np.linspace(0.0, 1.0, n),
+        np.eye(n),
+        family="gaussian",
+        options=solver.SolverOptions(max_pql_dim=8, ridge_lambda=0.1),
+    )
+
+    assert out["solver_condition"] == "large_n_pc_ridge"
 
 
 def test_elastic_solver_raises_before_dense_hessian_when_dimension_exceeds_guard():

@@ -12,7 +12,7 @@ import dendropy
 import numpy as np
 import pandas as pd
 
-from orthoglmm.pipeline_io import load_count_matrix
+from orthoglmm.matrix_store import MatrixStore
 from orthoglmm.node_scan import load_prep_npz
 from orthoglmm.species_labels import (
     match_species_from_label,
@@ -1343,7 +1343,9 @@ def run_sequence_triage(
     targets_csv: str | Path | None = None,
     stem_clades_csv: str | Path | None = None,
     count_matrix: str | Path | None = None,
+    count_matrix_cache: str | Path | None = None,
     count_matrix_sep: str | None = None,
+    matrix_read_batch_size: int = 20000,
     min_prevalence: float = 0.80,
     length_sd_frac: float = 0.15,
     rer_epsilon: float = 1e-6,
@@ -1377,19 +1379,40 @@ def run_sequence_triage(
         species_path_lengths = species_root_to_tip_lengths(
             species_tree_obj, species_list
         )
-    raw_counts_by_og: dict[str, np.ndarray] = {}
-    if count_matrix is not None:
-        family_ids, counts = load_count_matrix(
-            str(count_matrix), species_list, sep=count_matrix_sep
+    tree_paths = iter_gene_tree_paths(
+        glob_expr=gene_tree_glob, list_file=gene_tree_list
+    )
+    raw_counts_by_og: dict[str, np.ndarray] | None = None
+    count_store = None
+    if count_matrix is not None or count_matrix_cache is not None:
+        count_store = MatrixStore(
+            matrix_path=count_matrix,
+            cache_path=count_matrix_cache,
+            species_list=species_list,
+            sep=count_matrix_sep,
+            chunksize=matrix_read_batch_size,
+            default_feature_type="orthogroup",
         )
-        raw_counts_by_og = {og_id: counts[i, :] for i, og_id in enumerate(family_ids)}
+        if count_matrix_cache is None:
+            og_ids = [
+                Path(path).name.replace("_tree.txt", "").replace(".tree", "")
+                for path in tree_paths
+            ]
+            raw_counts_by_og = {
+                row_id: row.counts
+                for row_id, row in count_store.get_rows(og_ids).items()
+            }
     rows = []
     stem_clade_rows: list[dict] = []
-    for path in iter_gene_tree_paths(
-        glob_expr=gene_tree_glob, list_file=gene_tree_list
-    ):
+    for path in tree_paths:
         og_id = Path(path).name.replace("_tree.txt", "").replace(".tree", "")
-        raw_count_vec = raw_counts_by_og.get(og_id)
+        if count_store is not None and raw_counts_by_og is None:
+            count_row = count_store.get_row(og_id)
+            raw_count_vec = None if count_row is None else count_row.counts
+        elif raw_counts_by_og is not None:
+            raw_count_vec = raw_counts_by_og.get(og_id)
+        else:
+            raw_count_vec = None
         if raw_count_vec is not None and not disable_count_copy_prefilter:
             prefilter_row = _count_matrix_orthology_failure_row(
                 og_id,

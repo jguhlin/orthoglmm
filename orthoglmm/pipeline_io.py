@@ -237,7 +237,29 @@ def load_data(
 
     keep_mask = np.ones(len(species_list), dtype=bool)
     if busco_vec is not None:
+        busco_missing_mask = ~np.isfinite(np.asarray(busco_vec, dtype=float))
         busco_vec, finite_mask = standardize_optional_vector(busco_vec)
+        if busco_vec is None:
+            warnings.warn(
+                "BUSCO column was requested, but all aligned BUSCO values are "
+                "missing or non-finite; BUSCO adjustment will be disabled.",
+                UserWarning,
+            )
+        elif busco_missing_mask.any():
+            missing_species = [
+                species_list[i]
+                for i, missing in enumerate(busco_missing_mask.tolist())
+                if missing
+            ]
+            preview = ", ".join(missing_species[:10])
+            suffix = "" if len(missing_species) <= 10 else ", ..."
+            warnings.warn(
+                f"BUSCO column has missing/non-finite values for "
+                f"{len(missing_species)} / {len(species_list)} aligned species; "
+                f"these species will be removed from the prepared analysis: "
+                f"{preview}{suffix}",
+                UserWarning,
+            )
         keep_mask &= finite_mask
 
     cov_mat = None
@@ -300,6 +322,7 @@ def prepare_trait_inputs(
     covariate_columns: list[str] | None = None,
     bridge_scale: float = 5.0,
     bridge_r2_disable: float = 0.95,
+    bridge_mode: str = "dense",
 ):
     """Convenience wrapper to load trait data, covariates, and bridge weights."""
 
@@ -314,12 +337,15 @@ def prepare_trait_inputs(
         return_busco=True,
     )
 
-    bridge_weights = compute_bridge_weights(
-        np.asarray(y_phenotype, float),
-        np.asarray(P_reg, float),
-        scale=bridge_scale,
-        r2_disable=bridge_r2_disable,
-    )
+    if bridge_mode == "off":
+        bridge_weights = np.ones_like(np.asarray(y_phenotype, float))
+    else:
+        bridge_weights = compute_bridge_weights(
+            np.asarray(y_phenotype, float),
+            np.asarray(P_reg, float),
+            scale=bridge_scale,
+            r2_disable=bridge_r2_disable,
+        )
 
     return {
         "species_list": species_list,

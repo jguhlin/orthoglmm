@@ -98,16 +98,17 @@ def test_load_data_covariates_busco_and_error_paths(tmp_path):
         encoding="utf-8",
     )
 
-    species, cov, y, busco, covariates, cov_names = load_data(
-        str(tmp_path / "species.txt"),
-        str(tmp_path / "cov.txt"),
-        str(tmp_path / "pheno.csv"),
-        "Pheno",
-        drop_missing_phenotypes=True,
-        busco_column="busco",
-        covariate_columns=[" gc "],
-        return_busco=True,
-    )
+    with pytest.warns(UserWarning, match="BUSCO column has missing"):
+        species, cov, y, busco, covariates, cov_names = load_data(
+            str(tmp_path / "species.txt"),
+            str(tmp_path / "cov.txt"),
+            str(tmp_path / "pheno.csv"),
+            "Pheno",
+            drop_missing_phenotypes=True,
+            busco_column="busco",
+            covariate_columns=[" gc "],
+            return_busco=True,
+        )
 
     assert species == ["A_a", "C_c"]
     assert cov.shape == (2, 2)
@@ -140,6 +141,22 @@ def test_load_data_covariates_busco_and_error_paths(tmp_path):
             "Pheno",
             busco_column="missing",
         )
+
+    (tmp_path / "pheno_all_missing_busco.csv").write_text(
+        "Species,Pheno,BUSCO\nA_a,yes,\nB_b,no,\nC_c,true,\n",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="BUSCO adjustment will be disabled"):
+        species, cov, y, busco, _, _ = load_data(
+            str(tmp_path / "species.txt"),
+            str(tmp_path / "cov.txt"),
+            str(tmp_path / "pheno_all_missing_busco.csv"),
+            "Pheno",
+            busco_column="BUSCO",
+            return_busco=True,
+        )
+    assert species == ["A_a", "B_b", "C_c"]
+    assert busco is None
 
 
 def test_load_data_validation_and_warning_paths(tmp_path):

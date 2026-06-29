@@ -20,10 +20,12 @@ from jax.scipy import optimize, stats as jstats
 from orthoglmm.solver_fallback import _warm_start
 from orthoglmm.solver_firth import _run_firth_refit
 from orthoglmm.solver_pql import (
+    _pql_grad_hess_loss_dynamic,
     _linear_predictor,
     _pql_grad_hess_dynamic,
     _pql_loss,
     _pql_loss_dynamic,
+    _pql_newton_step_from_hess_dynamic,
     _pql_newton_step_dynamic,
 )
 from orthoglmm.solver_types import SolverOptions, SolverResult, _ci_from_beta
@@ -38,6 +40,57 @@ from orthoglmm.solver_utils import (
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
+
+
+def _binary_like(values: np.ndarray) -> bool:
+    vals = np.unique(np.asarray(values, dtype=float)[np.isfinite(values)])
+    return bool(vals.size <= 2 and np.all(np.isin(vals, [0.0, 1.0])))
+
+
+def _needs_firth_refit(
+    *,
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: np.ndarray,
+    beta_hat: float,
+    se_beta: float,
+    z_beta: float,
+    hessian_ok: bool,
+    max_grad: float,
+    grad_tol: float,
+) -> bool:
+    mask_bool = np.asarray(mask) > 0
+    y_valid = np.asarray(y, dtype=float)[mask_bool]
+    x_valid = np.asarray(x, dtype=float)[mask_bool]
+    finite = np.isfinite(y_valid) & np.isfinite(x_valid)
+    y_valid = y_valid[finite]
+    x_valid = x_valid[finite]
+    if y_valid.size < 3:
+        return False
+    class_counts = [int(np.sum(y_valid == cls)) for cls in (0.0, 1.0)]
+    if min(class_counts) <= 2:
+        return True
+    if not (np.isfinite(beta_hat) and np.isfinite(se_beta) and np.isfinite(z_beta)):
+        return True
+    if not hessian_ok or se_beta <= 0 or abs(beta_hat) >= 5.0:
+        return True
+    if np.isfinite(max_grad) and max_grad > 10.0 * float(grad_tol):
+        return True
+    if _binary_like(x_valid):
+        xv = (x_valid > 0.5).astype(int)
+        yv = (y_valid > 0.5).astype(int)
+        cells = np.array(
+            [
+                np.sum((xv == 0) & (yv == 0)),
+                np.sum((xv == 0) & (yv == 1)),
+                np.sum((xv == 1) & (yv == 0)),
+                np.sum((xv == 1) & (yv == 1)),
+            ],
+            dtype=int,
+        )
+        if np.any(cells == 0):
+            return True
+    return False
 
 
 def fit_glmm_laplace(
@@ -190,19 +243,48 @@ def fit_glmm_laplace(
             for i in range(max(1, opts.maxiter)):
                 nit = i + 1
                 try:
-                    new_params, max_g, loss_prev, loss_new = _pql_newton_step_dynamic(
-                        params_local,
-                        damping,
-                        *dynamic_args_local,
-                    )
-                    if loss_new < loss_prev:
-                        params_local = new_params
-                        damping = jnp.maximum(1e-4, damping * 0.5)
-                        if float(max_g) < opts.grad_tol:
+                    if bool(getattr(opts, "pql_reuse_newton_hessian", True)):
+                        loss_prev, grad_val, hess_val, max_g = (
+                            _pql_grad_hess_loss_dynamic(
+                                params_local, *dynamic_args_local
+                            )
+                        )
+                        accepted = False
+                        for _damp_try in range(8):
+                            new_params, loss_new = _pql_newton_step_from_hess_dynamic(
+                                params_local,
+                                grad_val,
+                                hess_val,
+                                damping,
+                                *dynamic_args_local,
+                            )
+                            if loss_new < loss_prev:
+                                params_local = new_params
+                                damping = jnp.maximum(1e-4, damping * 0.5)
+                                accepted = True
+                                break
+                            damping = damping * 5.0
+                        if not accepted:
+                            damping = damping * 10.0
+                        elif float(max_g) < opts.grad_tol:
                             success = True
                             break
                     else:
-                        damping = damping * 5.0
+                        new_params, max_g, loss_prev, loss_new = (
+                            _pql_newton_step_dynamic(
+                                params_local,
+                                damping,
+                                *dynamic_args_local,
+                            )
+                        )
+                        if loss_new < loss_prev:
+                            params_local = new_params
+                            damping = jnp.maximum(1e-4, damping * 0.5)
+                            if float(max_g) < opts.grad_tol:
+                                success = True
+                                break
+                        else:
+                            damping = damping * 5.0
                 except Exception:
                     damping = damping * 10.0
                     continue
@@ -232,6 +314,7 @@ def fit_glmm_laplace(
     params = init_params
     res = None
     dynamic_args_final = None
+    prev_working_y = None
     for iter_idx in range(total_iters):
         loss_fn = _build_loss(current_y, current_weights, current_family)
         dynamic_args = _dynamic_loss_args(current_y, current_weights, current_family)
@@ -250,7 +333,15 @@ def fit_glmm_laplace(
             mu = jnp.clip(mu, 1e-5, 1.0 - 1e-5)
             w_pql = jnp.clip(mu * (1.0 - mu), 1e-3, 0.25)
             z = eta + (jnp.asarray(y_arr) - mu) / w_pql
-            current_y = np.asarray(z, dtype=float)
+            z_np = np.asarray(z, dtype=float)
+            if prev_working_y is not None:
+                delta = float(
+                    np.nanmax(np.abs(z_np - np.asarray(prev_working_y, dtype=float)))
+                )
+                if np.isfinite(delta) and delta < float(opts.pql_outer_tol):
+                    break
+            prev_working_y = z_np
+            current_y = z_np
             current_weights = np.asarray(weights_used * w_pql, dtype=float)
             current_family = "gaussian"
             continue
@@ -333,7 +424,27 @@ def fit_glmm_laplace(
 
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
     firth_status = None
-    if opts.use_firth and family == "bernoulli":
+    firth_policy = str(getattr(opts, "firth_policy", "always") or "always").lower()
+    if not bool(getattr(opts, "use_firth", True)):
+        firth_policy = "never"
+    if family == "bernoulli" and firth_policy not in {"always", "auto", "never"}:
+        raise ValueError(f"Unsupported firth_policy: {firth_policy}")
+    should_firth = bool(firth_policy == "always")
+    if firth_policy == "auto" and family == "bernoulli":
+        should_firth = _needs_firth_refit(
+            x=np.asarray(x, dtype=float),
+            y=np.asarray(y_arr, dtype=float),
+            mask=np.asarray(mask_arr, dtype=float),
+            beta_hat=beta_hat,
+            se_beta=se_beta,
+            z_beta=z_beta,
+            hessian_ok=hessian_ok,
+            max_grad=max_grad,
+            grad_tol=float(opts.grad_tol),
+        )
+        if not should_firth:
+            firth_status = "firth_skipped_auto"
+    if should_firth and family == "bernoulli":
         try:
             offset_total = np.asarray(offset_arr, dtype=np.float64)
             cov_zero = np.zeros(n_cov_used, dtype=np.float64)
@@ -343,7 +454,7 @@ def fit_glmm_laplace(
             best_seed = np.asarray(best_np[: 2 + n_cov_used], dtype=np.float64)
             best_seed = np.clip(np.nan_to_num(best_seed, nan=0.0), -10.0, 10.0)
             zero_seed = np.zeros_like(best_seed)
-            firth_inits = [warm_seed, best_seed, zero_seed]
+            firth_inits = [best_seed, warm_seed, zero_seed]
             firth_res = None
             for beta_seed in firth_inits:
                 firth_try = _run_firth_refit(

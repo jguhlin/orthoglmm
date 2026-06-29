@@ -221,11 +221,6 @@ def test_main_handles_tree_list_errors_and_count_matrix_branch(
     with pytest.raises(ValueError, match="No gene trees found"):
         elastic.main(argparse.Namespace(**base))
 
-    monkeypatch.setattr(
-        elastic,
-        "load_count_matrix",
-        lambda *args, **kwargs: (pd.DataFrame(), [], []),
-    )
     count_args = argparse.Namespace(**{**base, "count_matrix": "counts.tsv"})
     with pytest.raises(NotImplementedError, match="Count matrix mode"):
         elastic.main(count_args)

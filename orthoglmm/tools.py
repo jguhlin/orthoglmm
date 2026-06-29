@@ -25,7 +25,14 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
-from orthoglmm.statistics import mid_p_upper_array, uniform_ks, valid_p_mask
+from orthoglmm.statistics import (
+    empirical_p_floor,
+    mid_p_upper_array,
+    projected_empirical_q_floor,
+    required_null_pool_size_for_q_floor,
+    uniform_ks,
+    valid_p_mask,
+)
 from orthoglmm.provenance import git_state
 
 
@@ -1226,6 +1233,11 @@ def _node_scan_config_from_args(args: argparse.Namespace):
         neff_threshold=args.neff_threshold,
         rho_blend=args.rho_blend,
         pad_length=args.pad_length,
+        node_solver_backend=args.node_solver_backend,
+        node_use_firth=args.node_use_firth,
+        node_pql_iterations=args.node_pql_iterations,
+        node_solver_maxiter=args.node_solver_maxiter,
+        node_max_pql_dim=args.node_max_pql_dim,
         seed=args.seed,
         run_stepwise=args.run_stepwise,
         stepwise_alpha=args.stepwise_alpha,
@@ -1252,6 +1264,11 @@ _NODE_SCAN_CONFIG_ARG_NAMES = (
     "neff_threshold",
     "rho_blend",
     "pad_length",
+    "node_solver_backend",
+    "node_use_firth",
+    "node_pql_iterations",
+    "node_solver_maxiter",
+    "node_max_pql_dim",
     "seed",
     "run_stepwise",
     "stepwise_alpha",
@@ -1300,6 +1317,11 @@ _NODE_SCAN_DEFAULTS = {
     "neff_threshold": 15.0,
     "rho_blend": 0.0,
     "pad_length": None,
+    "node_solver_backend": "auto",
+    "node_use_firth": True,
+    "node_pql_iterations": 3,
+    "node_solver_maxiter": 1000,
+    "node_max_pql_dim": 512,
     "seed": 0,
     "run_stepwise": True,
     "stepwise_alpha": 0.05,
@@ -1345,6 +1367,11 @@ pad_length = 89
 node_prefilter_topk = 128
 node_screen_topk = 16
 node_screen_pad_nodes = 128
+node_solver_backend = "auto"
+node_use_firth = true
+node_pql_iterations = 3
+node_solver_maxiter = 1000
+node_max_pql_dim = 512
 """
     return """# OrthoGLMM internal-node scan config.
 inputs:
@@ -1367,6 +1394,11 @@ performance:
   node_prefilter_topk: 128
   node_screen_topk: 16
   node_screen_pad_nodes: 128
+  node_solver_backend: auto
+  node_use_firth: true
+  node_pql_iterations: 3
+  node_solver_maxiter: 1000
+  node_max_pql_dim: 512
 """
 
 
@@ -1560,7 +1592,9 @@ _SEQUENCE_TRIAGE_ARG_NAMES = (
     "targets_csv",
     "stem_clades_csv",
     "count_matrix",
+    "count_matrix_cache",
     "count_matrix_sep",
+    "matrix_read_batch_size",
     "min_prevalence",
     "length_sd_frac",
     "rer_epsilon",
@@ -1598,7 +1632,9 @@ _SEQUENCE_TRIAGE_DEFAULTS = {
     "targets_csv": None,
     "stem_clades_csv": None,
     "count_matrix": None,
+    "count_matrix_cache": None,
     "count_matrix_sep": None,
+    "matrix_read_batch_size": 20000,
     "min_prevalence": 0.80,
     "length_sd_frac": 0.15,
     "rer_epsilon": 1e-6,
@@ -1618,7 +1654,10 @@ _SEQUENCE_TRIAGE_DEFAULTS = {
 
 
 def _sequence_triage_kwargs(args: argparse.Namespace) -> dict[str, object]:
-    return {name: getattr(args, name) for name in _SEQUENCE_TRIAGE_ARG_NAMES}
+    return {
+        name: getattr(args, name, _SEQUENCE_TRIAGE_DEFAULTS.get(name))
+        for name in _SEQUENCE_TRIAGE_ARG_NAMES
+    }
 
 
 def _flatten_config(data: dict, *, prefix: str = "") -> dict[str, object]:
@@ -1927,6 +1966,10 @@ def cmd_make_meta_features(args: argparse.Namespace) -> None:
         meta_families=args.meta_families,
         out=args.out,
         pfam_feature_summary=args.pfam_feature_summary,
+        count_matrix=args.count_matrix,
+        count_matrix_cache=args.count_matrix_cache,
+        count_matrix_sep=args.count_matrix_sep,
+        matrix_read_batch_size=args.matrix_read_batch_size,
     )
     for key, value in outputs.items():
         print(f"Wrote {key}: {value}")
@@ -1952,28 +1995,7 @@ def _load_run_ridge_solver_module():
 
 
 def _scan_feature_metadata_path(args: argparse.Namespace) -> str | None:
-    if args.feature_metadata:
-        return args.feature_metadata
-    if not args.feature_type:
-        return None
-    matrix = pd.read_csv(args.feature_matrix, sep=args.feature_matrix_sep, nrows=0)
-    feature_id_col = matrix.columns[0]
-    ids = pd.read_csv(
-        args.feature_matrix,
-        sep=args.feature_matrix_sep,
-        usecols=[feature_id_col],
-        dtype=str,
-    )
-    meta = pd.DataFrame(
-        {
-            "feature_id": ids[feature_id_col].astype(str),
-            "feature_type": str(args.feature_type),
-        }
-    )
-    path = Path(args.out_csv).with_suffix(".feature_metadata.tsv")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    meta.to_csv(path, sep="\t", index=False)
-    return str(path)
+    return args.feature_metadata
 
 
 def cmd_scan(args: argparse.Namespace) -> None:
@@ -2009,6 +2031,39 @@ def cmd_scan(args: argparse.Namespace) -> None:
     ]
     if feature_metadata:
         argv.extend(["--feature-metadata", feature_metadata])
+    if args.feature_type:
+        argv.extend(["--feature-type", args.feature_type])
+    if args.feature_matrix_read_chunksize:
+        argv.extend(
+            [
+                "--feature-matrix-read-chunksize",
+                str(args.feature_matrix_read_chunksize),
+            ]
+        )
+    if args.matrix_cache:
+        argv.extend(["--matrix-cache", args.matrix_cache])
+    if args.build_matrix_cache:
+        argv.append("--build-matrix-cache")
+    if args.matrix_read_batch_size:
+        argv.extend(["--matrix-read-batch-size", str(args.matrix_read_batch_size)])
+    if args.matrix_cache_layout:
+        argv.extend(["--matrix-cache-layout", args.matrix_cache_layout])
+    if args.solver_backend:
+        argv.extend(["--solver-backend", args.solver_backend])
+    if args.max_pql_dim is not None:
+        argv.extend(["--max-pql-dim", str(args.max_pql_dim)])
+    if args.screen_batch_size is not None:
+        argv.extend(["--screen-batch-size", str(args.screen_batch_size)])
+    if args.pql_iterations is not None:
+        argv.extend(["--pql-iterations", str(args.pql_iterations)])
+    if args.solver_maxiter is not None:
+        argv.extend(["--solver-maxiter", str(args.solver_maxiter)])
+    if args.firth_policy:
+        argv.extend(["--firth-policy", args.firth_policy])
+    if args.firth_max_iter is not None:
+        argv.extend(["--firth-max-iter", str(args.firth_max_iter)])
+    if args.firth_tol is not None:
+        argv.extend(["--firth-tol", str(args.firth_tol)])
     if args.auto_rho:
         argv.append("--auto-rho")
     if args.resume:
@@ -2121,8 +2176,231 @@ def _value_counts(series: pd.Series) -> dict[str, int]:
     return {str(k): int(v) for k, v in series.fillna("NA").value_counts().items()}
 
 
+def _read_table_auto(path: str | Path) -> pd.DataFrame:
+    table_path = Path(path)
+    if table_path.suffix.lower() == ".parquet":
+        return pd.read_parquet(table_path)
+    return pd.read_csv(table_path)
+
+
+def _expand_table_inputs(inputs: Iterable[str | Path]) -> list[Path]:
+    paths: list[Path] = []
+    for item in inputs:
+        text = str(item)
+        matches = sorted(Path(p) for p in glob.glob(text))
+        paths.extend(matches if matches else [Path(text)])
+    return paths
+
+
+def _safe_numeric(values) -> pd.Series:
+    return pd.to_numeric(pd.Series(values), errors="coerce")
+
+
+def _null_depth_manual_rows(args: argparse.Namespace) -> list[dict[str, object]]:
+    current_q = float(args.current_q_floor)
+    current_n = int(args.current_null_pool_size)
+    reps = max(1, int(args.reps_per_bin))
+    rows: list[dict[str, object]] = []
+    for target_q in args.target_q:
+        required_n = required_null_pool_size_for_q_floor(
+            current_q, current_n, float(target_q)
+        )
+        recommended_n = (
+            int(np.ceil(required_n * (1.0 + float(args.safety_margin))))
+            if required_n >= 0
+            else -1
+        )
+        additional_n = max(0, required_n - current_n) if required_n >= 0 else -1
+        recommended_additional_n = (
+            max(0, recommended_n - current_n) if recommended_n >= 0 else -1
+        )
+        rows.append(
+            {
+                "source": "manual",
+                "test_mode": args.test_mode or "NA",
+                "calibration_bin": args.calibration_bin or "NA",
+                "row_count": 0,
+                "current_min_empirical_q": current_q,
+                "current_min_empirical_p": np.nan,
+                "current_null_pool_size": current_n,
+                "current_empirical_p_floor": empirical_p_floor(current_n),
+                "target_q_floor": float(target_q),
+                "required_null_pool_size": required_n,
+                "required_reps_per_bin": reps,
+                "required_perms_at_reps_per_bin": (
+                    int(np.ceil(required_n / reps)) if required_n >= 0 else -1
+                ),
+                "safety_margin": float(args.safety_margin),
+                "recommended_null_pool_size": recommended_n,
+                "recommended_perms_at_reps_per_bin": (
+                    int(np.ceil(recommended_n / reps)) if recommended_n >= 0 else -1
+                ),
+                "current_meets_target": bool(current_q <= float(target_q)),
+                "additional_null_pool_size": additional_n,
+                "additional_perms_at_reps_per_bin": (
+                    int(np.ceil(additional_n / reps)) if additional_n >= 0 else -1
+                ),
+                "recommended_additional_null_pool_size": recommended_additional_n,
+                "recommended_additional_perms_at_reps_per_bin": (
+                    int(np.ceil(recommended_additional_n / reps))
+                    if recommended_additional_n >= 0
+                    else -1
+                ),
+                "projected_q_floor_at_required": (
+                    projected_empirical_q_floor(current_q, current_n, required_n)
+                    if required_n >= 0
+                    else np.nan
+                ),
+            }
+        )
+    return rows
+
+
+def _null_depth_table_rows(
+    source: Path,
+    df: pd.DataFrame,
+    args: argparse.Namespace,
+) -> list[dict[str, object]]:
+    q_col = args.q_col
+    p_col = args.p_col
+    pool_col = args.pool_col
+    missing = [col for col in [q_col, pool_col] if col not in df.columns]
+    if missing:
+        raise SystemExit(f"{source}: missing required columns: {', '.join(missing)}")
+
+    group_cols = [
+        col
+        for col in [args.test_col, args.bin_col, pool_col]
+        if col and col in df.columns
+    ]
+    if not group_cols:
+        group_cols = [pool_col]
+
+    reps = max(1, int(args.reps_per_bin))
+    q_values = _safe_numeric(df[q_col])
+    p_values = _safe_numeric(df[p_col]) if p_col in df.columns else None
+    pools = _safe_numeric(df[pool_col])
+    work = df.copy()
+    work["__q"] = q_values
+    work["__pool"] = pools
+    if p_values is not None:
+        work["__p"] = p_values
+    work = work[np.isfinite(work["__q"]) & np.isfinite(work["__pool"])]
+    work = work[(work["__q"] >= 0.0) & (work["__q"] <= 1.0) & (work["__pool"] >= 0)]
+    if work.empty:
+        return []
+
+    rows: list[dict[str, object]] = []
+    grouped = work.groupby(group_cols, dropna=False, sort=True)
+    for key, sub in grouped:
+        key_tuple = key if isinstance(key, tuple) else (key,)
+        key_map = dict(zip(group_cols, key_tuple))
+        current_q = float(sub["__q"].min())
+        pool_size = int(np.nanmax(sub["__pool"]))
+        min_p = float(sub["__p"].min()) if "__p" in sub.columns else np.nan
+        base = {
+            "source": str(source),
+            "test_mode": str(key_map.get(args.test_col, "NA")),
+            "calibration_bin": str(key_map.get(args.bin_col, "NA")),
+            "row_count": int(len(sub)),
+            "current_min_empirical_q": current_q,
+            "current_min_empirical_p": min_p,
+            "current_null_pool_size": pool_size,
+            "current_empirical_p_floor": empirical_p_floor(pool_size),
+        }
+        for target_q in args.target_q:
+            required_n = required_null_pool_size_for_q_floor(
+                current_q, pool_size, float(target_q)
+            )
+            recommended_n = (
+                int(np.ceil(required_n * (1.0 + float(args.safety_margin))))
+                if required_n >= 0
+                else -1
+            )
+            additional_n = max(0, required_n - pool_size) if required_n >= 0 else -1
+            recommended_additional_n = (
+                max(0, recommended_n - pool_size) if recommended_n >= 0 else -1
+            )
+            rows.append(
+                {
+                    **base,
+                    "target_q_floor": float(target_q),
+                    "required_null_pool_size": required_n,
+                    "required_reps_per_bin": reps,
+                    "required_perms_at_reps_per_bin": (
+                        int(np.ceil(required_n / reps)) if required_n >= 0 else -1
+                    ),
+                    "safety_margin": float(args.safety_margin),
+                    "recommended_null_pool_size": recommended_n,
+                    "recommended_perms_at_reps_per_bin": (
+                        int(np.ceil(recommended_n / reps)) if recommended_n >= 0 else -1
+                    ),
+                    "current_meets_target": bool(current_q <= float(target_q)),
+                    "additional_null_pool_size": additional_n,
+                    "additional_perms_at_reps_per_bin": (
+                        int(np.ceil(additional_n / reps)) if additional_n >= 0 else -1
+                    ),
+                    "recommended_additional_null_pool_size": recommended_additional_n,
+                    "recommended_additional_perms_at_reps_per_bin": (
+                        int(np.ceil(recommended_additional_n / reps))
+                        if recommended_additional_n >= 0
+                        else -1
+                    ),
+                    "projected_q_floor_at_required": (
+                        projected_empirical_q_floor(current_q, pool_size, required_n)
+                        if required_n >= 0
+                        else np.nan
+                    ),
+                }
+            )
+    return rows
+
+
+def cmd_predict_null_depth(args: argparse.Namespace) -> None:
+    if float(args.safety_margin) < 0.0:
+        raise SystemExit("--safety-margin must be non-negative")
+    if int(args.reps_per_bin) <= 0:
+        raise SystemExit("--reps-per-bin must be positive")
+    if any(float(target) <= 0.0 or float(target) > 1.0 for target in args.target_q):
+        raise SystemExit("--target-q values must be in (0, 1]")
+
+    rows: list[dict[str, object]] = []
+    if args.results:
+        for path in _expand_table_inputs(args.results):
+            if not path.exists():
+                raise SystemExit(f"Results table not found: {path}")
+            rows.extend(_null_depth_table_rows(path, _read_table_auto(path), args))
+    else:
+        if args.current_q_floor is None or args.current_null_pool_size is None:
+            raise SystemExit(
+                "Provide --results, or provide both --current-q-floor and "
+                "--current-null-pool-size for manual projection."
+            )
+        rows.extend(_null_depth_manual_rows(args))
+
+    out_df = pd.DataFrame(rows)
+    if out_df.empty:
+        raise SystemExit("No finite empirical q/null-pool rows were available")
+    sort_cols = [
+        col
+        for col in ["source", "test_mode", "calibration_bin", "target_q_floor"]
+        if col in out_df.columns
+    ]
+    out_df = out_df.sort_values(sort_cols).reset_index(drop=True)
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.suffix.lower() == ".parquet":
+            out_df.to_parquet(out, index=False)
+        else:
+            out_df.to_csv(out, index=False)
+        print(f"Wrote null-depth projection: {out}")
+    else:
+        print(out_df.to_csv(index=False), end="")
+
+
 def cmd_summarize(args: argparse.Namespace) -> None:
-    df = pd.read_csv(args.results)
+    df = _read_table_auto(args.results)
     summary: dict[str, object] = {
         "results": str(args.results),
         "row_count": int(len(df)),
@@ -2295,6 +2573,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_meta.add_argument("--meta-families", required=True)
     p_meta.add_argument("--out", required=True)
     p_meta.add_argument("--pfam-feature-summary", default=None)
+    p_meta.add_argument("--count-matrix", default=None)
+    p_meta.add_argument("--count-matrix-cache", default=None)
+    p_meta.add_argument("--count-matrix-sep", default="\t")
+    p_meta.add_argument("--matrix-read-batch-size", type=int, default=20000)
     p_meta.set_defaults(func=cmd_make_meta_features)
 
     p_scan = sub.add_parser(
@@ -2306,10 +2588,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--feature-matrix-sep", default="\t")
     p_scan.add_argument("--feature-metadata", default=None)
     p_scan.add_argument("--feature-type", default=None)
+    p_scan.add_argument("--feature-matrix-read-chunksize", type=int, default=20000)
+    p_scan.add_argument("--matrix-cache", default=None)
+    p_scan.add_argument("--build-matrix-cache", action="store_true")
+    p_scan.add_argument("--matrix-read-batch-size", type=int, default=20000)
+    p_scan.add_argument(
+        "--matrix-cache-layout", choices=["dense", "sparse"], default="dense"
+    )
     p_scan.add_argument("--ridge-lambda", type=float, default=0.25)
     p_scan.add_argument("--neff-threshold", type=float, default=15.0)
     p_scan.add_argument("--rho-blend", type=float, default=0.0)
     p_scan.add_argument("--auto-rho", action="store_true")
+    p_scan.add_argument(
+        "--solver-backend",
+        choices=["auto", "exact_pql", "pc_ridge", "ridge", "pc_score", "reverse_score"],
+        default="auto",
+    )
+    p_scan.add_argument("--max-pql-dim", type=int, default=512)
+    p_scan.add_argument("--screen-batch-size", type=int, default=200)
+    p_scan.add_argument("--pql-iterations", type=int, default=3)
+    p_scan.add_argument("--solver-maxiter", type=int, default=1000)
+    p_scan.add_argument(
+        "--firth-policy",
+        choices=["always", "auto", "never"],
+        default="always",
+    )
+    p_scan.add_argument("--firth-max-iter", type=int, default=25)
+    p_scan.add_argument("--firth-tol", type=float, default=1e-5)
     p_scan.add_argument("--pad-length", type=int, default=0)
     p_scan.add_argument("--chunk-index", type=int, default=0)
     p_scan.add_argument("--n-chunks", type=int, default=1)
@@ -2360,6 +2665,61 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--null-input", default=None)
     p_apply.add_argument("--dry-run", action="store_true")
     p_apply.set_defaults(func=cmd_apply_null)
+
+    p_depth = sub.add_parser(
+        "predict-null-depth",
+        help="Project null draws needed to move empirical q-floors below targets.",
+    )
+    p_depth.add_argument(
+        "--results",
+        nargs="*",
+        default=None,
+        help="Calibrated result CSV/parquet tables or globs.",
+    )
+    p_depth.add_argument(
+        "--target-q",
+        type=float,
+        nargs="+",
+        default=[0.10, 0.05, 0.01],
+        help="Target empirical q-floor values.",
+    )
+    p_depth.add_argument(
+        "--reps-per-bin",
+        type=int,
+        default=10,
+        help="Representative features per bin for converting null pool size to permutations.",
+    )
+    p_depth.add_argument(
+        "--safety-margin",
+        type=float,
+        default=0.05,
+        help="Fractional overshoot applied to recommended null depth (default: 0.05).",
+    )
+    p_depth.add_argument("--q-col", default="empirical_q")
+    p_depth.add_argument("--p-col", default="empirical_p")
+    p_depth.add_argument("--pool-col", default="calibration_null_pool_size")
+    p_depth.add_argument("--test-col", default="test_mode")
+    p_depth.add_argument("--bin-col", default="calibration_bin")
+    p_depth.add_argument(
+        "--current-q-floor",
+        type=float,
+        default=None,
+        help="Manual mode: current minimum empirical q/floor.",
+    )
+    p_depth.add_argument(
+        "--current-null-pool-size",
+        type=int,
+        default=None,
+        help="Manual mode: current null pool size.",
+    )
+    p_depth.add_argument("--test-mode", default=None, help="Manual mode label.")
+    p_depth.add_argument("--calibration-bin", default=None, help="Manual mode label.")
+    p_depth.add_argument(
+        "--out",
+        default=None,
+        help="Output CSV or parquet. Defaults to CSV on stdout.",
+    )
+    p_depth.set_defaults(func=cmd_predict_null_depth)
 
     p_summary = sub.add_parser(
         "summarize",
@@ -2700,6 +3060,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodescan.add_argument("--neff-threshold", type=float, default=None)
     p_nodescan.add_argument("--rho-blend", type=float, default=None)
     p_nodescan.add_argument("--pad-length", type=int, default=None)
+    p_nodescan.add_argument(
+        "--node-solver-backend",
+        choices=["auto", "exact_pql", "pc_ridge", "ridge"],
+        default=None,
+        help="Backend for exact node membership fits; defaults to auto.",
+    )
+    p_nodescan.add_argument(
+        "--node-use-firth",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Apply Firth bias correction to Bernoulli node fits.",
+    )
+    p_nodescan.add_argument("--node-pql-iterations", type=int, default=None)
+    p_nodescan.add_argument("--node-solver-maxiter", type=int, default=None)
+    p_nodescan.add_argument("--node-max-pql-dim", type=int, default=None)
     p_nodescan.add_argument("--seed", type=int, default=None)
     p_nodescan.add_argument(
         "--run-stepwise", action=argparse.BooleanOptionalAction, default=None
@@ -2792,7 +3167,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional raw count matrix for secondary constant-copy metadata.",
     )
+    p_seq.add_argument(
+        "--count-matrix-cache",
+        default=None,
+        help="Optional MatrixStore cache for raw count matrix row lookup.",
+    )
     p_seq.add_argument("--count-matrix-sep", default=None)
+    p_seq.add_argument("--matrix-read-batch-size", type=int, default=None)
     p_seq.add_argument("--min-prevalence", type=float, default=None)
     p_seq.add_argument("--length-sd-frac", type=float, default=None)
     p_seq.add_argument("--rer-epsilon", type=float, default=None)

@@ -174,6 +174,83 @@ def _pql_newton_step_dynamic(
 
 
 @functools.partial(jit, static_argnames=("family", "clamp_small_sigma"))
+def _pql_grad_hess_loss_dynamic(
+    params: Array,
+    x_pheno: Array,
+    y: Array,
+    L_phylo: Array,
+    offset: Array,
+    mask: Array,
+    covariates: Array,
+    weights: Array,
+    ridge_lambda: float,
+    ridge_lambda_cov: float,
+    focal_ridge_lambda: float,
+    family: Family,
+    clamp_small_sigma: bool,
+) -> tuple[Array, Array, Array, Array]:
+    loss_args = (
+        x_pheno,
+        y,
+        L_phylo,
+        offset,
+        mask,
+        covariates,
+        weights,
+        ridge_lambda,
+        ridge_lambda_cov,
+        focal_ridge_lambda,
+        family,
+        clamp_small_sigma,
+    )
+    loss_val = _pql_loss_dynamic(params, *loss_args)
+    grad_val = jax.grad(_pql_loss_dynamic)(params, *loss_args)
+    hess_val = jax.hessian(_pql_loss_dynamic)(params, *loss_args)
+    return loss_val, grad_val, hess_val, jnp.max(jnp.abs(grad_val))
+
+
+@functools.partial(jit, static_argnames=("family", "clamp_small_sigma"))
+def _pql_newton_step_from_hess_dynamic(
+    params: Array,
+    grad_val: Array,
+    hess_val: Array,
+    damping: float,
+    x_pheno: Array,
+    y: Array,
+    L_phylo: Array,
+    offset: Array,
+    mask: Array,
+    covariates: Array,
+    weights: Array,
+    ridge_lambda: float,
+    ridge_lambda_cov: float,
+    focal_ridge_lambda: float,
+    family: Family,
+    clamp_small_sigma: bool,
+) -> tuple[Array, Array]:
+    H_damp = hess_val + damping * jnp.eye(hess_val.shape[0])
+    L_H = jnp.linalg.cholesky(H_damp)
+    step = jsp.linalg.cho_solve((L_H, True), -grad_val)
+    new_params = params + step
+    loss_new = _pql_loss_dynamic(
+        new_params,
+        x_pheno,
+        y,
+        L_phylo,
+        offset,
+        mask,
+        covariates,
+        weights,
+        ridge_lambda,
+        ridge_lambda_cov,
+        focal_ridge_lambda,
+        family,
+        clamp_small_sigma,
+    )
+    return new_params, loss_new
+
+
+@functools.partial(jit, static_argnames=("family", "clamp_small_sigma"))
 def _pql_grad_hess_dynamic(
     params: Array,
     x_pheno: Array,

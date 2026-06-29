@@ -35,6 +35,12 @@ NODE_NULL_COLUMNS = [
 ]
 
 
+def node_solver_strategy(config: "NodeScanConfig") -> str:
+    backend = str(config.node_solver_backend)
+    firth = "firth" if bool(config.node_use_firth) else "no_firth"
+    return f"{backend}_pql_{firth}_guard"
+
+
 @dataclass
 class NodeScanConfig:
     min_clade_size: int = 3
@@ -55,6 +61,11 @@ class NodeScanConfig:
     neff_threshold: float = 15.0
     rho_blend: float = 0.0
     pad_length: int | None = None
+    node_solver_backend: str = "auto"
+    node_use_firth: bool = True
+    node_pql_iterations: int = 3
+    node_solver_maxiter: int = 1000
+    node_max_pql_dim: int = 512
     seed: int = 0
     run_stepwise: bool = True
     stepwise_alpha: float = 0.05
@@ -240,6 +251,9 @@ def _raw_prefilter_candidates(
 
 
 _JAX_SCREEN_FN = None
+_CLADE_BLOCK_CACHE: dict[
+    tuple[str, int | None, int, tuple[str, ...]], list[list[int]]
+] = {}
 
 
 def _next_power_of_two(value: int) -> int:
@@ -300,6 +314,52 @@ def _get_jax_screen_fn():
 
     _JAX_SCREEN_FN = _screen
     return _JAX_SCREEN_FN
+
+
+def _derive_clade_blocks_cached(
+    species_tree: str | Path,
+    carrier_species: Sequence[str],
+    target_blocks: int,
+) -> list[list[int]]:
+    """Return clade-shuffle blocks with a worker-local species-tree cache."""
+
+    tree_path = Path(species_tree)
+    try:
+        tree_key = str(tree_path.resolve())
+    except OSError:
+        tree_key = str(tree_path)
+    try:
+        mtime_ns = tree_path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    key = (
+        tree_key,
+        mtime_ns,
+        int(target_blocks),
+        tuple(str(s) for s in carrier_species),
+    )
+    cached = _CLADE_BLOCK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    blocks = _derive_clade_blocks_uncached(
+        str(species_tree), carrier_species, target_blocks=int(target_blocks)
+    )
+    if len(_CLADE_BLOCK_CACHE) > 4096:
+        _CLADE_BLOCK_CACHE.clear()
+    _CLADE_BLOCK_CACHE[key] = blocks
+    return blocks
+
+
+def _derive_clade_blocks_uncached(
+    species_tree_file: str,
+    species_list: Sequence[str],
+    target_blocks: int,
+) -> list[list[int]]:
+    from orthoglmm.permutation import derive_clade_blocks
+
+    return derive_clade_blocks(
+        species_tree_file, species_list, target_blocks=target_blocks
+    )
 
 
 def jax_ridge_screen_nodes(
@@ -461,7 +521,11 @@ def _solver_options(config: NodeScanConfig) -> SolverOptions:
         ridge_lambda=float(config.ridge_lambda),
         focal_ridge_lambda=float(config.focal_ridge_lambda),
         firth_ridge_lambda=float(config.focal_ridge_lambda),
-        use_firth=True,
+        use_firth=bool(config.node_use_firth),
+        pql_iterations=int(config.node_pql_iterations),
+        maxiter=int(config.node_solver_maxiter),
+        max_pql_dim=int(config.node_max_pql_dim),
+        solver_backend=str(config.node_solver_backend),
     )
 
 
@@ -493,6 +557,7 @@ def fit_node_membership(
         options=_solver_options(config),
         rho_blend=float(config.rho_blend),
         pad_to_n=int(pad_target),
+        solver_backend=str(config.node_solver_backend),
     )
 
 
@@ -681,10 +746,8 @@ def scan_gene_tree_nulls_only(
         [cand.mask.astype(float) for cand in eligible_candidates]
     )
 
-    from orthoglmm.permutation import derive_clade_blocks
-
-    blocks = derive_clade_blocks(
-        str(species_tree), carrier_species, target_blocks=int(config.clade_blocks)
+    blocks = _derive_clade_blocks_cached(
+        species_tree, carrier_species, target_blocks=int(config.clade_blocks)
     )
     null_stats, null_indices = _null_max_stats(
         candidates=eligible_candidates,
@@ -797,10 +860,8 @@ def scan_gene_tree(
         screen_meta=screen_meta,
     )
 
-    from orthoglmm.permutation import derive_clade_blocks
-
-    blocks = derive_clade_blocks(
-        str(species_tree), carrier_species, target_blocks=int(config.clade_blocks)
+    blocks = _derive_clade_blocks_cached(
+        species_tree, carrier_species, target_blocks=int(config.clade_blocks)
     )
     base_seed = _stable_seed(og_id, config.seed)
     null_stats, null_indices = _null_max_stats(
@@ -850,7 +911,12 @@ def scan_gene_tree(
         "best_node_p_out": best_row.get("p_out"),
         "null_perms": int(config.node_null_perms),
         "min_p_resolution": float(1.0 / (1.0 + int(config.node_null_perms))),
-        "solver_strategy": "ridge_pql_firth_guard",
+        "solver_strategy": node_solver_strategy(config),
+        "node_solver_backend": str(config.node_solver_backend),
+        "node_use_firth": bool(config.node_use_firth),
+        "node_pql_iterations": int(config.node_pql_iterations),
+        "node_solver_maxiter": int(config.node_solver_maxiter),
+        "node_max_pql_dim": int(config.node_max_pql_dim),
         "node_screen_backend": str(config.node_screen_backend),
         "node_screen_topk": int(config.node_screen_topk),
     }
@@ -1119,7 +1185,7 @@ def run_node_scan(
         "workers": int(workers),
         "species_tree": str(species_tree),
         "prep_npz": str(prep_npz),
-        "solver_strategy": "ridge_pql_firth_guard",
+        "solver_strategy": node_solver_strategy(config),
         "null_scheme": "fixed_trait_clade_node_matrix_row_shuffle",
     }
     outputs["meta"].write_text(json.dumps(meta, indent=2))
@@ -1207,6 +1273,7 @@ def run_node_scan_fit_shard(
                 "node_null_shard_index": int(shard_index),
                 "node_null_n_shards": int(n_shards),
                 "perm_indices": [int(x) for x in perm_indices],
+                "solver_strategy": node_solver_strategy(config),
                 "null_scheme": "fixed_trait_clade_node_matrix_row_shuffle",
             },
             indent=2,
@@ -1275,6 +1342,7 @@ def run_node_scan_null_shard(
                 "node_null_shard_index": int(shard_index),
                 "node_null_n_shards": int(n_shards),
                 "perm_indices": [int(x) for x in perm_indices],
+                "solver_strategy": node_solver_strategy(config),
                 "null_scheme": "fixed_trait_clade_node_matrix_row_shuffle",
             },
             indent=2,

@@ -96,6 +96,24 @@ def test_solve_ridge_fallback_with_covariates_and_weights_gaussian():
     assert np.isfinite(out["se_beta"])
 
 
+def test_solve_ridge_fallback_filters_nan_covariate_before_sklearn():
+    x = np.linspace(-1.0, 1.0, 8)
+    y = np.array([0.0, 1.0] * 4, dtype=float)
+    cov = np.ones((8, 1), dtype=float)
+    cov[2, 0] = np.nan
+
+    out = solver.solve_ridge_fallback(
+        x, y, family="bernoulli", ridge_lambda=0.2, covariates=cov
+    )
+
+    if out.get("error") == "sklearn not installed":
+        return
+    assert out["n_input_observations"] == 8
+    assert out["n_solver_observations"] == 7
+    assert out["n_solver_dropped_nonfinite"] == 1
+    assert "Input X contains NaN" not in str(out.get("error", ""))
+
+
 def test_solve_ridge_fallback_covariate_shape_mismatch_raises():
     x = np.zeros(5, dtype=float)
     y = np.zeros(5, dtype=float)

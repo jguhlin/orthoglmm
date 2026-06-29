@@ -88,6 +88,78 @@ def _warm_start(x_np: np.ndarray, y_np: np.ndarray, family: Family) -> np.ndarra
     return np.zeros(2, dtype=np.float64)
 
 
+def _failed_fallback_result(
+    error: str,
+    *,
+    method: str = "fallback_ridge",
+    n_input_observations: int,
+    n_solver_observations: int,
+    n_solver_dropped_nonfinite: int = 0,
+) -> dict:
+    return {
+        "beta": float("nan"),
+        "se_beta": float("nan"),
+        "z_beta": float("nan"),
+        "wald_p": float("nan"),
+        "p_value": float("nan"),
+        "sigma_phylo": 0.0,
+        "converged": False,
+        "success": False,
+        "max_grad": float("nan"),
+        "n_iter": 0,
+        "fun": float("nan"),
+        "hessian_ok": False,
+        "method": method,
+        "error": error,
+        "n_input_observations": int(n_input_observations),
+        "n_solver_observations": int(n_solver_observations),
+        "n_solver_dropped_nonfinite": int(n_solver_dropped_nonfinite),
+    }
+
+
+def _finite_fallback_inputs(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    covariates: Optional[np.ndarray],
+    sample_weight: Optional[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], dict]:
+    n_input = int(x_arr.shape[0])
+    mask = np.isfinite(x_arr) & np.isfinite(y_arr)
+    cov_np = None
+    if covariates is not None:
+        cov_np = np.asarray(covariates, dtype=float)
+        if cov_np.ndim == 1:
+            cov_np = cov_np.reshape(-1, 1)
+        if cov_np.shape[0] != n_input:
+            raise ValueError(
+                f"covariates shape {cov_np.shape} does not match n={n_input}"
+            )
+        mask &= np.all(np.isfinite(cov_np), axis=1)
+    sw = None
+    if sample_weight is not None:
+        sw = np.asarray(sample_weight, dtype=float).reshape(-1)
+        if sw.shape[0] != n_input:
+            raise ValueError(
+                f"sample_weight length {sw.shape[0]} does not match n={n_input}"
+            )
+        mask &= np.isfinite(sw)
+
+    diag = {
+        "n_input_observations": n_input,
+        "n_solver_observations": int(np.sum(mask)),
+        "n_solver_dropped_nonfinite": int(n_input - np.sum(mask)),
+    }
+    if np.all(mask):
+        return x_arr, y_arr, cov_np, sw, diag
+    return (
+        x_arr[mask],
+        y_arr[mask],
+        None if cov_np is None else cov_np[mask],
+        None if sw is None else sw[mask],
+        diag,
+    )
+
+
 def solve_ridge_fallback(
     x_pheno: np.ndarray,
     y: np.ndarray,
@@ -105,28 +177,34 @@ def solve_ridge_fallback(
         raise ValueError(
             f"x_pheno length {x_arr.shape[0]} != y length {y_arr.shape[0]}"
         )
+    x_arr, y_arr, cov_np, sw, input_diag = _finite_fallback_inputs(
+        x_arr, y_arr, covariates, sample_weight
+    )
+    if x_arr.size < 3:
+        return _failed_fallback_result(
+            "fewer than three finite observations after filtering",
+            n_input_observations=input_diag["n_input_observations"],
+            n_solver_observations=input_diag["n_solver_observations"],
+            n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
+        )
 
     x_vec = x_arr.reshape(-1, 1)
     feature_cols = [x_vec]
-    if covariates is not None:
-        cov_np = np.asarray(covariates, dtype=float)
-        if cov_np.ndim == 1:
-            cov_np = cov_np.reshape(-1, 1)
-        if cov_np.shape[0] != x_arr.shape[0]:
-            raise ValueError(
-                f"covariates shape {cov_np.shape} does not match n={x_arr.shape[0]}"
-            )
+    if cov_np is not None:
         feature_cols.append(cov_np)
     X_feat = np.hstack(feature_cols)
 
-    sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
-    if sw is not None and sw.shape[0] != x_arr.shape[0]:
-        raise ValueError(
-            f"sample_weight length {sw.shape[0]} does not match n={x_arr.shape[0]}"
-        )
     if family == "bernoulli":
         if LogisticRegression is None:
             return {"error": "sklearn not installed", "method": "fallback_ridge"}
+        vals = np.unique(y_arr[np.isfinite(y_arr)])
+        if vals.size < 2:
+            return _failed_fallback_result(
+                "bernoulli response has fewer than two classes after filtering",
+                n_input_observations=input_diag["n_input_observations"],
+                n_solver_observations=input_diag["n_solver_observations"],
+                n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
+            )
         C_val = 1.0 / max(ridge_lambda, 1e-4)
         model = LogisticRegression(
             fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500
@@ -208,6 +286,7 @@ def solve_ridge_fallback(
         "fun": 0.0,
         "hessian_ok": True,
         "method": "fallback_ridge",
+        **input_diag,
     }
 
 

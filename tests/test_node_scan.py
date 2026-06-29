@@ -223,6 +223,62 @@ def test_jax_ridge_screen_auto_expands_too_small_pad_width():
     np.testing.assert_allclose(z_score, exp_z, rtol=1e-9, atol=1e-9)
 
 
+def test_fit_node_membership_forwards_solver_controls(monkeypatch):
+    captured = {}
+
+    def fake_solve_glmm_robust(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        opts = kwargs["options"]
+        captured["options"] = opts
+        return {
+            "z_beta": 1.2,
+            "beta": 0.4,
+            "se_beta": 0.3,
+            "wald_p": 0.2,
+            "converged": True,
+            "solver_method": "ridge",
+            "solver_condition": "backend_ridge",
+            "n_eff": np.nan,
+        }
+
+    import orthoglmm.solver_robust as solver_robust
+
+    monkeypatch.setattr(solver_robust, "solve_glmm_robust", fake_solve_glmm_robust)
+    config = NodeScanConfig(
+        node_solver_backend="ridge",
+        node_use_firth=False,
+        node_pql_iterations=2,
+        node_solver_maxiter=123,
+        node_max_pql_dim=321,
+        ridge_lambda=0.07,
+        focal_ridge_lambda=0.008,
+        neff_threshold=22.0,
+        rho_blend=0.1,
+        pad_length=16,
+    )
+
+    out = node_scan_mod.fit_node_membership(
+        np.array([0, 1, 1, 0], dtype=float),
+        np.array([0, 1, 1, 0], dtype=float),
+        np.eye(4),
+        covariates=None,
+        weights=None,
+        config=config,
+    )
+
+    assert out["solver_condition"] == "backend_ridge"
+    assert captured["kwargs"]["solver_backend"] == "ridge"
+    assert captured["kwargs"]["pad_to_n"] == 16
+    assert captured["kwargs"]["neff_threshold"] == 22.0
+    assert captured["kwargs"]["rho_blend"] == 0.1
+    assert captured["options"].use_firth is False
+    assert captured["options"].pql_iterations == 2
+    assert captured["options"].maxiter == 123
+    assert captured["options"].max_pql_dim == 321
+    assert captured["options"].solver_backend == "ridge"
+
+
 @settings(max_examples=30, deadline=None)
 @given(st.data())
 def test_jax_ridge_screen_property_matches_independent_numpy_irls(data):
@@ -688,6 +744,64 @@ def test_node_scan_parallel_null_only_keeps_all_worker_rows(tmp_path):
 
     assert len(parallel_nulls) == 2
     pd.testing.assert_frame_equal(sequential_nulls, parallel_nulls)
+
+
+def test_node_scan_null_only_reuses_clade_block_cache(tmp_path, monkeypatch):
+    tree1 = tmp_path / "OG0001_tree.txt"
+    tree2 = tmp_path / "OG0002_tree.txt"
+    newick = "((A_a_g1.t1,B_b_g1.t1,C_c_g1.t1),(D_d_g1.t1,E_e_g1.t1,F_f_g1.t1),(G_g_g1.t1,H_h_g1.t1));"
+    tree1.write_text(newick)
+    tree2.write_text(newick)
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{tree1}\n{tree2}\n")
+    species_tree = tmp_path / "species.tre"
+    species_tree.write_text("((A_a,B_b,C_c),(D_d,E_e,F_f),(G_g,H_h));")
+    species = np.array(
+        ["A_a", "B_b", "C_c", "D_d", "E_e", "F_f", "G_g", "H_h"], dtype=object
+    )
+    prep_npz = tmp_path / "prep.npz"
+    np.savez(
+        prep_npz,
+        species_list=species,
+        phenotype=np.array([1, 1, 1, 0, 0, 0, 0, 0], dtype=float),
+        phylo_cov=np.eye(len(species), dtype=float),
+    )
+    calls = 0
+    original = node_scan_mod._derive_clade_blocks_uncached
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    node_scan_mod._CLADE_BLOCK_CACHE.clear()
+    monkeypatch.setattr(node_scan_mod, "_derive_clade_blocks_uncached", counted)
+    config = NodeScanConfig(
+        min_clade_size=2,
+        min_out_size=2,
+        min_total_positives=2,
+        node_prefilter_topk=1,
+        node_null_perms=2,
+        node_prune_similarity=1.0,
+        neff_threshold=999.0,
+        run_stepwise=False,
+        seed=23,
+    )
+
+    out = run_node_scan_null_shard(
+        prep_npz=prep_npz,
+        species_tree=species_tree,
+        gene_tree_list=str(tree_list),
+        out_prefix=tmp_path / "null_cached",
+        shard_index=0,
+        n_shards=1,
+        config=config,
+        workers=1,
+    )
+
+    assert calls == 1
+    assert len(pd.read_csv(out["nulls"])) == 4
+    node_scan_mod._CLADE_BLOCK_CACHE.clear()
 
 
 def test_node_scan_parallel_workers_match_sequential(tmp_path):

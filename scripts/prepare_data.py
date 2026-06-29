@@ -30,19 +30,31 @@ def main(args: argparse.Namespace) -> None:
         covariate_columns=args.covariate_columns,
         bridge_scale=args.bridge_scale,
         bridge_r2_disable=args.bridge_r2_disable,
+        bridge_mode="off" if args.large_n_mode else args.bridge_mode,
     )
 
-    lam_hat, lam_res = estimate_pagels_lambda(prep["phenotype"], prep["phylo_cov"])
-    n_eff = calculate_neff_from_cov(prep["phylo_cov"])
+    if args.large_n_mode:
+        lam_hat, lam_res = float("nan"), {"status": "skipped_large_n"}
+        n_eff = float("nan")
+    else:
+        lam_hat, lam_res = estimate_pagels_lambda(prep["phenotype"], prep["phylo_cov"])
+        n_eff = calculate_neff_from_cov(prep["phylo_cov"])
 
     # PC covariates for low n_eff cases
     pc_cov = None
     if args.pc_k > 0:
         try:
-            w, v = np.linalg.eigh(prep["phylo_cov"])
-            order = np.argsort(w)[::-1]
-            pcs = v[:, order[: args.pc_k]]
-            pc_cov = pcs
+            if args.large_n_mode:
+                from scipy.sparse.linalg import eigsh
+
+                k = min(int(args.pc_k), max(1, prep["phylo_cov"].shape[0] - 2))
+                _w, v = eigsh(prep["phylo_cov"], k=k, which="LA")
+                pc_cov = v
+            else:
+                w, v = np.linalg.eigh(prep["phylo_cov"])
+                order = np.argsort(w)[::-1]
+                pcs = v[:, order[: args.pc_k]]
+                pc_cov = pcs
         except Exception:
             pc_cov = None
 
@@ -113,6 +125,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--bridge-scale", type=float, default=5.0)
     p.add_argument("--bridge-r2-disable", type=float, default=0.95)
+    p.add_argument(
+        "--bridge-mode",
+        choices=["dense", "off"],
+        default="dense",
+        help="Bridge-weight mode; dense preserves current behavior, off writes unit weights",
+    )
+    p.add_argument(
+        "--large-n-mode",
+        action="store_true",
+        help="Skip dense lambda/n_eff/bridge prep and use sparse PC extraction",
+    )
     p.add_argument(
         "--pc-k",
         type=int,

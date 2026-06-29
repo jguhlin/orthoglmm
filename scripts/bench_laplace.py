@@ -8,14 +8,22 @@ informational, not scientific.
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 try:  # pragma: no cover - optional dependency
+    from orthoglmm.solver_types import SolverOptions
     from orthoglmm.solver_robust import solve_glmm_robust
 except Exception as exc:  # pragma: no cover
+    SolverOptions = None
     solve_glmm_robust = None
     _IMPORT_ERROR = exc
 else:
@@ -30,6 +38,11 @@ class BenchConfig:
     ridge_lambda: float = 0.25
     rho_blend: float = 0.0
     neff_threshold: float = 15.0
+    pql_iterations: int = 3
+    solver_maxiter: int = 1000
+    firth_policy: str = "always"
+    firth_max_iter: int = 25
+    firth_tol: float = 1e-5
 
 
 def make_psd(n: int, jitter: float = 1e-3) -> np.ndarray:
@@ -53,6 +66,14 @@ def gen_data(cfg: BenchConfig):
 
 def run_once(cfg: BenchConfig):
     x_pheno, y, cov = gen_data(cfg)
+    options = SolverOptions(
+        pql_iterations=cfg.pql_iterations,
+        maxiter=cfg.solver_maxiter,
+        firth_policy=cfg.firth_policy,
+        use_firth=cfg.firth_policy != "never",
+        firth_max_iter=cfg.firth_max_iter,
+        firth_tol=cfg.firth_tol,
+    )
     return solve_glmm_robust(
         x_pheno,
         y,
@@ -61,6 +82,7 @@ def run_once(cfg: BenchConfig):
         ridge_lambda=cfg.ridge_lambda,
         rho_blend=cfg.rho_blend,
         neff_threshold=cfg.neff_threshold,
+        options=options,
     )
 
 
@@ -88,6 +110,11 @@ def benchmark(cfg: BenchConfig):
         "ridge_lambda": cfg.ridge_lambda,
         "rho_blend": cfg.rho_blend,
         "neff_threshold": cfg.neff_threshold,
+        "pql_iterations": cfg.pql_iterations,
+        "solver_maxiter": cfg.solver_maxiter,
+        "firth_policy": cfg.firth_policy,
+        "firth_max_iter": cfg.firth_max_iter,
+        "firth_tol": cfg.firth_tol,
         "seconds": elapsed,
         "per_run_sec": elapsed / cfg.reps,
         "median_z": float(np.nanmedian(zs)),
@@ -107,6 +134,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ridge-lambda", type=float, default=0.25)
     p.add_argument("--rho-blend", type=float, default=0.0)
     p.add_argument("--neff-threshold", type=float, default=15.0)
+    p.add_argument("--pql-iterations", type=int, default=3)
+    p.add_argument("--solver-maxiter", type=int, default=1000)
+    p.add_argument(
+        "--firth-policy",
+        choices=["always", "auto", "never"],
+        default="always",
+    )
+    p.add_argument("--firth-max-iter", type=int, default=25)
+    p.add_argument("--firth-tol", type=float, default=1e-5)
     return p
 
 
@@ -119,6 +155,11 @@ def main(argv: list[str] | None = None) -> int:
         ridge_lambda=args.ridge_lambda,
         rho_blend=args.rho_blend,
         neff_threshold=args.neff_threshold,
+        pql_iterations=args.pql_iterations,
+        solver_maxiter=args.solver_maxiter,
+        firth_policy=args.firth_policy,
+        firth_max_iter=args.firth_max_iter,
+        firth_tol=args.firth_tol,
     )
     stats = benchmark(cfg)
     print(

@@ -8,7 +8,9 @@ from orthoglmm import statistics as stat_helpers
 from orthoglmm.statistics import (
     _average_ranks,
     bh_fdr,
+    bh_fdr_testable_neutral,
     covariance_to_correlation,
+    empirical_p_floor,
     lambda_gc_from_p,
     lambda_gc_from_z,
     lambda_tail_from_chi2,
@@ -21,7 +23,9 @@ from orthoglmm.statistics import (
     mid_p_lower_array,
     mid_p_upper,
     mid_p_upper_array,
+    projected_empirical_q_floor,
     rank_inverse_normal,
+    required_null_pool_size_for_q_floor,
     storey_qvalues,
     two_sided_p_from_z,
     uniform_ks,
@@ -164,6 +168,21 @@ def test_bh_fdr_matches_statsmodels_and_preserves_invalid_values():
     np.testing.assert_allclose(out[valid], expected, rtol=0, atol=1e-12)
 
 
+def test_bh_fdr_testable_neutral_excludes_untestable_rows_from_denominator():
+    p = np.array([0.01, 0.5, 1.0, np.nan, 0.02, -0.1], dtype=float)
+    testable = np.array([True, False, False, True, True, True])
+
+    out = bh_fdr_testable_neutral(p, testable)
+    valid_testable = np.array([True, False, False, False, True, False])
+    expected = multipletests(p[valid_testable], method="fdr_bh")[1]
+
+    np.testing.assert_allclose(out[valid_testable], expected, rtol=0, atol=1e-12)
+    assert out[1] == 1.0
+    assert out[2] == 1.0
+    assert np.isnan(out[3])
+    assert np.isnan(out[5])
+
+
 def test_storey_qvalues_match_explicit_formula_and_preserve_invalid_values():
     p = np.array([0.01, 0.2, 0.8, np.nan, -1.0, 1.0, np.inf], dtype=float)
     lam = 0.5
@@ -245,6 +264,30 @@ def test_mid_p_upper_matches_manual_formula_and_vectorized_helper():
     assert np.isnan(mid_p_upper(np.nan, pool))
     assert np.isnan(mid_p_upper("bad", pool))
     assert np.isnan(mid_p_upper(1.0, [np.nan, np.inf]))
+
+
+def test_null_depth_projection_matches_explicit_empirical_floor_formula():
+    current_q = 0.486
+    current_n = 200
+    target_q = 0.01
+
+    expected_required = int(np.ceil(current_q * (current_n + 1.0) / target_q - 1.0))
+    assert empirical_p_floor(current_n) == 1.0 / 201.0
+    assert (
+        required_null_pool_size_for_q_floor(current_q, current_n, target_q)
+        == expected_required
+    )
+    expected_projected = current_q * (current_n + 1.0) / (expected_required + 1.0)
+    np.testing.assert_allclose(
+        projected_empirical_q_floor(current_q, current_n, expected_required),
+        expected_projected,
+        rtol=0,
+        atol=1e-12,
+    )
+    assert expected_projected <= target_q
+    assert np.isnan(empirical_p_floor(np.nan))
+    assert required_null_pool_size_for_q_floor(np.nan, current_n, target_q) == -1
+    assert np.isnan(projected_empirical_q_floor(current_q, -1, expected_required))
 
 
 def test_mid_p_array_helpers_match_scalar_formulas():

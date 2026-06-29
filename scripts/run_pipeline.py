@@ -143,6 +143,23 @@ def _append_calibration_gene_source(
     return _append_gene_source(cmd, args)
 
 
+def _append_matrix_options(cmd: list[str], args: argparse.Namespace) -> list[str]:
+    """Append matrix streaming/cache flags shared by solver and calibrator."""
+
+    if getattr(args, "matrix_cache", None):
+        cmd += ["--matrix-cache", args.matrix_cache]
+    if getattr(args, "matrix_read_batch_size", None):
+        cmd += ["--matrix-read-batch-size", str(args.matrix_read_batch_size)]
+    if getattr(args, "feature_matrix_read_chunksize", None):
+        cmd += [
+            "--feature-matrix-read-chunksize",
+            str(args.feature_matrix_read_chunksize),
+        ]
+    if getattr(args, "matrix_cache_layout", None):
+        cmd += ["--matrix-cache-layout", args.matrix_cache_layout]
+    return cmd
+
+
 def _resolve_pipeline_solver_null_scheme(args: argparse.Namespace) -> str:
     """Resolve pipeline-level automatic calibration scheme selection."""
 
@@ -208,6 +225,23 @@ def build_solver_command(
         "--out-meta",
         solver_meta,
     ]
+    if getattr(args, "build_matrix_cache", False):
+        cmd += ["--build-matrix-cache"]
+    _append_matrix_options(cmd, args)
+    if getattr(args, "solver_backend", None):
+        cmd += ["--solver-backend", args.solver_backend]
+    if getattr(args, "max_pql_dim", None) is not None:
+        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
+    if getattr(args, "pql_iterations", None) is not None:
+        cmd += ["--pql-iterations", str(args.pql_iterations)]
+    if getattr(args, "solver_maxiter", None) is not None:
+        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
+    if getattr(args, "firth_policy", None):
+        cmd += ["--firth-policy", args.firth_policy]
+    if getattr(args, "firth_max_iter", None) is not None:
+        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
+    if getattr(args, "firth_tol", None) is not None:
+        cmd += ["--firth-tol", str(args.firth_tol)]
     return _append_gene_source(cmd, args)
 
 
@@ -258,6 +292,21 @@ def build_calibrate_command(
         cal_prefix,
     ]
     _append_calibration_gene_source(cmd, args)
+    _append_matrix_options(cmd, args)
+    if getattr(args, "solver_backend", None):
+        cmd += ["--solver-backend", args.solver_backend]
+    if getattr(args, "max_pql_dim", None) is not None:
+        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
+    if getattr(args, "pql_iterations", None) is not None:
+        cmd += ["--pql-iterations", str(args.pql_iterations)]
+    if getattr(args, "solver_maxiter", None) is not None:
+        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
+    if getattr(args, "firth_policy", None):
+        cmd += ["--firth-policy", args.firth_policy]
+    if getattr(args, "firth_max_iter", None) is not None:
+        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
+    if getattr(args, "firth_tol", None) is not None:
+        cmd += ["--firth-tol", str(args.firth_tol)]
     resolved_scheme = _resolve_pipeline_solver_null_scheme(args)
     if args.species_tree and resolved_scheme in {"clade", "fixed_trait_clade"}:
         cmd += ["--species-tree", args.species_tree]
@@ -664,6 +713,34 @@ Examples:
         help="Optional feature metadata TSV for --feature-matrix",
     )
     genes.add_argument(
+        "--matrix-cache",
+        default=None,
+        help="Optional matrix cache directory for count/feature matrix scans",
+    )
+    genes.add_argument(
+        "--build-matrix-cache",
+        action="store_true",
+        help="Build/update --matrix-cache before the solver step",
+    )
+    genes.add_argument(
+        "--matrix-cache-layout",
+        choices=["dense", "sparse"],
+        default="dense",
+        help="Matrix cache storage layout when building a cache",
+    )
+    genes.add_argument(
+        "--matrix-read-batch-size",
+        type=int,
+        default=20000,
+        help="Rows per batch when streaming text matrices or building caches",
+    )
+    genes.add_argument(
+        "--feature-matrix-read-chunksize",
+        type=int,
+        default=20000,
+        help="Rows per pandas chunk when streaming feature matrices",
+    )
+    genes.add_argument(
         "--include-orthogroups",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -736,6 +813,28 @@ Examples:
         default=15.0,
         help="Effective sample size threshold for PC fallback (default: 15)",
     )
+    solver.add_argument(
+        "--solver-backend",
+        choices=["auto", "exact_pql", "pc_ridge", "ridge", "pc_score", "reverse_score"],
+        default="auto",
+        help="Solver backend for observed and solver-null fits",
+    )
+    solver.add_argument(
+        "--max-pql-dim",
+        type=int,
+        default=512,
+        help="Maximum dense PQL dimension before scalable fallback",
+    )
+    solver.add_argument("--pql-iterations", type=int, default=3)
+    solver.add_argument("--solver-maxiter", type=int, default=1000)
+    solver.add_argument(
+        "--firth-policy",
+        choices=["always", "auto", "never"],
+        default="always",
+        help="When to run Bernoulli Firth refits for exact PQL fits",
+    )
+    solver.add_argument("--firth-max-iter", type=int, default=25)
+    solver.add_argument("--firth-tol", type=float, default=1e-5)
 
     # ── Calibration tuning ───────────────────────────────────────
     cal = p.add_argument_group("calibration tuning")
@@ -855,6 +954,10 @@ def validate_pipeline_args(
         parser.error(
             f"--species-tree is required when using --solver-null-scheme {args.solver_null_scheme}"
         )
+    if getattr(args, "build_matrix_cache", False) and not getattr(
+        args, "matrix_cache", None
+    ):
+        parser.error("--build-matrix-cache requires --matrix-cache")
 
 
 def parse_pipeline_args(argv: list[str] | None = None) -> argparse.Namespace:

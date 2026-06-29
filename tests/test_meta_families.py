@@ -7,11 +7,13 @@ import pandas as pd
 
 from orthoglmm import tools
 from orthoglmm.feature_matrix import mode_specs_for_feature
+from orthoglmm.matrix_store import build_matrix_cache
 from orthoglmm.meta_families import (
     aggregate_og_links,
     make_meta_feature_matrices,
     parse_mmseqs_hits,
     read_orthogroup_genes,
+    read_sequence_id_aliases,
     select_og_representatives,
     write_meta_family_table,
 )
@@ -71,6 +73,44 @@ def test_representative_selection_uses_longest_and_reports_missing(tmp_path: Pat
         ("OG0001", "A1"),
     ]
     assert missing.empty
+
+
+def test_representative_selection_maps_orthofinder_working_directory_ids(
+    tmp_path: Path,
+) -> None:
+    results = _write_orthofinder_fixture(tmp_path)
+    working = results / "WorkingDirectory"
+    working.mkdir()
+    (working / "SequenceIDs.txt").write_text(
+        "0_0: A1\n" "0_1: A2\n" "1_0: B1\n" "1_1: B2\n" "2_0: C2\n" "2_1: C3\n",
+        encoding="utf-8",
+    )
+    proteins = tmp_path / "orthofinder_working_proteins.faa"
+    proteins.write_text(
+        ">0_0\n" + "M" * 40 + "\n"
+        ">0_1\n" + "M" * 70 + "\n"
+        ">1_0\n" + "M" * 35 + "\n"
+        ">1_1\n" + "M" * 55 + "\n"
+        ">2_0\n" + "M" * 50 + "\n"
+        ">2_1\n" + "M" * 45 + "\n",
+        encoding="utf-8",
+    )
+
+    reps, protein_map, missing = select_og_representatives(
+        results,
+        proteins,
+        small_og_threshold=3,
+        large_representatives=2,
+        min_length=30,
+    )
+
+    assert read_sequence_id_aliases(results)["0_1"] == "A2"
+    assert [(rep.og_id, rep.gene_id) for rep in reps if rep.og_id == "OG0001"] == [
+        ("OG0001", "A2"),
+        ("OG0001", "A1"),
+    ]
+    assert protein_map["A2"].header == "0_1"
+    assert set(missing["gene_id"]) == {"A3", "B3"}
 
 
 def test_mmseqs_parser_filters_and_aggregates_edges(tmp_path: Path):
@@ -149,6 +189,56 @@ def test_meta_feature_matrices_include_presence_copy_and_diversity(tmp_path: Pat
     assert diversity.loc[0, ["SpA", "SpB", "SpC"]].tolist() == [2, 2, 1]
     assert metadata.loc[0, "feature_type"] == "meta_family_presence"
     assert metadata.loc[0, "member_ogs"] == "OG0001;OG0002"
+
+
+def test_meta_feature_matrices_can_use_count_matrix_cache(tmp_path: Path):
+    results = _write_orthofinder_fixture(tmp_path)
+    counts = results / "Orthogroups" / "Orthogroups.GeneCount.tsv"
+    cache = tmp_path / "counts.cache"
+    build_matrix_cache(counts, cache, ["SpA", "SpB", "SpC"], chunksize=1)
+    meta_families = tmp_path / "families.tsv"
+    pd.DataFrame(
+        {
+            "meta_family_id": ["MF0000001"],
+            "member_ogs": ["OG0001;OG0003"],
+            "n_member_ogs": [2],
+            "n_edges": [1],
+            "mean_edge_weight": [0.5],
+            "max_edge_weight": [0.5],
+            "clustering_inflation": [2.0],
+        }
+    ).to_csv(meta_families, sep="\t", index=False)
+
+    outputs = make_meta_feature_matrices(
+        orthofinder=results,
+        meta_families=meta_families,
+        out=tmp_path / "meta_features",
+        count_matrix_cache=cache,
+    )
+
+    copy = pd.read_csv(outputs["meta_family_copy_burden_matrix"], sep="\t")
+    diversity = pd.read_csv(outputs["meta_family_diversity_matrix"], sep="\t")
+    assert copy.loc[0, ["SpA", "SpB", "SpC"]].tolist() == [2, 2, 1]
+    assert diversity.loc[0, ["SpA", "SpB", "SpC"]].tolist() == [1, 2, 1]
+
+
+def test_meta_family_table_summarizes_edges_once_per_cluster(tmp_path: Path):
+    links = pd.DataFrame(
+        {
+            "query_og": ["OG0001", "OG0002", "OG0003", "OG0001"],
+            "target_og": ["OG0002", "OG0003", "OG0004", "OG0002"],
+            "weight": [0.8, 0.6, 0.2, 0.9],
+        }
+    )
+    clusters = [["OG0001", "OG0002", "OG0003"], ["OG0002", "OG0003", "OG0004"]]
+    out = tmp_path / "meta_families.tsv"
+
+    write_meta_family_table(clusters=clusters, links=links, out=out)
+
+    result = pd.read_csv(out, sep="\t")
+    assert result["n_edges"].tolist() == [2, 2]
+    assert result["max_edge_weight"].tolist() == [0.9, 0.6]
+    assert result["mean_edge_weight"].round(6).tolist() == [0.75, 0.4]
 
 
 def test_meta_family_feature_types_have_single_expected_mode():
@@ -246,7 +336,9 @@ def test_meta_family_cli_with_fake_external_tools(
     assert (tmp_path / "meta_features" / "meta_family_presence.tsv").exists()
 
 
-def test_scan_wrapper_dry_run_creates_feature_type_metadata(tmp_path: Path, capsys):
+def test_scan_wrapper_dry_run_passes_feature_type_without_metadata_sidecar(
+    tmp_path: Path, capsys
+):
     matrix = tmp_path / "meta_family_presence.tsv"
     matrix.write_text("feature_id\tSpA\tSpB\nMF0000001\t1\t0\n", encoding="utf-8")
     tools.main(
@@ -258,6 +350,12 @@ def test_scan_wrapper_dry_run_creates_feature_type_metadata(tmp_path: Path, caps
             str(matrix),
             "--feature-type",
             "meta_family_presence",
+            "--matrix-cache",
+            str(tmp_path / "features.cache"),
+            "--matrix-read-batch-size",
+            "7",
+            "--solver-backend",
+            "pc_ridge",
             "--out-csv",
             str(tmp_path / "stats.csv"),
             "--out-meta",
@@ -266,6 +364,10 @@ def test_scan_wrapper_dry_run_creates_feature_type_metadata(tmp_path: Path, caps
         ]
     )
 
-    assert "Dry run: would run ridge solver" in capsys.readouterr().out
-    metadata = pd.read_csv(tmp_path / "stats.feature_metadata.tsv", sep="\t")
-    assert metadata["feature_type"].tolist() == ["meta_family_presence"]
+    out = capsys.readouterr().out
+    assert "Dry run: would run ridge solver" in out
+    assert "--feature-type meta_family_presence" in out
+    assert "--matrix-cache" in out
+    assert "--matrix-read-batch-size 7" in out
+    assert "--solver-backend pc_ridge" in out
+    assert not (tmp_path / "stats.feature_metadata.tsv").exists()

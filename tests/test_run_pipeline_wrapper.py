@@ -372,10 +372,17 @@ def _pipeline_args(**overrides):
         covariate_columns=None,
         count_matrix="counts.tsv",
         count_matrix_sep="\t",
+        matrix_cache=None,
+        build_matrix_cache=False,
+        matrix_cache_layout="dense",
+        matrix_read_batch_size=20000,
+        feature_matrix_read_chunksize=20000,
         gene_tree_list=None,
         gene_tree_glob=None,
         ridge_lambda=0.05,
         neff_threshold=15.0,
+        solver_backend="auto",
+        max_pql_dim=512,
         solver_null_ogs=11,
         solver_null_perms=22,
         solver_null_scheme="fixed_trait_clade",
@@ -422,6 +429,42 @@ def test_run_pipeline_command_builders_preserve_multi_covariates_and_count_matri
         "--outdir",
         "qq",
     ]
+
+
+def test_run_pipeline_forwards_matrix_cache_and_backend_options():
+    args = _pipeline_args(
+        matrix_cache="counts.cache",
+        build_matrix_cache=True,
+        matrix_cache_layout="sparse",
+        matrix_read_batch_size=123,
+        feature_matrix_read_chunksize=45,
+        solver_backend="pc_ridge",
+        max_pql_dim=77,
+        pql_iterations=2,
+        solver_maxiter=222,
+        firth_policy="auto",
+        firth_max_iter=13,
+        firth_tol=1e-4,
+    )
+
+    solver = build_solver_command(args, "prep", "stats.csv", "meta.json")
+    calibrate = build_calibrate_command(
+        args, "prep", "stats.csv", "meta.json", "calibrated"
+    )
+
+    assert "--build-matrix-cache" in solver
+    for cmd in (solver, calibrate):
+        assert cmd[cmd.index("--matrix-cache") + 1] == "counts.cache"
+        assert cmd[cmd.index("--matrix-cache-layout") + 1] == "sparse"
+        assert cmd[cmd.index("--matrix-read-batch-size") + 1] == "123"
+        assert cmd[cmd.index("--feature-matrix-read-chunksize") + 1] == "45"
+        assert cmd[cmd.index("--solver-backend") + 1] == "pc_ridge"
+        assert cmd[cmd.index("--max-pql-dim") + 1] == "77"
+        assert cmd[cmd.index("--pql-iterations") + 1] == "2"
+        assert cmd[cmd.index("--solver-maxiter") + 1] == "222"
+        assert cmd[cmd.index("--firth-policy") + 1] == "auto"
+        assert cmd[cmd.index("--firth-max-iter") + 1] == "13"
+        assert cmd[cmd.index("--firth-tol") + 1] == "0.0001"
 
 
 def test_run_pipeline_gene_tree_sources_and_non_clade_calibration():

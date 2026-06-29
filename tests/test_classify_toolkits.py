@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from orthoglmm.matrix_store import build_matrix_cache
 from orthoglmm.statistics import bh_fdr, mannwhitneyu_greater
 
 
@@ -488,3 +489,51 @@ def test_classify_toolkits_cli_writes_plot_and_message(tmp_path, capsys):
     assert out_path.exists()
     assert plot_path.exists()
     assert "Wrote 1 rows" in capsys.readouterr().out
+
+
+def test_classify_toolkits_uses_matrix_cache_for_selected_rows(tmp_path):
+    mod = _load_module()
+    stats_path = tmp_path / "calibrated.csv"
+    counts_path = tmp_path / "counts.tsv"
+    phenotype_path = tmp_path / "phenotypes.tsv"
+    out_path = tmp_path / "toolkits.csv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG2"],
+            "test_mode": ["presence_absence"],
+            "z_score": [4.0],
+            "fdr": [0.01],
+        }
+    ).to_csv(stats_path, index=False)
+    pd.DataFrame(
+        {
+            "Orthogroup": ["OG1", "OG2"],
+            "S1": [0, 2],
+            "S2": [0, 2],
+            "S3": [0, 0],
+            "S4": [0, 0],
+        }
+    ).to_csv(counts_path, sep="\t", index=False)
+    pd.DataFrame(
+        {
+            "Species": ["S1", "S2", "S3", "S4"],
+            "Family": ["Formicidae"] * 4,
+            "Eusocial_binary": [1, 1, 0, 0],
+        }
+    ).to_csv(phenotype_path, sep="\t", index=False)
+    cache = tmp_path / "counts.cache"
+    build_matrix_cache(counts_path, cache, ["S1", "S2", "S3", "S4"], layout="sparse")
+
+    out = mod.classify_toolkits(
+        calibrated_stats=stats_path,
+        count_matrix=counts_path,
+        matrix_cache=cache,
+        phenotype_file=phenotype_path,
+        out_csv=out_path,
+        clades=("Formicidae",),
+        top_n=1,
+        alpha=1.0,
+    )
+
+    assert out["orthogroup_id"].tolist() == ["OG2"]
+    assert out.loc[0, "global_mean_copy_trait"] == 2.0

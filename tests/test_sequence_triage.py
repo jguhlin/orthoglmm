@@ -6,6 +6,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from scipy import stats
 
 from orthoglmm import sequence_triage as stg
+from orthoglmm.matrix_store import build_matrix_cache
 from orthoglmm.sequence_triage import (
     _apply_fdr_and_recommendations,
     fasta_lengths,
@@ -1018,6 +1019,50 @@ def test_run_sequence_triage_count_matrix_prefilter_skips_failed_tree_parse(tmp_
     row = audit.iloc[0]
     assert row["recommendation"] == "ORTHOLOGY_FAIL"
     assert row["diagnostics"] == "orthology_filter_failed_count_matrix_prefilter"
+    assert row["max_gene_copy"] == 2
+
+
+def test_run_sequence_triage_count_matrix_prefilter_uses_cache(tmp_path):
+    species = np.array(["A_a", "B_b", "C_c"], dtype=object)
+    prep_npz = tmp_path / "prep.npz"
+    np.savez(
+        prep_npz,
+        species_list=species,
+        phenotype=np.array([1, 0, 0], dtype=float),
+        phylo_cov=np.eye(len(species), dtype=float),
+    )
+    species_tree = tmp_path / "species.tre"
+    species_tree.write_text("(A_a:1,B_b:1,C_c:1);", encoding="utf-8")
+    seq_dir = tmp_path / "seq"
+    seq_dir.mkdir()
+    bad_tree = tmp_path / "OGbad_tree.txt"
+    bad_tree.write_text("this is not newick", encoding="utf-8")
+    tree_list = tmp_path / "trees.txt"
+    tree_list.write_text(f"{bad_tree}\n", encoding="utf-8")
+    count_matrix = tmp_path / "counts.tsv"
+    count_matrix.write_text(
+        "Orthogroup\tA_a\tB_b\tC_c\nOGother\t1\t1\t1\nOGbad\t2\t1\t1\n",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "counts.cache"
+    build_matrix_cache(count_matrix, cache, list(species), chunksize=1)
+
+    outputs = run_sequence_triage(
+        prep_npz=prep_npz,
+        gene_tree_list=str(tree_list),
+        species_tree=species_tree,
+        orthogroup_sequences_dir=seq_dir,
+        count_matrix_cache=cache,
+        relaxed_max_copy=1,
+        relaxed_max_multicopy_species=0,
+        disable_count_copy_prefilter=False,
+        out_csv=tmp_path / "audit.csv",
+    )
+
+    audit = pd.read_csv(outputs["audit"])
+    row = audit.iloc[0]
+    assert row["orthogroup_id"] == "OGbad"
+    assert row["recommendation"] == "ORTHOLOGY_FAIL"
     assert row["max_gene_copy"] == 2
 
 

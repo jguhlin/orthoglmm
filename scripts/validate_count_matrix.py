@@ -36,13 +36,13 @@ def validate_count_matrix(
         print("ERROR: species_list is empty")
         return 1
 
-    df = pd.read_csv(count_matrix, sep=sep, engine="python")
-    if df.shape[1] < 2:
+    header = pd.read_csv(count_matrix, sep=sep, engine="python", nrows=0)
+    if header.shape[1] < 2:
         print("ERROR: count matrix must have at least 2 columns (ID + one species)")
         return 1
 
-    id_col = df.columns[0]
-    species_cols = list(df.columns[1:])
+    id_col = header.columns[0]
+    species_cols = list(header.columns[1:])
 
     print(f"ID column: {id_col}")
     print(f"Species columns in matrix: {len(species_cols)}")
@@ -59,12 +59,19 @@ def validate_count_matrix(
     if extra:
         print("  Extra (first 10):", ", ".join(extra[:10]))
 
-    # Basic count checks
-    counts = df[species_cols].to_numpy(dtype=float)
-    if not np.isfinite(counts).all():
-        print("ERROR: count matrix contains NaN or infinite values")
-        return 1
-    if (counts < 0).any():
+    saw_negative = False
+    for chunk in pd.read_csv(count_matrix, sep=sep, engine="python", chunksize=20000):
+        try:
+            counts = chunk[species_cols].to_numpy(dtype=float)
+        except ValueError:
+            print("ERROR: count matrix contains non-numeric count values")
+            return 1
+        if not np.isfinite(counts).all():
+            print("ERROR: count matrix contains NaN or infinite values")
+            return 1
+        if (counts < 0).any():
+            saw_negative = True
+    if saw_negative:
         print("WARNING: count matrix contains negative values")
 
     # Optional phenotype check

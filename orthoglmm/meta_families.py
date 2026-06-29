@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import csv
 from dataclasses import dataclass
 import json
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
+import numpy as np
 from pandas.errors import EmptyDataError
 import pandas as pd
 
+from orthoglmm.matrix_store import MatrixStore
 from orthoglmm.orthofinder_features import (
     _split_genes,
     orthogroup_counts_path,
@@ -53,30 +56,90 @@ class OgLink:
 
 def parse_fasta(path: str | Path) -> dict[str, ProteinRecord]:
     records: dict[str, ProteinRecord] = {}
+    for record in iter_fasta_records(path):
+        records[record.gene_id] = record
+    return records
+
+
+def iter_fasta_records(path: str | Path) -> Iterator[ProteinRecord]:
     header: str | None = None
     chunks: list[str] = []
-    for raw in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith(">"):
-            if header is not None:
-                _store_fasta_record(records, header, chunks)
-            header = line[1:].strip()
-            chunks = []
-        else:
-            chunks.append(line)
+    with Path(path).open(encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    yield _fasta_record(header, chunks)
+                header = line[1:].strip()
+                chunks = []
+            else:
+                chunks.append(line)
     if header is not None:
-        _store_fasta_record(records, header, chunks)
-    return records
+        yield _fasta_record(header, chunks)
 
 
 def _store_fasta_record(
     records: dict[str, ProteinRecord], header: str, chunks: list[str]
 ) -> None:
+    record = _fasta_record(header, chunks)
+    records[record.gene_id] = record
+
+
+def _fasta_record(header: str, chunks: list[str]) -> ProteinRecord:
     gene_id = header.split()[0]
     sequence = "".join(chunks).replace("*", "")
-    records[gene_id] = ProteinRecord(gene_id=gene_id, sequence=sequence, header=header)
+    return ProteinRecord(gene_id=gene_id, sequence=sequence, header=header)
+
+
+def _sequence_ids_path(orthofinder: str | Path) -> Path | None:
+    root = Path(orthofinder)
+    candidates = [
+        root / "WorkingDirectory" / "SequenceIDs.txt",
+        root / "SequenceIDs.txt",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def read_sequence_id_aliases(orthofinder: str | Path) -> dict[str, str]:
+    path = _sequence_ids_path(orthofinder)
+    if path is None:
+        return {}
+    aliases: dict[str, str] = {}
+    with path.open(encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            if ":" not in raw:
+                continue
+            internal_id, original_id = raw.rstrip("\n").split(":", 1)
+            internal_id = internal_id.strip()
+            original_parts = original_id.strip().split()
+            if not original_parts:
+                continue
+            original_id = original_parts[0]
+            if internal_id and original_id:
+                aliases[internal_id] = original_id
+    return aliases
+
+
+def _resolve_fasta_gene_id(
+    fasta_id: str,
+    gene_to_og: dict[str, str],
+    aliases: dict[str, str],
+    reverse_aliases: dict[str, str],
+) -> str | None:
+    if fasta_id in gene_to_og:
+        return fasta_id
+    alias = aliases.get(fasta_id)
+    if alias in gene_to_og:
+        return alias
+    reverse_alias = reverse_aliases.get(fasta_id)
+    if reverse_alias in gene_to_og:
+        return reverse_alias
+    return None
 
 
 def read_orthogroup_genes(orthofinder: str | Path) -> dict[str, list[str]]:
@@ -107,27 +170,58 @@ def select_og_representatives(
     min_length: int = 30,
 ) -> tuple[list[RepresentativeRecord], dict[str, ProteinRecord], pd.DataFrame]:
     og_genes = read_orthogroup_genes(orthofinder)
-    protein_map = parse_fasta(proteins)
+    gene_to_og = {
+        gene_id: og_id for og_id, genes in og_genes.items() for gene_id in genes
+    }
+    sequence_aliases = read_sequence_id_aliases(orthofinder)
+    reverse_aliases = {value: key for key, value in sequence_aliases.items()}
+    top_by_og: dict[str, list[ProteinRecord]] = defaultdict(list)
+    found_qualified_by_og: Counter[str] = Counter()
+    seen_genes: set[str] = set()
+    found_qualified_genes: set[str] = set()
+    keep_by_og = {
+        og_id: (
+            1 if len(genes) < int(small_og_threshold) else int(large_representatives)
+        )
+        for og_id, genes in og_genes.items()
+    }
+    for record in iter_fasta_records(proteins):
+        gene_id = _resolve_fasta_gene_id(
+            record.gene_id,
+            gene_to_og,
+            sequence_aliases,
+            reverse_aliases,
+        )
+        if gene_id is None:
+            continue
+        seen_genes.add(gene_id)
+        if len(record.sequence) < min_length or gene_id in found_qualified_genes:
+            continue
+        found_qualified_genes.add(gene_id)
+        og_id = gene_to_og[gene_id]
+        found_qualified_by_og[og_id] += 1
+        mapped_record = ProteinRecord(
+            gene_id=gene_id,
+            sequence=record.sequence,
+            header=record.header,
+        )
+        top = top_by_og[og_id]
+        top.append(mapped_record)
+        top.sort(key=lambda rec: (-len(rec.sequence), rec.gene_id))
+        del top[keep_by_og[og_id] :]
+
     reps: list[RepresentativeRecord] = []
     missing_rows: list[dict[str, object]] = []
     for og_id, genes in sorted(og_genes.items()):
-        found = [
-            protein_map[gene]
-            for gene in genes
-            if gene in protein_map and len(protein_map[gene].sequence) >= min_length
-        ]
-        missing = [gene for gene in genes if gene not in protein_map]
+        found = sorted(
+            top_by_og.get(og_id, []), key=lambda rec: (-len(rec.sequence), rec.gene_id)
+        )
+        missing = [gene for gene in genes if gene not in seen_genes]
         for gene in missing:
             missing_rows.append({"orthogroup_id": og_id, "gene_id": gene})
         if not found:
             continue
-        n_keep = (
-            1 if len(genes) < int(small_og_threshold) else int(large_representatives)
-        )
-        ranked = sorted(found, key=lambda rec: (-len(rec.sequence), rec.gene_id))[
-            :n_keep
-        ]
-        for rank, rec in enumerate(ranked, start=1):
+        for rank, rec in enumerate(found, start=1):
             reps.append(
                 RepresentativeRecord(
                     og_id=og_id,
@@ -135,9 +229,12 @@ def select_og_representatives(
                     length=len(rec.sequence),
                     rank=rank,
                     n_genes_in_og=len(genes),
-                    n_proteins_found=len(found),
+                    n_proteins_found=int(found_qualified_by_og[og_id]),
                 )
             )
+    protein_map = {
+        rec.gene_id: rec for records in top_by_og.values() for rec in records
+    }
     return reps, protein_map, pd.DataFrame(missing_rows)
 
 
@@ -157,6 +254,12 @@ def write_og_representatives(
         large_representatives=large_representatives,
         min_length=min_length,
     )
+    if not reps:
+        raise ValueError(
+            "No OG representative proteins were selected. Check that --proteins "
+            "FASTA headers match Orthogroups.tsv gene IDs, or that OrthoFinder "
+            "WorkingDirectory/SequenceIDs.txt is available for ID translation."
+        )
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as fh:
@@ -354,16 +457,30 @@ def write_meta_family_table(
     for row in links.itertuples(index=False):
         a, b = sorted([str(row.query_og), str(row.target_og)])
         edge_map[(a, b)] = float(row.weight)
-    rows: list[dict[str, object]] = []
-    idx = 1
+
+    cluster_members: list[list[str]] = []
     for members in clusters:
         if len(members) <= 1 and not include_singletons:
             continue
-        weights = [
-            weight
-            for (a, b), weight in edge_map.items()
-            if a in members and b in members
-        ]
+        cluster_members.append(list(members))
+
+    member_to_clusters: dict[str, set[int]] = defaultdict(set)
+    for cluster_idx, members in enumerate(cluster_members):
+        for member in members:
+            member_to_clusters[str(member)].add(cluster_idx)
+
+    weights_by_cluster: list[list[float]] = [[] for _ in cluster_members]
+    for (a, b), weight in edge_map.items():
+        common_clusters = member_to_clusters.get(a, set()).intersection(
+            member_to_clusters.get(b, set())
+        )
+        for cluster_idx in common_clusters:
+            weights_by_cluster[cluster_idx].append(weight)
+
+    rows: list[dict[str, object]] = []
+    for idx, members in enumerate(cluster_members, start=1):
+        weights = weights_by_cluster[idx - 1]
+        weights = [float(weight) for weight in weights]
         rows.append(
             {
                 "meta_family_id": f"MF{idx:07d}",
@@ -383,7 +500,6 @@ def write_meta_family_table(
                 "many_multidomain_members": False,
             }
         )
-        idx += 1
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_csv(out_path, sep="\t", index=False)
@@ -481,56 +597,132 @@ def make_meta_feature_matrices(
     meta_families: str | Path,
     out: str | Path,
     pfam_feature_summary: str | Path | None = None,
+    count_matrix: str | Path | None = None,
+    count_matrix_cache: str | Path | None = None,
+    count_matrix_sep: str | None = "\t",
+    matrix_read_batch_size: int = 20000,
 ) -> dict[str, Path]:
-    counts_path = orthogroup_counts_path(orthofinder)
-    if counts_path is None:
+    counts_path = (
+        Path(count_matrix)
+        if count_matrix is not None
+        else orthogroup_counts_path(orthofinder)
+    )
+    if counts_path is None and count_matrix_cache is None:
         raise FileNotFoundError(
             f"Could not find Orthogroups.GeneCount.tsv under {orthofinder}"
         )
-    count_df = pd.read_csv(counts_path, sep="\t")
-    og_col = count_df.columns[0]
-    count_df[og_col] = count_df[og_col].astype(str)
-    species_cols = [
-        col for col in count_df.columns if col != og_col and str(col).lower() != "total"
-    ]
-    counts_by_og = (
-        count_df.set_index(og_col)[species_cols]
-        .apply(pd.to_numeric, errors="coerce")
-        .fillna(0.0)
+    species_cols = _count_matrix_species_columns(
+        counts_path,
+        count_matrix_cache,
+        sep=count_matrix_sep,
+    )
+    store = MatrixStore(
+        matrix_path=counts_path,
+        cache_path=count_matrix_cache,
+        species_list=species_cols,
+        sep=count_matrix_sep,
+        chunksize=matrix_read_batch_size,
+        default_feature_type="orthogroup",
     )
     mf = pd.read_csv(meta_families, sep="\t", dtype=str).fillna("")
     pfam_summary = pd.read_csv(pfam_feature_summary) if pfam_feature_summary else None
 
     out_dir = Path(out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    matrices = {
-        "meta_family_presence": [],
-        "meta_family_copy_burden": [],
-        "meta_family_diversity": [],
-    }
-    metadata_rows: list[dict[str, object]] = []
-    for _, row in mf.iterrows():
-        mf_id = str(row["meta_family_id"])
-        members = _members(row["member_ogs"])
-        present_members = [og for og in members if og in counts_by_og.index]
-        if not present_members:
-            continue
-        sub = counts_by_og.loc[present_members]
-        copy = sub.sum(axis=0)
-        presence = (copy > 0).astype(int)
-        diversity = (sub > 0).sum(axis=0)
-        matrices["meta_family_presence"].append(
-            {"feature_id": mf_id, **presence.to_dict()}
+    feature_types = [
+        "meta_family_presence",
+        "meta_family_copy_burden",
+        "meta_family_diversity",
+    ]
+    outputs: dict[str, Path] = {}
+    matrix_handles = {}
+    matrix_writers = {}
+    metadata_handles = {}
+    metadata_writers = {}
+    metadata_columns = [
+        "feature_id",
+        "meta_family_id",
+        "member_ogs",
+        "n_member_ogs",
+        "n_edges",
+        "mean_edge_weight",
+        "max_edge_weight",
+        "clustering_inflation",
+        "representatives_per_og",
+        "mmseqs_params",
+        "large_cluster",
+        "low_coverage_edges",
+        "dominant_pfam",
+        "pfam_consistency",
+        "single_domain_driven",
+        "many_multidomain_members",
+        "feature_type",
+    ]
+    for feature_type in feature_types:
+        matrix_path = out_dir / f"{feature_type}.tsv"
+        metadata_path = out_dir / f"{feature_type}_metadata.tsv"
+        matrix_handle = matrix_path.open("w", newline="", encoding="utf-8")
+        metadata_handle = metadata_path.open("w", newline="", encoding="utf-8")
+        matrix_writer = csv.DictWriter(
+            matrix_handle,
+            fieldnames=["feature_id", *species_cols],
+            delimiter="\t",
+            lineterminator="\n",
         )
-        matrices["meta_family_copy_burden"].append(
-            {"feature_id": mf_id, **copy.to_dict()}
+        metadata_writer = csv.DictWriter(
+            metadata_handle,
+            fieldnames=metadata_columns,
+            delimiter="\t",
+            extrasaction="ignore",
+            lineterminator="\n",
         )
-        matrices["meta_family_diversity"].append(
-            {"feature_id": mf_id, **diversity.to_dict()}
-        )
-        overlay = _pfam_overlay_for_members(members, pfam_summary)
-        metadata_rows.append(
+        matrix_writer.writeheader()
+        metadata_writer.writeheader()
+        matrix_handles[feature_type] = matrix_handle
+        metadata_handles[feature_type] = metadata_handle
+        matrix_writers[feature_type] = matrix_writer
+        metadata_writers[feature_type] = metadata_writer
+        outputs[f"{feature_type}_matrix"] = matrix_path
+        outputs[f"{feature_type}_metadata"] = metadata_path
+
+    n_meta_families = 0
+    all_member_rows = None
+    if count_matrix_cache is None:
+        all_members = sorted(
             {
+                og
+                for member_value in mf.get("member_ogs", pd.Series(dtype=str))
+                for og in _members(member_value)
+            }
+        )
+        all_member_rows = store.get_rows(all_members)
+    try:
+        for _, row in mf.iterrows():
+            mf_id = str(row["meta_family_id"])
+            members = _members(row["member_ogs"])
+            member_rows = (
+                {og: all_member_rows[og] for og in members if og in all_member_rows}
+                if all_member_rows is not None
+                else store.get_rows(members)
+            )
+            present_members = [og for og in members if og in member_rows]
+            if not present_members:
+                continue
+            sub = np.vstack([member_rows[og].counts for og in present_members])
+            copy = sub.sum(axis=0)
+            presence = (copy > 0).astype(int)
+            diversity = (sub > 0).sum(axis=0)
+            matrix_writers["meta_family_presence"].writerow(
+                {"feature_id": mf_id, **_species_value_map(species_cols, presence)}
+            )
+            matrix_writers["meta_family_copy_burden"].writerow(
+                {"feature_id": mf_id, **_species_value_map(species_cols, copy)}
+            )
+            matrix_writers["meta_family_diversity"].writerow(
+                {"feature_id": mf_id, **_species_value_map(species_cols, diversity)}
+            )
+            overlay = _pfam_overlay_for_members(members, pfam_summary)
+            metadata_row = {
                 "feature_id": mf_id,
                 "meta_family_id": mf_id,
                 "member_ogs": ";".join(members),
@@ -546,25 +738,21 @@ def make_meta_feature_matrices(
                 == "true",
                 **overlay,
             }
-        )
-
-    outputs: dict[str, Path] = {}
-    meta_base = pd.DataFrame(metadata_rows)
-    for feature_type, rows in matrices.items():
-        matrix_path = out_dir / f"{feature_type}.tsv"
-        metadata_path = out_dir / f"{feature_type}_metadata.tsv"
-        matrix = pd.DataFrame(rows, columns=["feature_id", *species_cols])
-        matrix.to_csv(matrix_path, sep="\t", index=False)
-        meta = meta_base.copy()
-        meta["feature_type"] = feature_type
-        meta.to_csv(metadata_path, sep="\t", index=False)
-        outputs[f"{feature_type}_matrix"] = matrix_path
-        outputs[f"{feature_type}_metadata"] = metadata_path
+            for feature_type in feature_types:
+                metadata_writers[feature_type].writerow(
+                    {**metadata_row, "feature_type": feature_type}
+                )
+            n_meta_families += 1
+    finally:
+        for handle in [*matrix_handles.values(), *metadata_handles.values()]:
+            handle.close()
     manifest = {
         "orthofinder": str(orthofinder),
         "meta_families": str(meta_families),
         "pfam_feature_summary": str(pfam_feature_summary or ""),
-        "n_meta_families": int(len(meta_base)),
+        "count_matrix": str(counts_path or ""),
+        "count_matrix_cache": str(count_matrix_cache or ""),
+        "n_meta_families": int(n_meta_families),
         "outputs": {key: str(value) for key, value in outputs.items()},
     }
     manifest_path = out_dir / "meta_features_manifest.json"
@@ -573,3 +761,33 @@ def make_meta_feature_matrices(
     )
     outputs["manifest"] = manifest_path
     return outputs
+
+
+def _count_matrix_species_columns(
+    matrix_path: Path | None,
+    cache_path: str | Path | None,
+    *,
+    sep: str | None,
+) -> list[str]:
+    if cache_path is not None:
+        manifest = json.loads((Path(cache_path) / "manifest.json").read_text())
+        return [str(col) for col in manifest.get("species", [])]
+    if matrix_path is None:
+        raise ValueError("matrix_path is required when count_matrix_cache is absent")
+    header = pd.read_csv(matrix_path, sep=sep, nrows=0)
+    id_col = header.columns[0]
+    return [
+        str(col)
+        for col in header.columns
+        if col != id_col and str(col).lower() != "total"
+    ]
+
+
+def _species_value_map(
+    species_cols: list[str], values: np.ndarray
+) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for species, value in zip(species_cols, values):
+        val = float(value)
+        out[species] = int(val) if val.is_integer() else val
+    return out
