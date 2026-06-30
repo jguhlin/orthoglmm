@@ -41,6 +41,7 @@ from orthoglmm.feature_matrix import (
     load_feature_bundle,
 )
 from orthoglmm.matrix_store import MatrixStore, build_matrix_cache
+from orthoglmm.solver_output import solver_result_row
 
 
 def _write_prep(path: Path, **overrides) -> None:
@@ -532,6 +533,8 @@ def test_solve_for_feature_row_reuses_duplicate_exact_response(monkeypatch):
 
 
 def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch):
+    assert _solver_result_row is solver_result_row
+
     row = _solver_result_row(
         orthogroup_id="OG1",
         test_mode="presence_absence",

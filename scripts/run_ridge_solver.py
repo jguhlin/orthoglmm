@@ -40,6 +40,7 @@ from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
 from orthoglmm.solver_screen import solve_reverse_score, solve_reverse_score_batch
+from orthoglmm.solver_output import solver_result_row as _solver_result_row
 from orthoglmm.solver_types import SolverOptions
 from orthoglmm.solver_utils import assemble_design_matrix, find_optimal_rho
 
@@ -515,178 +516,6 @@ def _solve_response_pair(
         ),
     )
     return res_w, res_uw
-
-
-def _finite_float(value: object) -> float:
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-    return out
-
-
-def _effect_direction(effect: object, z_score: object = None) -> str:
-    value = _finite_float(effect)
-    if not np.isfinite(value):
-        value = _finite_float(z_score)
-    if not np.isfinite(value):
-        return "unknown"
-    if value > 0:
-        return "enriched"
-    if value < 0:
-        return "depleted"
-    return "neutral"
-
-
-def _response_summary_fields(
-    response: np.ndarray | None,
-    phenotype: np.ndarray | None,
-    *,
-    n_eff: object,
-    neff_threshold: float | None,
-) -> dict[str, object]:
-    if response is None:
-        return {}
-    arr = np.asarray(response, dtype=float).reshape(-1)
-    finite = np.isfinite(arr)
-    finite_values = arr[finite]
-    n_species = int(arr.size)
-    n_present = int(np.sum(finite_values > 0.0))
-    n_absent = int(finite_values.size - n_present)
-    finite_fraction = float(np.mean(finite)) if finite.size else float("nan")
-    out: dict[str, object] = {
-        "n_species": n_species,
-        "feature_prevalence": (
-            float(np.mean(finite_values > 0.0)) if finite_values.size else float("nan")
-        ),
-        "copy_number_mean": (
-            float(np.mean(finite_values)) if finite_values.size else float("nan")
-        ),
-        "copy_number_variance": (
-            float(np.var(finite_values)) if finite_values.size else float("nan")
-        ),
-        "finite_response_fraction": finite_fraction,
-        "too_rare": bool(n_present < 2),
-        "nearly_fixed": bool(n_absent < 2),
-        "high_missingness": bool(
-            np.isfinite(finite_fraction) and finite_fraction < 0.8
-        ),
-    }
-    if phenotype is not None:
-        pheno = np.asarray(phenotype, dtype=float).reshape(-1)
-        pheno_finite = pheno[np.isfinite(pheno)]
-        out["n_trait_positive"] = int(np.sum(pheno_finite > 0.5))
-        out["n_trait_negative"] = int(np.sum(pheno_finite <= 0.5))
-    n_eff_value = _finite_float(n_eff)
-    out["low_effective_sample"] = bool(
-        neff_threshold is not None
-        and np.isfinite(n_eff_value)
-        and n_eff_value < float(neff_threshold)
-    )
-    return out
-
-
-def _solver_result_row(
-    *,
-    orthogroup_id: str,
-    test_mode: str,
-    predictor_source: str,
-    use_pc: bool,
-    weights_used: np.ndarray | None,
-    res_w: dict,
-    res_uw: dict,
-    feature_metadata: dict | None = None,
-    response: np.ndarray | None = None,
-    phenotype: np.ndarray | None = None,
-    family: str | None = None,
-    neff_threshold: float | None = None,
-) -> dict:
-    """Normalize one solver response into the genome-wide stats schema."""
-
-    beta = res_w.get("beta")
-    z_score = res_w.get("z_beta")
-    wald_p = res_w.get("wald_p")
-    converged = res_w.get("converged")
-    derived_solver_failed = not (
-        np.isfinite(_finite_float(z_score)) and np.isfinite(_finite_float(wald_p))
-    )
-    solver_failed = bool(res_w.get("solver_failed", derived_solver_failed))
-    convergence_status = res_w.get("convergence_status")
-    convergence_warning = bool(res_w.get("convergence_warning", converged is False))
-    if convergence_status is not None:
-        convergence_status = str(convergence_status)
-    elif solver_failed:
-        convergence_status = "failed"
-    elif convergence_warning:
-        convergence_status = "warning"
-    elif converged is True:
-        convergence_status = "converged"
-    else:
-        convergence_status = "unknown"
-    testable = bool(res_w.get("testable", not solver_failed))
-    model_family = family
-    if model_family is None:
-        mode_lower = str(test_mode).lower()
-        if "presence" in mode_lower:
-            model_family = "bernoulli"
-        elif any(token in mode_lower for token in ("copy", "count", "number")):
-            model_family = "poisson"
-        else:
-            model_family = "unknown"
-    row = {
-        "orthogroup_id": orthogroup_id,
-        "feature_id": orthogroup_id,
-        "test_mode": test_mode,
-        "model_family": model_family,
-        "predictor_source": predictor_source,
-        "solver_model": res_w.get("method", "pc_ridge" if use_pc else "weighted_ridge"),
-        "beta": beta,
-        "effect": beta,
-        "direction": _effect_direction(beta, z_score),
-        "se": res_w.get("se_beta"),
-        "z_score": z_score,
-        "wald_p": wald_p,
-        "converged": converged,
-        "convergence_status": convergence_status,
-        "testable": testable,
-        "solver_failed": bool(solver_failed),
-        "convergence_warning": bool(convergence_warning),
-        "n_eff": res_w.get("n_eff"),
-        "rho_used": res_w.get("rho_used"),
-        "z_score_weighted": z_score,
-        "z_score_unweighted": res_uw.get("z_beta"),
-        "bridge_applied": bool(weights_used is not None),
-        "solver_method": res_w.get("solver_method"),
-        "solver_iterations": res_w.get("solver_iterations"),
-        "solver_condition": res_w.get("solver_condition"),
-        "response_transform": res_w.get("transform"),
-        "n_input_observations": res_w.get("n_input_observations"),
-        "n_solver_observations": res_w.get("n_solver_observations"),
-        "n_solver_dropped_nonfinite": res_w.get("n_solver_dropped_nonfinite"),
-        "solver_error": res_w.get("error"),
-        "solver_note": res_w.get("note"),
-        "screen_backend": res_w.get("screen_backend"),
-        "screen_trait_family": res_w.get("screen_trait_family"),
-        "screen_feature_family": res_w.get("screen_feature_family"),
-        "screen_statistic": res_w.get("screen_statistic"),
-        "screen_feature_standardized": res_w.get("screen_feature_standardized"),
-    }
-    row.update(
-        _response_summary_fields(
-            response,
-            phenotype,
-            n_eff=res_w.get("n_eff"),
-            neff_threshold=neff_threshold,
-        )
-    )
-    if feature_metadata:
-        for key, value in feature_metadata.items():
-            if key == "feature_id":
-                continue
-            row.setdefault(key, value)
-    row.setdefault("feature_type", "orthogroup")
-    row.setdefault("parent_orthogroup_id", orthogroup_id)
-    return row
 
 
 def _solve_for_predictors(
@@ -1481,6 +1310,55 @@ def _solve_count_matrix_row_iter(
     return all_rows
 
 
+def _checkpoint_path_for_args(args: argparse.Namespace) -> Path | None:
+    return _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
+
+
+def _log_store_chunk(
+    args: argparse.Namespace,
+    *,
+    label: str,
+    start: int,
+    end: int,
+) -> None:
+    if args.n_chunks <= 1:
+        return
+    print(
+        f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
+        f"{label} {start}-{end - 1} ({max(0, end - start)} total)",
+        flush=False,
+    )
+
+
+def _run_count_matrix_store(
+    *,
+    store: MatrixStore,
+    mode: str,
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    solve_func,
+    progress_logger: AsyncProgressLogger | None,
+    output_writer: StreamingResultWriter | None,
+) -> tuple[list[dict], int]:
+    n_families = store.n_rows
+    start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
+    _log_store_chunk(args, label="OGs", start=start, end=end)
+    args._matrix_store_mode = mode
+    rows = _solve_count_matrix_row_iter(
+        matrix_rows=store.iter_rows(row_start=start, row_end=end),
+        n_families=n_families,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=_checkpoint_path_for_args(args),
+        solve_func=solve_func,
+        progress_logger=progress_logger,
+        output_writer=output_writer,
+    )
+    return rows, n_families
+
+
 def run_count_matrix(
     args: argparse.Namespace,
     prep: dict,
@@ -1506,69 +1384,39 @@ def run_count_matrix(
             layout=getattr(args, "matrix_cache_layout", "dense"),
         )
     if getattr(args, "matrix_cache", None):
-        store = MatrixStore(
-            cache_path=args.matrix_cache,
-            species_list=prep["species_list"],
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type="orthogroup",
-        )
-        n_families = store.n_rows
-        start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
-        if args.n_chunks > 1:
-            print(
-                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
-                f"OGs {start}-{end - 1} ({max(0, end - start)} total)",
-                flush=False,
-            )
-        checkpoint_path = (
-            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-        )
-        args._matrix_store_mode = "cache"
-        rows = _solve_count_matrix_row_iter(
-            matrix_rows=store.iter_rows(row_start=start, row_end=end),
-            n_families=n_families,
-            prep=prep,
+        return _run_count_matrix_store(
+            store=MatrixStore(
+                cache_path=args.matrix_cache,
+                species_list=prep["species_list"],
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type="orthogroup",
+            ),
+            mode="cache",
             args=args,
+            prep=prep,
             rho=rho,
-            checkpoint_path=checkpoint_path,
             solve_func=solve_func,
             progress_logger=progress_logger,
             output_writer=output_writer,
         )
-        return rows, n_families
 
     if getattr(args, "count_matrix_stream", True):
-        store = MatrixStore(
-            matrix_path=args.count_matrix,
-            species_list=prep["species_list"],
-            sep=args.count_matrix_sep,
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type="orthogroup",
-        )
-        n_families = store.n_rows
-        start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
-        if args.n_chunks > 1:
-            print(
-                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
-                f"OGs {start}-{end - 1} ({max(0, end - start)} total)",
-                flush=False,
-            )
-        checkpoint_path = (
-            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-        )
-        args._matrix_store_mode = "stream"
-        rows = _solve_count_matrix_row_iter(
-            matrix_rows=store.iter_rows(row_start=start, row_end=end),
-            n_families=n_families,
-            prep=prep,
+        return _run_count_matrix_store(
+            store=MatrixStore(
+                matrix_path=args.count_matrix,
+                species_list=prep["species_list"],
+                sep=args.count_matrix_sep,
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type="orthogroup",
+            ),
+            mode="stream",
             args=args,
+            prep=prep,
             rho=rho,
-            checkpoint_path=checkpoint_path,
             solve_func=solve_func,
             progress_logger=progress_logger,
             output_writer=output_writer,
         )
-        return rows, n_families
 
     family_ids, counts = load_count_matrix(
         args.count_matrix, prep["species_list"], sep=args.count_matrix_sep
@@ -1630,6 +1478,141 @@ def _feature_paths_from_orthofinder(
     )
 
 
+class _FeatureCompatRow:
+    def __init__(self, row) -> None:
+        self.feature_id = row.row_id
+        self.counts = row.counts
+        self.metadata = row.metadata
+        self.row_index = row.row_index
+
+
+def _feature_rows_from_store(store: MatrixStore, *, start: int, end: int):
+    for row in store.iter_rows(row_start=start, row_end=end):
+        yield _FeatureCompatRow(row)
+
+
+def _run_feature_matrix_store(
+    *,
+    store: MatrixStore,
+    mode: str,
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    progress_logger: AsyncProgressLogger | None,
+    output_writer: StreamingResultWriter | None,
+) -> tuple[list[dict], int]:
+    n_features = store.n_rows
+    start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
+    _log_store_chunk(args, label="features", start=start, end=end)
+    args._feature_matrix_load_mode = mode
+    args._matrix_store_mode = mode
+    rows = _solve_feature_matrix_row_iter(
+        feature_rows=_feature_rows_from_store(store, start=start, end=end),
+        n_features=n_features,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=_checkpoint_path_for_args(args),
+        progress_logger=progress_logger,
+        output_writer=output_writer,
+    )
+    return rows, n_features
+
+
+def _build_feature_matrix_cache_if_requested(
+    args: argparse.Namespace,
+    prep: dict,
+    *,
+    feature_matrix: str,
+    feature_metadata: str | None,
+) -> None:
+    if not getattr(args, "build_matrix_cache", False):
+        return
+    if not getattr(args, "matrix_cache", None):
+        raise ValueError("--build-matrix-cache requires --matrix-cache")
+    build_matrix_cache(
+        feature_matrix,
+        args.matrix_cache,
+        prep["species_list"],
+        metadata_path=feature_metadata,
+        sep=args.feature_matrix_sep,
+        chunksize=getattr(args, "matrix_read_batch_size", 20000),
+        default_feature_type=getattr(args, "feature_type", "orthogroup"),
+        matrix_kind="feature",
+        layout=getattr(args, "matrix_cache_layout", "dense"),
+    )
+
+
+def _run_feature_matrix_stream(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    feature_matrix: str,
+    feature_metadata: str | None,
+    progress_logger: AsyncProgressLogger | None,
+    output_writer: StreamingResultWriter | None,
+) -> tuple[list[dict], int]:
+    n_features = count_feature_matrix_rows(feature_matrix)
+    start, end = feature_chunk_bounds(n_features, args.chunk_index, args.n_chunks)
+    _log_store_chunk(args, label="features", start=start, end=end)
+    args._feature_matrix_load_mode = "stream"
+    rows = _solve_feature_matrix_row_iter(
+        feature_rows=iter_feature_matrix_rows(
+            feature_matrix,
+            prep["species_list"],
+            metadata_path=feature_metadata,
+            sep=args.feature_matrix_sep,
+            chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
+            row_start=start,
+            row_end=end,
+        ),
+        n_features=n_features,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=_checkpoint_path_for_args(args),
+        progress_logger=progress_logger,
+        output_writer=output_writer,
+    )
+    return rows, n_features
+
+
+def _run_feature_matrix_eager(
+    *,
+    args: argparse.Namespace,
+    prep: dict,
+    rho: float,
+    feature_matrix: str,
+    feature_metadata: str | None,
+    progress_logger: AsyncProgressLogger | None,
+) -> tuple[list[dict], int]:
+    feature_ids, counts, metadata_by_id = load_feature_bundle(
+        feature_matrix,
+        prep["species_list"],
+        metadata_path=feature_metadata,
+        sep=args.feature_matrix_sep,
+    )
+    args._feature_matrix_load_mode = "eager"
+    n_features = len(feature_ids)
+    if args.n_chunks > 1:
+        feature_ids, counts, start, end = slice_family_chunk(
+            feature_ids, counts, args.chunk_index, args.n_chunks
+        )
+        _log_store_chunk(args, label="features", start=start, end=end)
+    rows = _solve_feature_matrix_rows(
+        feature_ids=feature_ids,
+        counts=counts,
+        metadata_by_id=metadata_by_id,
+        prep=prep,
+        args=args,
+        rho=rho,
+        checkpoint_path=_checkpoint_path_for_args(args),
+        progress_logger=progress_logger,
+    )
+    return rows, n_features
+
+
 def run_feature_matrix(
     args: argparse.Namespace,
     prep: dict,
@@ -1648,128 +1631,49 @@ def run_feature_matrix(
         feature_matrix = generated_paths["feature_matrix"]
         feature_metadata = generated_paths["feature_metadata"]
 
-    if getattr(args, "build_matrix_cache", False):
-        if not getattr(args, "matrix_cache", None):
-            raise ValueError("--build-matrix-cache requires --matrix-cache")
-        build_matrix_cache(
-            feature_matrix,
-            args.matrix_cache,
-            prep["species_list"],
-            metadata_path=feature_metadata,
-            sep=args.feature_matrix_sep,
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type=getattr(args, "feature_type", "orthogroup"),
-            matrix_kind="feature",
-            layout=getattr(args, "matrix_cache_layout", "dense"),
-        )
+    _build_feature_matrix_cache_if_requested(
+        args,
+        prep,
+        feature_matrix=feature_matrix,
+        feature_metadata=feature_metadata,
+    )
     if getattr(args, "matrix_cache", None) and not getattr(
         args, "orthofinder_results", None
     ):
-        store = MatrixStore(
-            cache_path=args.matrix_cache,
-            species_list=prep["species_list"],
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type=getattr(args, "feature_type", "orthogroup"),
-        )
-        n_features = store.n_rows
-        start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
-        if args.n_chunks > 1:
-            print(
-                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
-                f"features {start}-{end - 1} ({max(0, end - start)} total)",
-                flush=False,
-            )
-        checkpoint_path = (
-            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-        )
-        args._feature_matrix_load_mode = "cache"
-        args._matrix_store_mode = "cache"
-        rows = _solve_feature_matrix_row_iter(
-            feature_rows=(
-                type(
-                    "FeatureCompatRow",
-                    (),
-                    {
-                        "feature_id": row.row_id,
-                        "counts": row.counts,
-                        "metadata": row.metadata,
-                        "row_index": row.row_index,
-                    },
-                )
-                for row in store.iter_rows(row_start=start, row_end=end)
+        rows, n_features = _run_feature_matrix_store(
+            store=MatrixStore(
+                cache_path=args.matrix_cache,
+                species_list=prep["species_list"],
+                chunksize=getattr(args, "matrix_read_batch_size", 20000),
+                default_feature_type=getattr(args, "feature_type", "orthogroup"),
             ),
-            n_features=n_features,
-            prep=prep,
+            mode="cache",
             args=args,
+            prep=prep,
             rho=rho,
-            checkpoint_path=checkpoint_path,
             progress_logger=progress_logger,
             output_writer=output_writer,
         )
         return rows, n_features, generated_paths
 
     if not getattr(args, "orthofinder_results", None):
-        n_features = count_feature_matrix_rows(feature_matrix)
-        start, end = feature_chunk_bounds(n_features, args.chunk_index, args.n_chunks)
-        if args.n_chunks > 1:
-            print(
-                f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
-                f"features {start}-{end - 1} ({max(0, end - start)} total)",
-                flush=False,
-            )
-        checkpoint_path = (
-            _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-        )
-        feature_rows = iter_feature_matrix_rows(
-            feature_matrix,
-            prep["species_list"],
-            metadata_path=feature_metadata,
-            sep=args.feature_matrix_sep,
-            chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
-            row_start=start,
-            row_end=end,
-        )
-        args._feature_matrix_load_mode = "stream"
-        rows = _solve_feature_matrix_row_iter(
-            feature_rows=feature_rows,
-            n_features=n_features,
-            prep=prep,
+        rows, n_features = _run_feature_matrix_stream(
             args=args,
+            prep=prep,
             rho=rho,
-            checkpoint_path=checkpoint_path,
+            feature_matrix=feature_matrix,
+            feature_metadata=feature_metadata,
             progress_logger=progress_logger,
             output_writer=output_writer,
         )
         return rows, n_features, generated_paths
 
-    feature_ids, counts, metadata_by_id = load_feature_bundle(
-        feature_matrix,
-        prep["species_list"],
-        metadata_path=feature_metadata,
-        sep=args.feature_matrix_sep,
-    )
-    args._feature_matrix_load_mode = "eager"
-    n_features = len(feature_ids)
-    if args.n_chunks > 1:
-        feature_ids, counts, start, end = slice_family_chunk(
-            feature_ids, counts, args.chunk_index, args.n_chunks
-        )
-        print(
-            f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
-            f"features {start}-{end - 1} ({len(feature_ids)} total)",
-            flush=False,
-        )
-    checkpoint_path = (
-        _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
-    )
-    rows = _solve_feature_matrix_rows(
-        feature_ids=feature_ids,
-        counts=counts,
-        metadata_by_id=metadata_by_id,
-        prep=prep,
+    rows, n_features = _run_feature_matrix_eager(
         args=args,
+        prep=prep,
         rho=rho,
-        checkpoint_path=checkpoint_path,
+        feature_matrix=feature_matrix,
+        feature_metadata=feature_metadata,
         progress_logger=progress_logger,
     )
     return rows, n_features, generated_paths
