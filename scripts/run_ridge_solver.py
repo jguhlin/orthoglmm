@@ -1238,6 +1238,83 @@ def _solve_feature_matrix_row_iter(
     return all_rows
 
 
+def _screen_batch_bounds(batch) -> tuple[int, int, str, str]:
+    first_index = int(getattr(batch[0], "row_index", 0)) + 1
+    last_index = int(getattr(batch[-1], "row_index", first_index - 1)) + 1
+    return first_index, last_index, str(batch[0].feature_id), str(batch[-1].feature_id)
+
+
+def _screen_batch_tasks(batch) -> list[tuple[str, str, np.ndarray, str, dict]]:
+    tasks: list[tuple[str, str, np.ndarray, str, dict]] = []
+    for feature in batch:
+        feature_id = str(feature.feature_id)
+        metadata = dict(feature.metadata or {})
+        feature_type = str(metadata.get("feature_type", "orthogroup"))
+        for test_mode, y_vec, family in mode_specs_for_feature(
+            feature.counts, feature_type
+        ):
+            tasks.append((feature_id, test_mode, y_vec, family, metadata))
+    return tasks
+
+
+def _solve_screen_batch_tasks(
+    tasks: list[tuple[str, str, np.ndarray, str, dict]],
+    *,
+    x_pheno: np.ndarray,
+    covs: np.ndarray | None,
+    weights_used: np.ndarray | None,
+    prep: dict,
+    args: argparse.Namespace,
+    use_pc: bool,
+) -> list[dict]:
+    responses = np.vstack([np.asarray(task[2], dtype=float) for task in tasks])
+    families = [task[3] for task in tasks]
+    results = solve_reverse_score_batch(
+        x_pheno,
+        responses,
+        covariates=covs,
+        sample_weight=weights_used,
+        ridge_lambda=args.ridge_lambda,
+        feature_families=families,
+    )
+    solved_rows = []
+    for (feature_id, test_mode, y_vec, family, metadata), result in zip(
+        tasks, results
+    ):
+        solved_rows.append(
+            _solver_result_row(
+                orthogroup_id=feature_id,
+                test_mode=test_mode,
+                predictor_source="feature_matrix",
+                use_pc=use_pc,
+                weights_used=weights_used,
+                res_w=result,
+                res_uw=result,
+                feature_metadata=metadata,
+                response=y_vec,
+                phenotype=prep["phenotype"],
+                family=family,
+                neff_threshold=args.neff_threshold,
+            )
+        )
+    return solved_rows
+
+
+def _append_streamed_solver_rows(
+    all_rows: list[dict],
+    solved_rows: list[dict],
+    *,
+    output_writer: StreamingResultWriter | None,
+    checkpoint_path: Path | None,
+) -> None:
+    if output_writer is not None:
+        output_writer.append(solved_rows)
+        if checkpoint_path is not None:
+            all_rows.extend(solved_rows)
+    else:
+        all_rows.extend(solved_rows)
+
+
 def _solve_feature_matrix_row_iter_screen(
     *,
     feature_rows,
@@ -1282,60 +1359,27 @@ def _solve_feature_matrix_row_iter_screen(
         if not batch:
             return
         batch_start = clock()
-        tasks: list[tuple[str, str, np.ndarray, str, dict]] = []
-        first_index = int(getattr(batch[0], "row_index", 0)) + 1
-        last_index = int(getattr(batch[-1], "row_index", first_index - 1)) + 1
-        first_id = str(batch[0].feature_id)
-        last_id = str(batch[-1].feature_id)
-        for feature in batch:
-            feature_id = str(feature.feature_id)
-            metadata = dict(feature.metadata or {})
-            feature_type = str(metadata.get("feature_type", "orthogroup"))
-            for test_mode, y_vec, family in mode_specs_for_feature(
-                feature.counts, feature_type
-            ):
-                tasks.append((feature_id, test_mode, y_vec, family, metadata))
+        first_index, last_index, first_id, last_id = _screen_batch_bounds(batch)
+        tasks = _screen_batch_tasks(batch)
         if not tasks:
             batch = []
             return
 
-        responses = np.vstack([np.asarray(task[2], dtype=float) for task in tasks])
-        families = [task[3] for task in tasks]
-        results = solve_reverse_score_batch(
-            x_pheno,
-            responses,
-            covariates=covs,
-            sample_weight=weights_used,
-            ridge_lambda=args.ridge_lambda,
-            feature_families=families,
+        solved_rows = _solve_screen_batch_tasks(
+            tasks,
+            x_pheno=x_pheno,
+            covs=covs,
+            weights_used=weights_used,
+            prep=prep,
+            args=args,
+            use_pc=use_pc,
         )
-        solved_rows = []
-        for (feature_id, test_mode, y_vec, family, metadata), result in zip(
-            tasks, results
-        ):
-            solved_rows.append(
-                _solver_result_row(
-                    orthogroup_id=feature_id,
-                    test_mode=test_mode,
-                    predictor_source="feature_matrix",
-                    use_pc=use_pc,
-                    weights_used=weights_used,
-                    res_w=result,
-                    res_uw=result,
-                    feature_metadata=metadata,
-                    response=y_vec,
-                    phenotype=prep["phenotype"],
-                    family=family,
-                    neff_threshold=args.neff_threshold,
-                )
-            )
-
-        if output_writer is not None:
-            output_writer.append(solved_rows)
-            if checkpoint_path is not None:
-                all_rows.extend(solved_rows)
-        else:
-            all_rows.extend(solved_rows)
+        _append_streamed_solver_rows(
+            all_rows,
+            solved_rows,
+            output_writer=output_writer,
+            checkpoint_path=checkpoint_path,
+        )
         elapsed = clock() - batch_start
         total = clock() - loop_start
         logger.put(
