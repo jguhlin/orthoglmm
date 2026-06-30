@@ -23,6 +23,63 @@ from orthoglmm.statistics import (
 _CHI2_MEDIAN_1DF = CHI2_MEDIAN_1DF
 
 
+MAIN_TEST_CONFIGS = [
+    (
+        "gene_presence_enrichment",
+        "logistic",
+        "odds_ratio",
+        "effect_logit",
+        "ci_logit",
+        "ci_or",
+        "phylo_var_mean",
+    ),
+    (
+        "gene_copynumber_enrichment",
+        None,
+        "rate_ratio",
+        "effect_log_rate",
+        "ci_log_rate",
+        "ci_rate_ratio",
+        "phylo_var_mean",
+    ),
+    (
+        "gene_duplication_enrichment",
+        None,
+        "rate_ratio",
+        "effect_log_rate",
+        "ci_log_rate",
+        "ci_rate_ratio",
+        "phylo_var_mean",
+    ),
+    (
+        "gene_loss_enrichment",
+        None,
+        "rate_ratio",
+        "effect_log_rate",
+        "ci_log_rate",
+        "ci_rate_ratio",
+        "phylo_var_mean",
+    ),
+    (
+        "phenotype_vs_gene_random_slope",
+        "logistic",
+        None,
+        "effect_logit",
+        "ci_logit",
+        None,
+        None,
+    ),
+]
+
+LEGACY_PREFIX_MAP = {
+    "gene_presence_enrichment": "pa_enrichment",
+    "gene_copynumber_enrichment": "cn_enrichment",
+    "gene_duplication_enrichment": "dup_enrichment",
+    "gene_loss_enrichment": "loss_enrichment",
+    "phenotype_vs_gene_random_slope": "pa_rs",
+}
+
+
 def _finite_numeric_array(values) -> np.ndarray:
     arr = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
     return arr[np.isfinite(arr)]
@@ -106,136 +163,115 @@ def summarize_main_tests_deterministic(
     return main_rows, node_rows
 
 
+def _pair_values(values) -> tuple[object, object]:
+    pair = values or [np.nan, np.nan]
+    return pair[0], pair[1]
+
+
+def _add_ranking_fields(row: dict, rec: dict, key: str) -> None:
+    if not isinstance(rec.get("ranking"), dict):
+        return
+    ranking_key = None
+    if key == "gene_presence_enrichment":
+        ranking_key = "presence"
+    elif key == "gene_copynumber_enrichment":
+        ranking_key = "copynumber"
+    if ranking_key is None:
+        return
+    rank_block = rec["ranking"].get(ranking_key)
+    if isinstance(rank_block, dict):
+        row["rank_two_sided"] = rank_block.get("two_sided")
+        row["rank_neglog10p"] = rank_block.get("neglog10_p")
+
+
+def _structured_main_row(
+    rec: dict,
+    og: str | None,
+    key: str,
+    family: str | None,
+    ratio_key: str | None,
+    eff_key: str,
+    ci_key: str,
+    ci_ratio_key: str | None,
+    var_key: str | None,
+) -> dict | None:
+    if key not in rec:
+        return None
+    d = rec[key]
+    ci_low, ci_high = _pair_values(d.get(ci_key))
+    convergence = d.get("convergence") or {}
+    row = {
+        "orthogroup_id": og,
+        "test": key,
+        "family": d.get("family", family),
+        "effect": d.get(eff_key, np.nan),
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "convergence_stalled": convergence.get("stalled"),
+        "stabilization_iter": convergence.get("stabilization_iter"),
+        "final_loss": convergence.get("final_loss"),
+        "post_pr_gt0": d.get("post_pr_gt0"),
+        "post_pr_lt0": d.get("post_pr_lt0"),
+        "bayes_p": d.get("bayes_two_sided"),
+        "p_calibrated_iso": d.get("p_calibrated_isotonic"),
+        "p_calibrated_iso_refined": d.get("p_calibrated_isotonic_refined"),
+        "z_beta": d.get("stat_z_beta"),
+    }
+    if row["family"] == "nb":
+        row["overdisp_alpha_mean"] = d.get("overdisp_alpha_mean")
+    if ratio_key:
+        ratio_ci_low, ratio_ci_high = _pair_values(d.get(ci_ratio_key))
+        row["ratio"] = d.get(ratio_key, np.nan)
+        row["ratio_ci_low"] = ratio_ci_low
+        row["ratio_ci_high"] = ratio_ci_high
+        row["ratio_point"] = d.get(f"{ratio_key}_point", np.nan)
+    if var_key:
+        row["phylo_var_mean"] = d.get(var_key)
+    _add_ranking_fields(row, rec, key)
+    return row
+
+
+def _legacy_main_row(
+    rec: dict,
+    og: str | None,
+    key: str,
+    family: str | None,
+) -> dict | None:
+    prefix = LEGACY_PREFIX_MAP[key]
+    eff = rec.get(f"{prefix}_effect")
+    if eff is None:
+        return None
+    return {
+        "orthogroup_id": og,
+        "test": key,
+        "family": family,
+        "effect": eff,
+        "ci_low": rec.get(f"{prefix}_ci_low"),
+        "ci_high": rec.get(f"{prefix}_ci_high"),
+        "final_loss": rec.get(f"{prefix}_final_elbo"),
+        "phylo_var_mean": rec.get(f"{prefix}_phylo_var"),
+    }
+
+
 def summarize_main_tests(rec: dict) -> list[dict]:
     og = rec.get("orthogroup_id")
     out = []
-
-    # Prefer new structured keys, but fall back to old flat keys if needed.
-    configs = [
-        (
-            "gene_presence_enrichment",
-            "logistic",
-            "odds_ratio",
-            "effect_logit",
-            "ci_logit",
-            "ci_or",
-            "phylo_var_mean",
-        ),
-        (
-            "gene_copynumber_enrichment",
-            None,
-            "rate_ratio",
-            "effect_log_rate",
-            "ci_log_rate",
-            "ci_rate_ratio",
-            "phylo_var_mean",
-        ),
-        (
-            "gene_duplication_enrichment",
-            None,
-            "rate_ratio",
-            "effect_log_rate",
-            "ci_log_rate",
-            "ci_rate_ratio",
-            "phylo_var_mean",
-        ),
-        (
-            "gene_loss_enrichment",
-            None,
-            "rate_ratio",
-            "effect_log_rate",
-            "ci_log_rate",
-            "ci_rate_ratio",
-            "phylo_var_mean",
-        ),
-        (
-            "phenotype_vs_gene_random_slope",
-            "logistic",
-            None,
-            "effect_logit",
-            "ci_logit",
-            None,
-            None,
-        ),
-    ]
-
-    for key, family, ratio_key, eff_key, ci_key, ci_ratio_key, var_key in configs:
-        if key in rec:
-            d = rec[key]
-            fam = d.get("family", family)
-            row = {
-                "orthogroup_id": og,
-                "test": key,
-                "family": fam,
-                "effect": d.get(eff_key, np.nan),
-                "ci_low": (d.get(ci_key) or [np.nan, np.nan])[0],
-                "ci_high": (d.get(ci_key) or [np.nan, np.nan])[1],
-                "convergence_stalled": (d.get("convergence") or {}).get("stalled"),
-                "stabilization_iter": (d.get("convergence") or {}).get(
-                    "stabilization_iter"
-                ),
-                "final_loss": (d.get("convergence") or {}).get("final_loss"),
-            }
-            # Posterior sign probabilities and two-sided Bayesian tail
-            row["post_pr_gt0"] = d.get("post_pr_gt0")
-            row["post_pr_lt0"] = d.get("post_pr_lt0")
-            row["bayes_p"] = d.get("bayes_two_sided")
-            # Optional calibrated p from isotonic mapping (when --calibration-file was used)
-            row["p_calibrated_iso"] = d.get("p_calibrated_isotonic")
-            row["p_calibrated_iso_refined"] = d.get("p_calibrated_isotonic_refined")
-            # Optional z-like test statistic used for calibration (for troubleshooting)
-            row["z_beta"] = d.get("stat_z_beta")
-            # Optional: overdispersion alpha (NB only)
-            if fam == "nb":
-                row["overdisp_alpha_mean"] = d.get("overdisp_alpha_mean")
-            if ratio_key:
-                row["ratio"] = d.get(ratio_key, np.nan)
-                row["ratio_ci_low"] = (d.get(ci_ratio_key) or [np.nan, np.nan])[0]
-                row["ratio_ci_high"] = (d.get(ci_ratio_key) or [np.nan, np.nan])[1]
-                # include point estimate exp(effect)
-                point_key = f"{ratio_key}_point"
-                row["ratio_point"] = d.get(point_key, np.nan)
-            if var_key:
-                row["phylo_var_mean"] = d.get(var_key)
-            # Ranking and provenance if present
-            if isinstance(rec.get("ranking"), dict):
-                rk = rec["ranking"]
-                if key == "gene_presence_enrichment" and isinstance(
-                    rk.get("presence"), dict
-                ):
-                    row["rank_two_sided"] = rk["presence"].get("two_sided")
-                    row["rank_neglog10p"] = rk["presence"].get("neglog10_p")
-                if key == "gene_copynumber_enrichment" and isinstance(
-                    rk.get("copynumber"), dict
-                ):
-                    row["rank_two_sided"] = rk["copynumber"].get("two_sided")
-                    row["rank_neglog10p"] = rk["copynumber"].get("neglog10_p")
+    for (
+        key,
+        family,
+        ratio_key,
+        eff_key,
+        ci_key,
+        ci_ratio_key,
+        var_key,
+    ) in MAIN_TEST_CONFIGS:
+        row = _structured_main_row(
+            rec, og, key, family, ratio_key, eff_key, ci_key, ci_ratio_key, var_key
+        )
+        if row is None:
+            row = _legacy_main_row(rec, og, key, family)
+        if row is not None:
             out.append(row)
-        else:
-            # Try flat keys
-            prefix_map = {
-                "gene_presence_enrichment": "pa_enrichment",
-                "gene_copynumber_enrichment": "cn_enrichment",
-                "gene_duplication_enrichment": "dup_enrichment",
-                "gene_loss_enrichment": "loss_enrichment",
-                "phenotype_vs_gene_random_slope": "pa_rs",
-            }
-            prefix = prefix_map[key]
-            eff = rec.get(f"{prefix}_effect")
-            if eff is None:
-                continue
-            row = {
-                "orthogroup_id": og,
-                "test": key,
-                "family": family,
-                "effect": eff,
-                "ci_low": rec.get(f"{prefix}_ci_low"),
-                "ci_high": rec.get(f"{prefix}_ci_high"),
-                "final_loss": rec.get(f"{prefix}_final_elbo"),
-            }
-            row["phylo_var_mean"] = rec.get(f"{prefix}_phylo_var")
-            out.append(row)
-
     return out
 
 
@@ -266,22 +302,22 @@ def summarize_node_tests(rec: dict) -> list[dict]:
     return rows
 
 
-def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
-    # Approximate SE from 95% CI if available, then Wald z/p
-    df = df.copy()
-    z_from_ci = None
+def _ci_inference_pvalues(
+    df: pd.DataFrame,
+) -> tuple[pd.Series | None, pd.Series | None]:
     if {"ci_high", "ci_low", "effect"}.issubset(df.columns):
         se = (df["ci_high"] - df["ci_low"]) / (2 * 1.96)
         z_ci = df["effect"] / se.replace(0, np.nan)
-        z_from_ci = z_ci
         if "z" not in df.columns:
             df["z"] = z_ci
         zabs = z_ci.abs().astype(float)
-        p_ci = pd.Series(two_sided_p_from_z(zabs.to_numpy(dtype=float)), index=df.index)
-    else:
-        p_ci = None
+        return z_ci, pd.Series(
+            two_sided_p_from_z(zabs.to_numpy(dtype=float)), index=df.index
+        )
+    return None, None
 
-    # Choose raw p-value source
+
+def _assign_pval_column(df: pd.DataFrame, p_ci: pd.Series | None) -> None:
     if "p_value" in df.columns:
         df["pval"] = pd.to_numeric(df["p_value"], errors="coerce")
     elif "wald_p" in df.columns:
@@ -293,7 +329,8 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
     else:
         df["pval"] = np.nan
 
-    # Wakefield ABF for main tests where prior sd=2.0 (matches pipeline priors on slopes)
+
+def _add_main_abf_diagnostics(df: pd.DataFrame, z_from_ci: pd.Series | None) -> None:
     if {"ci_high", "ci_low", "effect"}.issubset(df.columns):
         try:
             se = (df["ci_high"] - df["ci_low"]) / (2 * 1.96)
@@ -310,42 +347,41 @@ def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
             warnings.warn(
                 f"Could not compute main-test ABF diagnostics: {exc}", RuntimeWarning
             )
-    # Benjamini-Hochberg FDR per test type
-    for test_name, sub in df.groupby("test"):
+
+
+def _add_grouped_adjustments(
+    df: pd.DataFrame,
+    source_col: str,
+    fdr_col: str,
+    q_col: str | None = None,
+) -> None:
+    if source_col not in df.columns:
+        return
+    for _test_name, sub in df.groupby("test"):
         idx = sub.index
-        pvals = pd.to_numeric(sub["pval"], errors="coerce").values
-        df.loc[idx, "fdr"] = bh_fdr(pvals)
+        pvals = pd.to_numeric(sub[source_col], errors="coerce").values
+        if source_col != "pval" and not np.any(valid_p_mask(pvals)):
+            continue
+        df.loc[idx, fdr_col] = bh_fdr(pvals)
+        if q_col is not None:
+            df.loc[idx, q_col] = storey_qvalues(pvals)
 
+
+def add_inference_stats(df: pd.DataFrame) -> pd.DataFrame:
+    # Approximate SE from 95% CI if available, then Wald z/p.
+    df = df.copy()
+    z_from_ci, p_ci = _ci_inference_pvalues(df)
+    _assign_pval_column(df, p_ci)
+    _add_main_abf_diagnostics(df, z_from_ci)
+
+    # Benjamini-Hochberg FDR per test type.
+    _add_grouped_adjustments(df, "pval", "fdr")
     # Bayesian tail probability FDR (if available)
-    if "bayes_p" in df.columns:
-        for test_name, sub in df.groupby("test"):
-            idx = sub.index
-            pvals = pd.to_numeric(sub["bayes_p"], errors="coerce").values
-            if not np.any(valid_p_mask(pvals)):
-                continue
-            df.loc[idx, "fdr_bayes"] = bh_fdr(pvals)
-            # Storey q-values on bayes_p
-            df.loc[idx, "q_bayes_storey"] = storey_qvalues(pvals)
-
+    _add_grouped_adjustments(df, "bayes_p", "fdr_bayes", "q_bayes_storey")
     # Calibrated isotonic p-value FDR (if available)
-    if "p_calibrated_iso" in df.columns:
-        for test_name, sub in df.groupby("test"):
-            idx = sub.index
-            pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
-            if not np.any(valid_p_mask(pvals)):
-                continue
-            df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
-            df.loc[idx, "iso_q_storey"] = storey_qvalues(pvals)
-
+    _add_grouped_adjustments(df, "p_calibrated_iso", "iso_fdr_bh", "iso_q_storey")
     # If we have rank_two_sided, also compute BH-FDR on that
-    if "rank_two_sided" in df.columns:
-        for test_name, sub in df.groupby("test"):
-            idx = sub.index
-            pvals = pd.to_numeric(sub["rank_two_sided"], errors="coerce").values
-            if not np.any(valid_p_mask(pvals)):
-                continue
-            df.loc[idx, "fdr_rank"] = bh_fdr(pvals)
-            df.loc[idx, "q_rank_storey"] = storey_qvalues(pvals)
+    _add_grouped_adjustments(df, "rank_two_sided", "fdr_rank", "q_rank_storey")
     return df
 
 
@@ -506,47 +542,78 @@ def _iso_eval_main(z, xs: list[float], ys: list[float]) -> float:
     return float(p[0])
 
 
+def _load_main_calibrator_maps(
+    calibrator: str | None,
+) -> dict[str, tuple[list[float], list[float]]] | None:
+    if not calibrator or not os.path.exists(calibrator):
+        return None
+    with open(calibrator, "r") as fh:
+        cal = json.load(fh)
+    out = {}
+    for test_name, key in [
+        ("gene_presence_enrichment", "presence"),
+        ("gene_copynumber_enrichment", "copynumber"),
+    ]:
+        block = cal.get(key) or {}
+        out[test_name] = (
+            list(map(float, block.get("z", []) or [])),
+            list(map(float, block.get("p", []) or [])),
+        )
+    return out
+
+
+def _main_iso_z_column(main_df: pd.DataFrame) -> str | None:
+    if "z_beta" in main_df.columns:
+        return "z_beta"
+    if "z" in main_df.columns:
+        return "z"
+    return None
+
+
+def _fill_main_iso_for_test(
+    main_df: pd.DataFrame,
+    *,
+    test_name: str,
+    xs: list[float],
+    ys: list[float],
+    zcol: str,
+) -> None:
+    mask = main_df["test"] == test_name
+    zvals = main_df.loc[mask, zcol].abs().astype(float)
+    filled = [_iso_eval_main(z, xs, ys) for z in zvals]
+    cur = main_df.loc[mask, "p_calibrated_iso"]
+    main_df.loc[mask, "p_calibrated_iso"] = [
+        c if (isinstance(c, float) and math.isfinite(c)) else f
+        for c, f in zip(cur, filled)
+    ]
+
+
+def _refresh_main_iso_fdr(main_df: pd.DataFrame) -> None:
+    if "p_calibrated_iso" not in main_df.columns:
+        return
+    for _test_name, sub in main_df.groupby("test"):
+        idx = sub.index
+        pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
+        if not np.all(np.isnan(pvals)):
+            main_df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
+
+
 def _apply_main_isotonic_calibrator(
     main_df: pd.DataFrame, calibrator: str | None
 ) -> None:
     try:
-        if not calibrator or not os.path.exists(calibrator):
+        maps = _load_main_calibrator_maps(calibrator)
+        if maps is None:
             return
-        with open(calibrator, "r") as fh:
-            cal = json.load(fh)
-        pres = cal.get("presence") or {}
-        copy = cal.get("copynumber") or {}
-        px = list(map(float, pres.get("z", []) or []))
-        py = list(map(float, pres.get("p", []) or []))
-        cx = list(map(float, copy.get("z", []) or []))
-        cy = list(map(float, copy.get("p", []) or []))
-
         if "p_calibrated_iso" not in main_df.columns:
             main_df["p_calibrated_iso"] = math.nan
-        zcol = (
-            "z_beta"
-            if "z_beta" in main_df.columns
-            else ("z" if "z" in main_df.columns else None)
-        )
+        zcol = _main_iso_z_column(main_df)
         if zcol is not None:
-            for test_name, xs, ys in [
-                ("gene_presence_enrichment", px, py),
-                ("gene_copynumber_enrichment", cx, cy),
-            ]:
-                mask = main_df["test"] == test_name
-                zvals = main_df.loc[mask, zcol].abs().astype(float)
-                filled = [_iso_eval_main(z, xs, ys) for z in zvals]
-                cur = main_df.loc[mask, "p_calibrated_iso"]
-                main_df.loc[mask, "p_calibrated_iso"] = [
-                    c if (isinstance(c, float) and math.isfinite(c)) else f
-                    for c, f in zip(cur, filled)
-                ]
-        if "p_calibrated_iso" in main_df.columns:
-            for _test_name, sub in main_df.groupby("test"):
-                idx = sub.index
-                pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
-                if not np.all(np.isnan(pvals)):
-                    main_df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
+            for test_name, (xs, ys) in maps.items():
+                _fill_main_iso_for_test(
+                    main_df, test_name=test_name, xs=xs, ys=ys, zcol=zcol
+                )
+        _refresh_main_iso_fdr(main_df)
     except Exception as exc:
         warnings.warn(
             f"Could not apply main-test isotonic calibration: {exc}", RuntimeWarning
