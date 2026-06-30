@@ -79,6 +79,11 @@ from orthoglmm.calibrate_results import (
     safe_numeric_series as package_safe_numeric_series,
     standardize_v1_result_columns as package_standardize_v1_result_columns,
 )
+from orthoglmm.calibrate_solver_fit_metadata import (
+    optional_array_sha256 as package_optional_array_sha256,
+    solver_null_fit_metadata as package_solver_null_fit_metadata,
+    solver_null_response_signature as package_solver_null_response_signature,
+)
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
     build_solver_bin_metadata as package_build_solver_bin_metadata,
@@ -2274,6 +2279,12 @@ def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
     assert (
         _MODULE._write_solver_null_fit_metadata
         is package_write_solver_null_fit_metadata
+    )
+    assert _MODULE._solver_null_fit_metadata is package_solver_null_fit_metadata
+    assert _MODULE._optional_array_sha256 is package_optional_array_sha256
+    assert (
+        _MODULE._solver_null_response_signature
+        is package_solver_null_response_signature
     )
 
     args = Namespace(solver_null_output=None, out_prefix=str(tmp_path / "cal"))

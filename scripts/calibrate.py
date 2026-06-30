@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import glob
-import hashlib
 import json
 import math
 import os
@@ -85,6 +84,14 @@ from orthoglmm.calibrate_results import (
     result_testable_mask as _result_testable_mask,
     safe_numeric_series as _safe_numeric_series,
     standardize_v1_result_columns as _standardize_v1_result_columns,
+)
+from orthoglmm.calibrate_score_fields import (
+    add_observed_score_fields as _package_add_observed_score_fields,
+)
+from orthoglmm.calibrate_solver_fit_metadata import (
+    optional_array_sha256 as _optional_array_sha256,
+    solver_null_fit_metadata as _solver_null_fit_metadata,
+    solver_null_response_signature as _solver_null_response_signature,
 )
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as _attach_solver_raw_p_metadata,
@@ -247,15 +254,6 @@ def _memory_status_mb() -> str:
     if np.isfinite(rss_mb):
         return f"rss={rss_mb:.0f}MB maxrss={maxrss_mb:.0f}MB pid={os.getpid()}"
     return f"maxrss={maxrss_mb:.0f}MB pid={os.getpid()}"
-
-
-def _array_sha256(values: np.ndarray) -> str:
-    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
-    h = hashlib.sha256()
-    h.update(str(arr.shape).encode("utf-8"))
-    h.update(arr.dtype.str.encode("utf-8"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
@@ -914,104 +912,16 @@ def _add_observed_score_fields(
     args: argparse.Namespace,
     state: dict,
 ) -> pd.DataFrame:
-    species_list = prep.get("species_list")
-    if not species_list or "orthogroup_id" not in out.columns:
-        out["score_status"] = "feature_source_missing"
-        return out
-    feature_matrix, _feature_metadata = _feature_matrix_paths_for_args(args)
-    has_feature_source = bool(
-        feature_matrix
-        or getattr(args, "count_matrix", None)
-        or getattr(args, "matrix_cache", None)
-        or getattr(args, "gene_tree_list", None)
-        or getattr(args, "gene_tree_glob", None)
-    )
-    if not has_feature_source:
-        out["score_status"] = "feature_source_missing"
-        return out
-
-    wanted_pairs = {
-        (str(row.orthogroup_id), str(row.test_mode))
-        for row in out[["orthogroup_id", "test_mode"]].itertuples(index=False)
-    }
-    wanted_ids = {og_id for og_id, _mode in wanted_pairs}
-    observed: dict[tuple[str, str], dict[str, object]] = {}
-    x_pheno, covs, weights = _cached_solver_design(
+    return _package_add_observed_score_fields(
+        out,
         prep=prep,
-        phenotype=np.asarray(prep["phenotype"], float),
-        neff_threshold=args.neff_threshold,
-        bridge_scale=args.bridge_scale,
-        bridge_r2_disable=args.bridge_r2_disable,
-        solver_backend="reverse_score",
-        max_pql_dim=getattr(args, "max_pql_dim", 512),
+        args=args,
+        feature_matrix_paths_for_args=_feature_matrix_paths_for_args,
+        cached_solver_design=_cached_solver_design,
+        iter_predictor_batches=_iter_predictor_batches,
+        mode_responses_for_predictor=_mode_responses_for_predictor,
+        solve_reverse_score_batch_fn=solve_reverse_score_batch,
     )
-
-    batch_size = max(1, int(getattr(args, "pval_adds_batch_size", 20000)))
-    for predictor_batch in _iter_predictor_batches(
-        args, species_list, wanted_ids, batch_size=batch_size
-    ):
-        by_mode: dict[str, list[tuple[str, np.ndarray, str]]] = {}
-        for og_id, predictor in predictor_batch:
-            for mode_name, (response, family) in _mode_responses_for_predictor(
-                og_id, predictor, args
-            ).items():
-                if (og_id, mode_name) in wanted_pairs:
-                    by_mode.setdefault(mode_name, []).append(
-                        (og_id, np.asarray(response, float), family)
-                    )
-        for mode_name, rows in by_mode.items():
-            features = np.vstack([row[1] for row in rows])
-            families = [row[2] for row in rows]
-            try:
-                results = solve_reverse_score_batch(
-                    x_pheno,
-                    features,
-                    covariates=covs,
-                    sample_weight=weights,
-                    ridge_lambda=args.ridge_lambda,
-                    trait_family="auto",
-                    feature_families=families,
-                )
-            except Exception as exc:
-                for og_id, _response, _family in rows:
-                    observed[(og_id, mode_name)] = {
-                        "score_status": f"error:{type(exc).__name__}"
-                    }
-                continue
-            for (og_id, _response, _family), res in zip(rows, results):
-                z_val = float(res.get("z_beta", np.nan))
-                observed[(og_id, mode_name)] = {
-                    "score_beta": res.get("beta", np.nan),
-                    "score_se": res.get("se_beta", np.nan),
-                    "score_z": z_val,
-                    "score_p_asymptotic": res.get("p_value", np.nan),
-                    "score_p_spa": res.get("score_p_spa", np.nan),
-                    "score_spa_status": res.get("score_spa_status", "not_computed"),
-                    "score_spa_iterations": res.get("score_spa_iterations", 0),
-                    "score_status": (
-                        "ok"
-                        if bool(res.get("success")) and np.isfinite(z_val)
-                        else str(res.get("solver_condition", "failed"))
-                    ),
-                }
-
-    keys = list(zip(out["orthogroup_id"].astype(str), out["test_mode"].astype(str)))
-    for col in [
-        "score_beta",
-        "score_se",
-        "score_z",
-        "score_p_asymptotic",
-        "score_p_spa",
-        "score_spa_iterations",
-    ]:
-        out[col] = [observed.get(key, {}).get(col, np.nan) for key in keys]
-    out["score_status"] = [
-        observed.get(key, {}).get("score_status", "feature_missing") for key in keys
-    ]
-    out["score_spa_status"] = [
-        observed.get(key, {}).get("score_spa_status", "feature_missing") for key in keys
-    ]
-    return out
 
 
 def _add_pval_fields(
@@ -1344,114 +1254,6 @@ def _collect_solver_null_pools(
         memory_status=_memory_status_mb,
         progress_every=progress_every,
     )
-
-
-def _solver_null_fit_metadata(
-    *,
-    state: dict,
-    total_task_count: int,
-    selected_task_count: int,
-    finite_z: int,
-    finite_by_mode: Counter[str],
-    nonfinite_by_mode: Counter[str],
-    error_by_mode: Counter[str],
-    selected_by_mode: Counter[str],
-    selected_by_bin: Counter[str],
-    chunk_index: int | None = None,
-    n_chunks: int | None = None,
-    worker_info: dict[str, object] | None = None,
-    dedup_enabled: bool = False,
-    unique_signatures: int | None = None,
-    expanded_rows: int | None = None,
-    dedup_ratio: float | None = None,
-    output_hash: str | None = None,
-) -> dict[str, object]:
-    return {
-        "settings_hash": state["settings_hash"],
-        "compatibility_hash": state.get("compatibility_hash"),
-        "settings": state["settings_payload"],
-        "compatibility_settings": state.get("compatibility_payload"),
-        "chunk_index": chunk_index,
-        "n_chunks": n_chunks,
-        "task_count_total": total_task_count,
-        "task_count_chunk": selected_task_count,
-        "finite_z": finite_z,
-        "finite_by_mode": dict(finite_by_mode),
-        "nonfinite_by_mode": dict(nonfinite_by_mode),
-        "error_by_mode": dict(error_by_mode),
-        "selected_by_mode": dict(selected_by_mode),
-        "selected_by_bin": dict(selected_by_bin),
-        "worker": worker_info or {},
-        "dedup_enabled": bool(dedup_enabled),
-        "unique_signatures": unique_signatures,
-        "expanded_rows": expanded_rows,
-        "dedup_ratio": dedup_ratio,
-        "output_hash_sha256": output_hash,
-    }
-
-
-def _optional_array_sha256(value: object) -> str | None:
-    if value is None:
-        return None
-    arr = np.asarray(value)
-    if arr.size == 0:
-        return "empty"
-    return _array_sha256(arr)
-
-
-def _solver_null_response_signature(
-    *,
-    prep: dict,
-    args: argparse.Namespace,
-    state: dict,
-    task: dict[str, object],
-) -> str:
-    response = np.asarray(task["response"], dtype=float).reshape(-1)
-    null_pheno = np.asarray(task["null_pheno"], dtype=float).reshape(-1)
-    payload = {
-        "version": 1,
-        "settings_hash": state["settings_hash"],
-        "mode": str(task["mode"]),
-        "family": str(task["family"]),
-        "calibration_bin": str(task["bin_id"]),
-        "response_hash": _array_sha256(response),
-        "species_mask_hash": _array_sha256(
-            np.isfinite(response).astype(np.float64)
-            * np.isfinite(null_pheno).astype(np.float64)
-        ),
-        "trait_hash": _array_sha256(null_pheno),
-        "phylo_cov_hash": _array_sha256(np.asarray(prep["phylo_cov"], dtype=float)),
-        "covariates_hash": _optional_array_sha256(prep.get("covariates")),
-        "pc_covariates_hash": _optional_array_sha256(prep.get("pc_covariates")),
-        "busco_hash": _optional_array_sha256(prep.get("busco")),
-        "weights_input_hash": hash_jsonable(
-            {
-                "trait_hash": _array_sha256(null_pheno),
-                "phylo_cov_hash": _array_sha256(
-                    np.asarray(prep["phylo_cov"], dtype=float)
-                ),
-                "bridge_scale": args.bridge_scale,
-                "bridge_r2_disable": args.bridge_r2_disable,
-            }
-        ),
-        "response_transform": "mode_response_raw",
-        "solver_settings": {
-            "ridge_lambda": args.ridge_lambda,
-            "neff_threshold": args.neff_threshold,
-            "rho_blend": args.rho_blend,
-            "solver_backend": getattr(args, "solver_backend", "auto"),
-            "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
-            "pql_iterations": int(getattr(args, "pql_iterations", 3)),
-            "solver_maxiter": int(getattr(args, "solver_maxiter", 1000)),
-            "firth_policy": str(getattr(args, "firth_policy", "always")),
-            "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
-            "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
-            "pad_length": int(state["pad_length"]),
-            "bridge_scale": args.bridge_scale,
-            "bridge_r2_disable": args.bridge_r2_disable,
-        },
-    }
-    return hash_jsonable(payload)
 
 
 def _selected_solver_null_chunk_tasks(
