@@ -14,6 +14,7 @@ from hypothesis import assume, given, settings, strategies as st
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
+from orthoglmm.calibrate_cli import build_parser as package_build_parser
 from orthoglmm.nulls import (
     simulate_liability_threshold_nulls,
     simulate_rank_matched_nulls,
@@ -44,6 +45,10 @@ _solver_state = _MODULE._solver_state
 _solver_null_tasks = _MODULE._solver_null_tasks
 _solver_null_task_count = _MODULE._solver_null_task_count
 _solver_result_for_mode = _MODULE._solver_result_for_mode
+
+
+def test_build_parser_uses_package_parser():
+    assert _MODULE.build_parser is package_build_parser
 
 
 def _write_tiny_solver_calibration_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
