@@ -15,7 +15,7 @@ import jax.scipy as jsp
 from jax.scipy import stats as jstats
 
 Array = jax.Array
-Family = Literal["bernoulli", "poisson"]
+Family = Literal["bernoulli", "poisson", "gaussian"]
 
 try:
     from sklearn.linear_model import LogisticRegression, PoissonRegressor
@@ -34,58 +34,75 @@ def _warm_start(x_np: np.ndarray, y_np: np.ndarray, family: Family) -> np.ndarra
     X = np.column_stack([np.ones_like(x), x])
 
     if family == "bernoulli":
-        vals = np.unique(y[np.isfinite(y)])
-        if vals.size < 2:
-            p = float(np.clip(np.nanmean(y) if y.size else 0.5, 1e-4, 1.0 - 1e-4))
-            return np.array([np.log(p / (1.0 - p)), 0.0], dtype=np.float64)
-        beta = np.zeros(2, dtype=np.float64)
-        ridge = np.diag([0.0, 0.25])
-        for _ in range(8):
-            eta = np.clip(X @ beta, -20.0, 20.0)
-            mu = 1.0 / (1.0 + np.exp(-eta))
-            w = np.clip(mu * (1.0 - mu), 1e-4, 0.25)
-            z = eta + (y - mu) / w
-            H = X.T @ (w[:, None] * X) + ridge
-            b = X.T @ (w * z)
-            try:
-                beta_new = np.linalg.solve(H, b)
-            except np.linalg.LinAlgError:
-                break
-            if np.max(np.abs(beta_new - beta)) < 1e-5:
-                beta = beta_new
-                break
-            beta = beta_new
-        return np.clip(beta, -10.0, 10.0).astype(np.float64)
+        return _bernoulli_warm_start(X, y)
 
     if family == "poisson":
-        y_clip = np.clip(y, 0.0, None)
-        beta = np.array([np.log(np.mean(y_clip) + 1e-3), 0.0], dtype=np.float64)
-        ridge = np.diag([0.0, 0.25])
-        for _ in range(8):
-            eta = np.clip(X @ beta, -20.0, 20.0)
-            mu = np.exp(eta)
-            w = np.clip(mu, 1e-4, 1e6)
-            z = eta + (y_clip - mu) / w
-            H = X.T @ (w[:, None] * X) + ridge
-            b = X.T @ (w * z)
-            try:
-                beta_new = np.linalg.solve(H, b)
-            except np.linalg.LinAlgError:
-                break
-            if np.max(np.abs(beta_new - beta)) < 1e-5:
-                beta = beta_new
-                break
-            beta = beta_new
-        return np.clip(beta, -10.0, 10.0).astype(np.float64)
+        return _poisson_warm_start(X, y)
 
     if family == "gaussian":
-        try:
-            beta = np.linalg.lstsq(X, y, rcond=None)[0]
-            return np.asarray(beta, dtype=np.float64)
-        except np.linalg.LinAlgError:
-            pass
+        return _gaussian_warm_start(X, y)
 
     return np.zeros(2, dtype=np.float64)
+
+
+def _bernoulli_warm_start(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    vals = np.unique(y[np.isfinite(y)])
+    if vals.size < 2:
+        p = float(np.clip(np.nanmean(y) if y.size else 0.5, 1e-4, 1.0 - 1e-4))
+        return np.array([np.log(p / (1.0 - p)), 0.0], dtype=np.float64)
+    beta = np.zeros(2, dtype=np.float64)
+    ridge = np.diag([0.0, 0.25])
+    for _ in range(8):
+        eta = np.clip(X @ beta, -20.0, 20.0)
+        mu = 1.0 / (1.0 + np.exp(-eta))
+        w = np.clip(mu * (1.0 - mu), 1e-4, 0.25)
+        z = eta + (y - mu) / w
+        beta_new = _solve_irls_step(X, w, z, ridge)
+        if beta_new is None:
+            break
+        if np.max(np.abs(beta_new - beta)) < 1e-5:
+            beta = beta_new
+            break
+        beta = beta_new
+    return np.clip(beta, -10.0, 10.0).astype(np.float64)
+
+
+def _poisson_warm_start(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    y_clip = np.clip(y, 0.0, None)
+    beta = np.array([np.log(np.mean(y_clip) + 1e-3), 0.0], dtype=np.float64)
+    ridge = np.diag([0.0, 0.25])
+    for _ in range(8):
+        eta = np.clip(X @ beta, -20.0, 20.0)
+        mu = np.exp(eta)
+        w = np.clip(mu, 1e-4, 1e6)
+        z = eta + (y_clip - mu) / w
+        beta_new = _solve_irls_step(X, w, z, ridge)
+        if beta_new is None:
+            break
+        if np.max(np.abs(beta_new - beta)) < 1e-5:
+            beta = beta_new
+            break
+        beta = beta_new
+    return np.clip(beta, -10.0, 10.0).astype(np.float64)
+
+
+def _solve_irls_step(
+    X: np.ndarray, weights: np.ndarray, z: np.ndarray, ridge: np.ndarray
+) -> np.ndarray | None:
+    H = X.T @ (weights[:, None] * X) + ridge
+    b = X.T @ (weights * z)
+    try:
+        return np.linalg.solve(H, b)
+    except np.linalg.LinAlgError:
+        return None
+
+
+def _gaussian_warm_start(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    try:
+        beta = np.linalg.lstsq(X, y, rcond=None)[0]
+        return np.asarray(beta, dtype=np.float64)
+    except np.linalg.LinAlgError:
+        return np.zeros(2, dtype=np.float64)
 
 
 def _failed_fallback_result(
@@ -253,6 +270,9 @@ def _successful_fallback_result(
     }
 
 
+FallbackSolve = tuple[float, float, int] | dict
+
+
 def solve_ridge_fallback(
     x_pheno: np.ndarray,
     y: np.ndarray,
@@ -282,49 +302,87 @@ def solve_ridge_fallback(
         )
 
     X_feat = _fallback_feature_matrix(x_arr, cov_np)
-
-    if family == "bernoulli":
-        if LogisticRegression is None:
-            return {"error": "sklearn not installed", "method": "fallback_ridge"}
-        vals = np.unique(y_arr[np.isfinite(y_arr)])
-        if vals.size < 2:
-            return _failed_fallback_result(
-                "bernoulli response has fewer than two classes after filtering",
-                n_input_observations=input_diag["n_input_observations"],
-                n_solver_observations=input_diag["n_solver_observations"],
-                n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
-            )
-        C_val = 1.0 / max(ridge_lambda, 1e-4)
-        model = LogisticRegression(
-            fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500
-        )
-        model.fit(X_feat, y_arr, sample_weight=sw)
-        beta = float(model.coef_[0][0])
-        probs = model.predict_proba(X_feat)[:, 1]
-        work_w = probs * (1 - probs) + 1e-8
-        if sw is not None:
-            work_w = work_w * sw
-        se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
-        n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
-    elif family == "poisson":
-        if PoissonRegressor is None:
-            return {"error": "sklearn not installed", "method": "fallback_ridge"}
-        model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
-        model.fit(X_feat, y_arr, sample_weight=sw)
-        beta = float(model.coef_[0])
-        mu = model.predict(X_feat)
-        work_w = mu + 1e-8
-        if sw is not None:
-            work_w = work_w * sw
-        se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
-        n_iter = int(getattr(model, "n_iter_", 0))
-    elif family == "gaussian":
-        beta, se = _solve_gaussian_ridge(X_feat, y_arr, sw, ridge_lambda)
-        n_iter = 0
-    else:
-        return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
-
+    solved = _solve_fallback_coefficients(
+        family, X_feat, y_arr, sw, ridge_lambda, input_diag
+    )
+    if isinstance(solved, dict):
+        return solved
+    beta, se, n_iter = solved
     return _successful_fallback_result(beta, se, n_iter, input_diag)
+
+
+def _solve_fallback_coefficients(
+    family: Family,
+    X_feat: np.ndarray,
+    y_arr: np.ndarray,
+    sw: Optional[np.ndarray],
+    ridge_lambda: float,
+    input_diag: dict,
+) -> FallbackSolve:
+    if family == "bernoulli":
+        return _solve_bernoulli_fallback(X_feat, y_arr, sw, ridge_lambda, input_diag)
+    if family == "poisson":
+        return _solve_poisson_fallback(X_feat, y_arr, sw, ridge_lambda)
+    if family == "gaussian":
+        beta, se = _solve_gaussian_ridge(X_feat, y_arr, sw, ridge_lambda)
+        return beta, se, 0
+    return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
+
+
+def _solve_bernoulli_fallback(
+    X_feat: np.ndarray,
+    y_arr: np.ndarray,
+    sw: Optional[np.ndarray],
+    ridge_lambda: float,
+    input_diag: dict,
+) -> FallbackSolve:
+    if LogisticRegression is None:
+        return {"error": "sklearn not installed", "method": "fallback_ridge"}
+    vals = np.unique(y_arr[np.isfinite(y_arr)])
+    if vals.size < 2:
+        return _failed_fallback_result(
+            "bernoulli response has fewer than two classes after filtering",
+            n_input_observations=input_diag["n_input_observations"],
+            n_solver_observations=input_diag["n_solver_observations"],
+            n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
+        )
+    C_val = 1.0 / max(ridge_lambda, 1e-4)
+    model = LogisticRegression(
+        fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500
+    )
+    model.fit(X_feat, y_arr, sample_weight=sw)
+    beta = float(model.coef_[0][0])
+    work_w = model.predict_proba(X_feat)[:, 1]
+    work_w = work_w * (1 - work_w) + 1e-8
+    work_w = _apply_optional_weights(work_w, sw)
+    se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
+    n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
+    return beta, se, n_iter
+
+
+def _solve_poisson_fallback(
+    X_feat: np.ndarray,
+    y_arr: np.ndarray,
+    sw: Optional[np.ndarray],
+    ridge_lambda: float,
+) -> FallbackSolve:
+    if PoissonRegressor is None:
+        return {"error": "sklearn not installed", "method": "fallback_ridge"}
+    model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
+    model.fit(X_feat, y_arr, sample_weight=sw)
+    beta = float(model.coef_[0])
+    work_w = _apply_optional_weights(model.predict(X_feat) + 1e-8, sw)
+    se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
+    n_iter = int(getattr(model, "n_iter_", 0))
+    return beta, se, n_iter
+
+
+def _apply_optional_weights(
+    work_w: np.ndarray, sample_weight: Optional[np.ndarray]
+) -> np.ndarray:
+    if sample_weight is None:
+        return work_w
+    return work_w * sample_weight
 
 
 def _ridge_logistic_beta_se(
