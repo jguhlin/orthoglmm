@@ -37,6 +37,20 @@ from orthoglmm.calibrate_io import (
     write_solver_null_fit_metadata as _write_solver_null_fit_metadata,
     write_solver_null_rows as _write_solver_null_rows,
 )
+from orthoglmm.calibrate_state import (
+    clade_blocks_payload as _clade_blocks_payload,
+    load_solver_null_pool_plan as _load_solver_null_pool_plan,
+    load_solver_null_pool_plan_payload as _load_solver_null_pool_plan_payload,
+    mode_uses_global_solver_pool as _mode_uses_global_solver_pool,
+    pool_key_for_solver_task as _pool_key_for_solver_task,
+    selected_ogs_for_settings_hash as _selected_ogs_for_settings_hash,
+    selected_predictor_fingerprint as _selected_predictor_fingerprint,
+    solver_apply_expected_compatibility_hashes as _solver_apply_expected_compatibility_hashes,
+    solver_apply_expected_hashes as _solver_apply_expected_hashes,
+    solver_compatibility_payload as _solver_compatibility_payload,
+    solver_settings_payload as _solver_settings_payload,
+    task_allowed_by_pool_plan as _task_allowed_by_pool_plan,
+)
 from orthoglmm.statistics import (
     CHI2_MEDIAN_1DF as _CHI2_MEDIAN_1DF,
     bh_fdr as _bh_fdr,
@@ -186,35 +200,6 @@ def _array_sha256(values: np.ndarray) -> str:
     h.update(arr.dtype.str.encode("utf-8"))
     h.update(arr.tobytes())
     return h.hexdigest()
-
-
-def _selected_predictor_fingerprint(
-    predictor_map: dict[str, object],
-    selected_ogs: list[str],
-) -> str:
-    payload = {}
-    for og_id in sorted(set(selected_ogs)):
-        if og_id not in predictor_map:
-            continue
-        pred = predictor_map[og_id]
-        if isinstance(pred, tuple):
-            payload[og_id] = {
-                "presence": _array_sha256(pred[0]),
-                "copy_number": _array_sha256(pred[1]),
-            }
-        else:
-            payload[og_id] = {"counts": _array_sha256(np.asarray(pred, float))}
-    return hash_jsonable(payload)
-
-
-def _clade_blocks_payload(
-    clade_blocks: list[np.ndarray] | None,
-) -> list[list[int]] | None:
-    if clade_blocks is None:
-        return None
-    return [
-        list(map(int, np.asarray(block, dtype=int).tolist())) for block in clade_blocks
-    ]
 
 
 def lambda_gc_tail90_from_p(pvals: np.ndarray | pd.Series) -> float:
@@ -1750,211 +1735,6 @@ def _add_pval_fields(
     return out
 
 
-def _selected_ogs_for_settings_hash(state: dict) -> list[str]:
-    if state["resolved_binning"] == "global":
-        return list(state.get("selected_ogs", []))
-    return [
-        og_id
-        for by_bin in state.get("selected_by_mode", {}).values()
-        for og_ids in by_bin.values()
-        for og_id in og_ids
-    ]
-
-
-def _solver_settings_payload(
-    *,
-    args: argparse.Namespace,
-    state: dict,
-    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
-    clade_blocks: list[np.ndarray] | None,
-    resolved_scheme: str,
-    resolved_binning: str,
-) -> dict[str, object]:
-    selected_for_hash = _selected_ogs_for_settings_hash(state)
-    return {
-        "version": 2,
-        "calibration_backend": "solver_permutation",
-        "resolved_scheme": resolved_scheme,
-        "requested_scheme": args.solver_null_scheme,
-        "resolved_binning": resolved_binning,
-        "requested_binning": args.solver_null_binning,
-        "solver_null_ogs": args.solver_null_ogs,
-        "solver_null_perms": args.solver_null_perms,
-        "solver_null_pool_plan_hash": state.get("solver_null_pool_plan_hash"),
-        "solver_presence_bins": args.solver_presence_bins,
-        "solver_copy_bins": args.solver_copy_bins,
-        "solver_reps_per_bin": args.solver_reps_per_bin,
-        "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
-        "add_pval_fields": bool(getattr(args, "add_pval_fields", False)),
-        "clade_blocks": _clade_blocks_payload(clade_blocks),
-        "clade_blocks_target": args.clade_blocks,
-        "seed": args.seed,
-        "rho_blend": args.rho_blend,
-        "ridge_lambda": args.ridge_lambda,
-        "neff_threshold": args.neff_threshold,
-        "solver_backend": getattr(args, "solver_backend", "auto"),
-        "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
-        "pql_iterations": int(getattr(args, "pql_iterations", 3)),
-        "solver_maxiter": int(getattr(args, "solver_maxiter", 1000)),
-        "firth_policy": str(getattr(args, "firth_policy", "always")),
-        "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
-        "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
-        "pad_length": state["pad_length"],
-        "bridge_scale": args.bridge_scale,
-        "bridge_r2_disable": args.bridge_r2_disable,
-        "selected_ogs": state.get("selected_ogs"),
-        "selected_by_mode": state.get("selected_by_mode"),
-        "selected_predictor_fingerprint": _selected_predictor_fingerprint(
-            predictor_map, selected_for_hash
-        ),
-    }
-
-
-def _solver_compatibility_payload(
-    settings_payload: dict[str, object],
-) -> dict[str, object]:
-    """Settings that must match for independent null shards to be pooled."""
-
-    payload = dict(settings_payload)
-    for key in [
-        "solver_null_perms",
-        "solver_null_pool_plan_hash",
-        "seed",
-        "add_pval_fields",
-    ]:
-        payload.pop(key, None)
-    payload["compatibility_version"] = 1
-    return payload
-
-
-def _load_solver_null_pool_plan_payload(path: str | Path | None) -> dict:
-    if not path:
-        return {}
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def _load_solver_null_pool_plan(path: str | Path | None) -> dict[str, int]:
-    payload = _load_solver_null_pool_plan_payload(path)
-    if not payload:
-        return {}
-    raw_pools = payload.get("pools", payload)
-    if not isinstance(raw_pools, dict):
-        raise ValueError("--solver-null-pool-plan must contain a pools object")
-    plan: dict[str, int] = {}
-    for key, value in raw_pools.items():
-        if isinstance(value, dict):
-            n_perms = value.get("additional_perms", value.get("perms", 0))
-        else:
-            n_perms = value
-        try:
-            n_int = int(n_perms)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid null-pool permutation count for {key}") from exc
-        if n_int > 0:
-            plan[str(key)] = n_int
-    if not plan:
-        raise ValueError("--solver-null-pool-plan did not request any positive pools")
-    return plan
-
-
-def _pool_key_for_solver_task(state: dict, task: dict[str, object]) -> str:
-    mode_name = str(task["mode"])
-    bin_id = str(task["bin_id"])
-    if _mode_uses_global_solver_pool(str(state["resolved_binning"]), mode_name):
-        return f"{mode_name}:global"
-    return f"{mode_name}:{bin_id}"
-
-
-def _task_allowed_by_pool_plan(state: dict, task: dict[str, object]) -> bool:
-    pool_plan = state.get("solver_null_pool_plan") or {}
-    if not pool_plan:
-        return True
-    pool_key = _pool_key_for_solver_task(state, task)
-    n_perms = int(pool_plan.get(pool_key, 0))
-    return n_perms > 0 and int(task.get("perm_index", -1)) < n_perms
-
-
-def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[str]:
-    """Return acceptable null-shard hashes for solver-null apply mode.
-
-    Hybrid calibration reuses the same representative-bin fit tasks as matched
-    calibration; only copy-number application pools those bins globally. Accept
-    legacy matched shards so users can re-apply hybrid calibration without
-    refitting already-compatible null z-scores.
-    """
-
-    import copy as _copy
-
-    hashes = {str(state["settings_hash"])}
-    if bool(getattr(args, "add_pval_fields", False)):
-        legacy_args = _copy.copy(args)
-        legacy_args.add_pval_fields = False
-        legacy_payload = _solver_settings_payload(
-            args=legacy_args,
-            state=state,
-            predictor_map=state["predictor_map"],
-            clade_blocks=state.get("clade_blocks"),
-            resolved_scheme=str(state["resolved_scheme"]),
-            resolved_binning=str(state["resolved_binning"]),
-        )
-        hashes.add(str(hash_jsonable(legacy_payload)))
-
-    if state.get("resolved_binning") != "hybrid":
-        return hashes
-
-    matched_args = _copy.copy(args)
-    matched_args.solver_null_binning = "matched"
-    matched_state = dict(state)
-    matched_state["resolved_binning"] = "matched"
-    matched_payload = _solver_settings_payload(
-        args=matched_args,
-        state=matched_state,
-        predictor_map=state["predictor_map"],
-        clade_blocks=state.get("clade_blocks"),
-        resolved_scheme=str(state["resolved_scheme"]),
-        resolved_binning="matched",
-    )
-    hashes.add(str(hash_jsonable(matched_payload)))
-    if bool(getattr(args, "add_pval_fields", False)):
-        legacy_matched_args = _copy.copy(matched_args)
-        legacy_matched_args.add_pval_fields = False
-        legacy_matched_payload = _solver_settings_payload(
-            args=legacy_matched_args,
-            state=matched_state,
-            predictor_map=state["predictor_map"],
-            clade_blocks=state.get("clade_blocks"),
-            resolved_scheme=str(state["resolved_scheme"]),
-            resolved_binning="matched",
-        )
-        hashes.add(str(hash_jsonable(legacy_matched_payload)))
-    return hashes
-
-
-def _solver_apply_expected_compatibility_hashes(
-    args: argparse.Namespace, state: dict
-) -> set[str]:
-    hashes = {str(state["compatibility_hash"])}
-    if state.get("resolved_binning") != "hybrid":
-        return hashes
-
-    import copy as _copy
-
-    matched_args = _copy.copy(args)
-    matched_args.solver_null_binning = "matched"
-    matched_state = dict(state)
-    matched_state["resolved_binning"] = "matched"
-    matched_payload = _solver_settings_payload(
-        args=matched_args,
-        state=matched_state,
-        predictor_map=state["predictor_map"],
-        clade_blocks=state.get("clade_blocks"),
-        resolved_scheme=str(state["resolved_scheme"]),
-        resolved_binning="matched",
-    )
-    hashes.add(str(hash_jsonable(_solver_compatibility_payload(matched_payload))))
-    return hashes
-
-
 def _ensure_test_mode_column(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if "test_mode" not in out.columns:
@@ -3074,12 +2854,6 @@ def _flatten_mode_null_pool(
     return np.asarray(
         [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
         dtype=float,
-    )
-
-
-def _mode_uses_global_solver_pool(resolved_binning: str, mode_name: str) -> bool:
-    return resolved_binning == "global" or (
-        resolved_binning == "hybrid" and not is_presence_mode(mode_name)
     )
 
 

@@ -30,6 +30,20 @@ from orthoglmm.calibrate_io import (
     write_solver_null_fit_metadata as package_write_solver_null_fit_metadata,
     write_solver_null_rows as package_write_solver_null_rows,
 )
+from orthoglmm.calibrate_state import (
+    clade_blocks_payload as package_clade_blocks_payload,
+    load_solver_null_pool_plan as package_load_solver_null_pool_plan,
+    load_solver_null_pool_plan_payload as package_load_solver_null_pool_plan_payload,
+    mode_uses_global_solver_pool as package_mode_uses_global_solver_pool,
+    pool_key_for_solver_task as package_pool_key_for_solver_task,
+    selected_ogs_for_settings_hash as package_selected_ogs_for_settings_hash,
+    selected_predictor_fingerprint as package_selected_predictor_fingerprint,
+    solver_apply_expected_compatibility_hashes as package_solver_apply_expected_compatibility_hashes,
+    solver_apply_expected_hashes as package_solver_apply_expected_hashes,
+    solver_compatibility_payload as package_solver_compatibility_payload,
+    solver_settings_payload as package_solver_settings_payload,
+    task_allowed_by_pool_plan as package_task_allowed_by_pool_plan,
+)
 from orthoglmm.nulls import (
     simulate_liability_threshold_nulls,
     simulate_rank_matched_nulls,
@@ -735,6 +749,8 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     )
     assert reps == {"a": ["OG1", "OG2"]}
 
+    assert _MODULE._selected_predictor_fingerprint is package_selected_predictor_fingerprint
+    assert _MODULE._clade_blocks_payload is package_clade_blocks_payload
     fingerprint = _MODULE._selected_predictor_fingerprint(
         {"OG1": (np.array([1.0, 0.0]), np.array([2.0, 0.0]))},
         ["OG1", "MISSING", "OG1"],
@@ -2853,6 +2869,16 @@ def test_hybrid_solver_pool_apply_matches_explicit_midp_formula(
 
 
 def test_solver_settings_payload_hash_inputs_global_and_matched():
+    assert _MODULE._solver_settings_payload is package_solver_settings_payload
+    assert (
+        _MODULE._solver_compatibility_payload
+        is package_solver_compatibility_payload
+    )
+    assert (
+        _MODULE._selected_ogs_for_settings_hash
+        is package_selected_ogs_for_settings_hash
+    )
+
     predictor_map = {
         "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
         "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
@@ -2919,6 +2945,12 @@ def test_solver_settings_payload_hash_inputs_global_and_matched():
 
 
 def test_solver_apply_expected_hashes_accepts_legacy_matched_for_hybrid():
+    assert _MODULE._solver_apply_expected_hashes is package_solver_apply_expected_hashes
+    assert (
+        _MODULE._solver_apply_expected_compatibility_hashes
+        is package_solver_apply_expected_compatibility_hashes
+    )
+
     predictor_map = {
         "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
         "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
@@ -2984,6 +3016,8 @@ def test_solver_apply_expected_hashes_accepts_legacy_matched_for_hybrid():
 
 
 def test_solver_apply_expected_hashes_add_pval_fields_accepts_legacy_hashes():
+    assert _MODULE._solver_apply_expected_hashes is package_solver_apply_expected_hashes
+
     predictor_map = {
         "OG1": (np.array([1.0, 0.0]), np.array([1.0, 0.0])),
         "OG2": (np.array([0.0, 1.0]), np.array([0.0, 2.0])),
@@ -3053,6 +3087,59 @@ def test_solver_apply_expected_hashes_add_pval_fields_accepts_legacy_hashes():
     assert str(state["settings_hash"]) in hashes
     assert str(legacy_hash) in hashes
     assert len(hashes) == 4
+
+
+def test_solver_null_pool_plan_helpers_are_package_helpers(tmp_path: Path):
+    assert (
+        _MODULE._load_solver_null_pool_plan_payload
+        is package_load_solver_null_pool_plan_payload
+    )
+    assert _MODULE._load_solver_null_pool_plan is package_load_solver_null_pool_plan
+    assert _MODULE._pool_key_for_solver_task is package_pool_key_for_solver_task
+    assert _MODULE._task_allowed_by_pool_plan is package_task_allowed_by_pool_plan
+    assert _MODULE._mode_uses_global_solver_pool is package_mode_uses_global_solver_pool
+
+    plan_path = tmp_path / "pool_plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "null_seed_offset": 3,
+                "pools": {
+                    "presence_absence:p1": {"additional_perms": 2},
+                    "copy_number:global": 4,
+                    "copy_number:skip": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _MODULE._load_solver_null_pool_plan_payload(plan_path)[
+        "null_seed_offset"
+    ] == 3
+    assert _MODULE._load_solver_null_pool_plan(plan_path) == {
+        "presence_absence:p1": 2,
+        "copy_number:global": 4,
+    }
+
+    state = {
+        "resolved_binning": "hybrid",
+        "solver_null_pool_plan": {
+            "presence_absence:p1": 1,
+            "copy_number:global": 2,
+        },
+    }
+    presence_task = {"mode": "presence_absence", "bin_id": "p1", "perm_index": 0}
+    copy_task = {"mode": "copy_number", "bin_id": "c9", "perm_index": 1}
+    assert _MODULE._pool_key_for_solver_task(state, presence_task) == (
+        "presence_absence:p1"
+    )
+    assert _MODULE._pool_key_for_solver_task(state, copy_task) == (
+        "copy_number:global"
+    )
+    assert _MODULE._task_allowed_by_pool_plan(state, presence_task) is True
+    assert _MODULE._task_allowed_by_pool_plan(state, copy_task) is True
+    copy_task["perm_index"] = 2
+    assert _MODULE._task_allowed_by_pool_plan(state, copy_task) is False
 
 
 def test_fixed_trait_clade_tasks_keep_phenotype_and_shuffle_response_within_blocks(
