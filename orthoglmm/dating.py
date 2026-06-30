@@ -30,6 +30,18 @@ except Exception:
 # -----------------------------------------------------------------------------
 
 
+def _load_rooted_tree(tree_newick: str) -> dendropy.Tree:
+    try:
+        return dendropy.Tree.get(
+            path=tree_newick,
+            schema="newick",
+            preserve_underscores=True,
+            rooting="force-rooted",
+        )
+    except Exception as e:
+        raise ValueError(f"Failed to parse tree from {tree_newick}: {e}") from e
+
+
 def calculate_node_ages(
     tree_newick: str,
     calibration_dict: Optional[Dict[str, float]] = None,
@@ -84,39 +96,40 @@ def calculate_node_ages(
     >>> ages = calculate_node_ages("species_tree.nwk", calibrations)
     >>> print(ages["node_X"])  # Should be ~50.0
     """
-    # Parse tree
-    try:
-        tree = dendropy.Tree.get(
-            path=tree_newick,
-            schema="newick",
-            preserve_underscores=True,
-            rooting="force-rooted",
-        )
-    except Exception as e:
-        raise ValueError(f"Failed to parse tree from {tree_newick}: {e}")
+    tree = _load_rooted_tree(tree_newick)
 
     # Compute raw distances from root
-    raw_ages = {}
-    seed_node = tree.seed_node
-
-    for node in tree.postorder_node_iter():
-        if method == "sum":
-            distance = _distance_from_root_sum(tree, node)
-        else:  # shortest
-            distance = _distance_from_root_shortest(tree, node)
-
-        # Generate node identifier
-        node_id = _get_node_identifier(node, node_label_format, seed_node)
-        raw_ages[node_id] = distance
+    raw_ages = _raw_node_ages(tree, method, node_label_format)
 
     # Apply calibrations if provided
     if calibration_dict is not None and len(calibration_dict) > 0:
         scaled_ages = _scale_by_calibrations(
-            raw_ages, calibration_dict, tree, node_label_format, seed_node
+            raw_ages, calibration_dict, tree, node_label_format, tree.seed_node
         )
         return scaled_ages
 
     return raw_ages
+
+
+def _raw_node_ages(
+    tree: dendropy.Tree,
+    method: Literal["sum", "shortest"],
+    node_label_format: Literal["label", "taxon", "id"],
+) -> Dict[str, float]:
+    raw_ages: Dict[str, float] = {}
+    for node in tree.postorder_node_iter():
+        distance = _node_distance_from_root(tree, node, method)
+        node_id = _get_node_identifier(node, node_label_format, tree.seed_node)
+        raw_ages[node_id] = distance
+    return raw_ages
+
+
+def _node_distance_from_root(
+    tree: dendropy.Tree, node: dendropy.Node, method: Literal["sum", "shortest"]
+) -> float:
+    if method == "sum":
+        return _distance_from_root_sum(tree, node)
+    return _distance_from_root_shortest(tree, node)
 
 
 def _distance_from_root_sum(tree: dendropy.Tree, node: dendropy.Node) -> float:
@@ -178,24 +191,7 @@ def _scale_by_calibrations(
     Fits a and b to match calibration points exactly if 2+ points.
     If 1 point, uses that as intercept (b) with slope a=1.
     """
-    # Find which calibration nodes exist in our tree
-    cal_distances = []
-    cal_ages = []
-
-    for cal_label, cal_age in calibration_dict.items():
-        if cal_label in raw_ages:
-            cal_distances.append(raw_ages[cal_label])
-            cal_ages.append(float(cal_age))
-        else:
-            # Try to match by partial label or alternative identifiers
-            for node_id, distance in raw_ages.items():
-                if (
-                    cal_label.lower() in node_id.lower()
-                    or node_id.lower() in cal_label.lower()
-                ):
-                    cal_distances.append(distance)
-                    cal_ages.append(float(cal_age))
-                    break
+    cal_distances, cal_ages = _matched_calibration_points(raw_ages, calibration_dict)
 
     if len(cal_distances) == 0:
         warnings.warn(
@@ -206,55 +202,82 @@ def _scale_by_calibrations(
 
     # Fit scaling: age = a * distance + b
     if len(cal_distances) >= 2:
-        # Linear regression through calibration points
-        from scipy.stats import linregress
-
-        slope, intercept, r_value, p_value, std_err = linregress(
-            cal_distances, cal_ages
-        )
-
-        if r_value**2 < 0.9:
-            warnings.warn(
-                f"Poor fit to calibrations (R²={r_value**2:.2f}). "
-                "Calibration points may not lie on a single line.",
-                UserWarning,
-            )
-
-        # Apply scaling
-        scaled_ages = {
-            node_id: float(slope * distance + intercept)
-            for node_id, distance in raw_ages.items()
-        }
-
-        # Add calibration metadata
-        scaled_ages["_calibration"] = {
-            "slope": float(slope),
-            "intercept": float(intercept),
-            "r_squared": float(r_value**2),
-            "n_calibrations": len(cal_distances),
-        }
+        scaled_ages = _scale_by_multiple_calibrations(raw_ages, cal_distances, cal_ages)
 
     elif len(cal_distances) == 1:
-        # Only one calibration point: use as intercept with slope=1
-        # This means: age = distance + (cal_age - cal_distance)
-        cal_distance = cal_distances[0]
-        cal_age = cal_ages[0]
-        offset = cal_age - cal_distance
-
-        scaled_ages = {
-            node_id: float(distance + offset) for node_id, distance in raw_ages.items()
-        }
-
-        scaled_ages["_calibration"] = {
-            "slope": 1.0,
-            "intercept": float(offset),
-            "r_squared": 1.0,
-            "n_calibrations": 1,
-        }
+        scaled_ages = _scale_by_single_calibration(
+            raw_ages, cal_distances[0], cal_ages[0]
+        )
     else:
         # Shouldn't happen
         return raw_ages
 
+    return scaled_ages
+
+
+def _matched_calibration_points(
+    raw_ages: Dict[str, float], calibration_dict: Dict[str, float]
+) -> tuple[List[float], List[float]]:
+    cal_distances: List[float] = []
+    cal_ages: List[float] = []
+    for cal_label, cal_age in calibration_dict.items():
+        matched_distance = _matched_calibration_distance(raw_ages, cal_label)
+        if matched_distance is not None:
+            cal_distances.append(matched_distance)
+            cal_ages.append(float(cal_age))
+    return cal_distances, cal_ages
+
+
+def _matched_calibration_distance(
+    raw_ages: Dict[str, float], cal_label: str
+) -> float | None:
+    if cal_label in raw_ages:
+        return raw_ages[cal_label]
+    for node_id, distance in raw_ages.items():
+        if cal_label.lower() in node_id.lower() or node_id.lower() in cal_label.lower():
+            return distance
+    return None
+
+
+def _scale_by_multiple_calibrations(
+    raw_ages: Dict[str, float], cal_distances: List[float], cal_ages: List[float]
+) -> Dict[str, float]:
+    from scipy.stats import linregress
+
+    slope, intercept, r_value, p_value, std_err = linregress(cal_distances, cal_ages)
+    r_squared = float(r_value**2)
+    if r_squared < 0.9:
+        warnings.warn(
+            f"Poor fit to calibrations (R²={r_squared:.2f}). "
+            "Calibration points may not lie on a single line.",
+            UserWarning,
+        )
+    scaled_ages = {
+        node_id: float(slope * distance + intercept)
+        for node_id, distance in raw_ages.items()
+    }
+    scaled_ages["_calibration"] = {
+        "slope": float(slope),
+        "intercept": float(intercept),
+        "r_squared": r_squared,
+        "n_calibrations": len(cal_distances),
+    }
+    return scaled_ages
+
+
+def _scale_by_single_calibration(
+    raw_ages: Dict[str, float], cal_distance: float, cal_age: float
+) -> Dict[str, float]:
+    offset = cal_age - cal_distance
+    scaled_ages = {
+        node_id: float(distance + offset) for node_id, distance in raw_ages.items()
+    }
+    scaled_ages["_calibration"] = {
+        "slope": 1.0,
+        "intercept": float(offset),
+        "r_squared": 1.0,
+        "n_calibrations": 1,
+    }
     return scaled_ages
 
 
@@ -305,16 +328,7 @@ def find_trait_origin_node(
     >>> origin, age, clade = find_trait_origin_node("tree.nwk", trait_map)
     >>> print(f"Trait arose at {origin} ({age:.2f} MYA)")
     """
-    # Parse tree
-    try:
-        tree = dendropy.Tree.get(
-            path=tree_newick,
-            schema="newick",
-            preserve_underscores=True,
-            rooting="force-rooted",
-        )
-    except Exception as e:
-        raise ValueError(f"Failed to parse tree from {tree_newick}: {e}")
+    tree = _load_rooted_tree(tree_newick)
 
     # Compute node ages if not provided
     if node_ages is None:
@@ -510,16 +524,7 @@ def reconstruct_ancestral_states(
     ...     if node.startswith("internal"):
     ...         print(f"{node}: {state['state']}")
     """
-    # Parse tree
-    try:
-        tree = dendropy.Tree.get(
-            path=tree_newick,
-            schema="newick",
-            preserve_underscores=True,
-            rooting="force-rooted",
-        )
-    except Exception as e:
-        raise ValueError(f"Failed to parse tree from {tree_newick}: {e}")
+    tree = _load_rooted_tree(tree_newick)
 
     # Detect if trait is binary or continuous
     values = [float(v) for v in trait_map.values() if isinstance(v, (int, float, bool))]
@@ -781,12 +786,7 @@ def date_trait_origin(
     # Count species
     n_trait = sum(1 for v in trait_map.values() if float(v) > 0.5)
 
-    tree = dendropy.Tree.get(
-        path=tree_newick,
-        schema="newick",
-        preserve_underscores=True,
-        rooting="force-rooted",
-    )
+    tree = _load_rooted_tree(tree_newick)
     n_total = len([n for n in tree.leaf_nodes() if n.taxon])
 
     return DatingResult(
