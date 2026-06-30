@@ -37,6 +37,9 @@ from orthoglmm.calibrate_config import (
     solver_fit_input_paths as _solver_fit_input_paths,
     validate_solver_permutation_args as _validate_solver_permutation_args,
 )
+from orthoglmm.calibrate_diagnostics import (
+    add_calibration_diagnostics as _add_calibration_diagnostics,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as _SOLVER_NULL_COLUMNS,
     expand_paths as _expand_paths,
@@ -1745,79 +1748,6 @@ def _add_pval_fields(
     out = _add_observed_score_fields(out, prep=prep, args=args, state=state)
     out = _apply_score_empirical_fields(out, score_pools=score_pools)
     out = _apply_tail_fields(out, z_pools=z_pools)
-    return out
-
-
-def _add_calibration_diagnostics(
-    df: pd.DataFrame,
-    mode_payload: dict[str, dict],
-    lambda_raw_map: dict[str, float],
-    lambda_cal_map: dict[str, float],
-) -> pd.DataFrame:
-    out = df.copy()
-    if "wald_p" in out.columns:
-        out["p_value_raw"] = out["wald_p"]
-    elif "p_value" in out.columns:
-        out["p_value_raw"] = out["p_value"]
-    else:
-        out["p_value_raw"] = np.nan
-    out["p_value_calibrated"] = out["p_val_calibrated"]
-    out["lambda_gc_raw"] = out["test_mode"].map(lambda_raw_map)
-    out["lambda_gc_calibrated"] = out["test_mode"].map(lambda_cal_map)
-
-    ks_raw_map: dict[str, dict[str, float | int]] = {}
-    ks_cal_map: dict[str, dict[str, float | int]] = {}
-    lambda90_raw_map: dict[str, float] = {}
-    lambda90_cal_map: dict[str, float] = {}
-    for mode_name, sub in out.groupby("test_mode"):
-        testable_sub = sub.loc[_result_testable_mask(sub)]
-        raw_stats = uniform_ks(testable_sub["p_value_raw"])
-        cal_stats = uniform_ks(testable_sub["p_value_calibrated"])
-        if "z_score" in sub.columns:
-            lambda90_raw = lambda_gc_tail90_from_chi2(
-                testable_sub["z_score"].to_numpy(dtype=float) ** 2
-            )
-        else:
-            lambda90_raw = lambda_gc_tail90_from_p(testable_sub["p_value_raw"])
-        lambda90_cal = lambda_gc_tail90_from_p(testable_sub["p_value_calibrated"])
-
-        ks_raw_map[mode_name] = raw_stats
-        ks_cal_map[mode_name] = cal_stats
-        lambda90_raw_map[mode_name] = lambda90_raw
-        lambda90_cal_map[mode_name] = lambda90_cal
-
-        payload = mode_payload.get(mode_name)
-        if payload is not None:
-            payload["not_testable_rows"] = int(len(sub) - len(testable_sub))
-            payload["ks_d_raw"] = raw_stats["ks_d"]
-            payload["ks_p_raw"] = raw_stats["ks_p"]
-            payload["ks_n_raw"] = raw_stats["ks_n"]
-            payload["ks_d_calibrated"] = cal_stats["ks_d"]
-            payload["ks_p_calibrated"] = cal_stats["ks_p"]
-            payload["ks_n_calibrated"] = cal_stats["ks_n"]
-            payload["lambda_gc_90_raw"] = lambda90_raw
-            payload["lambda_gc_90_calibrated"] = lambda90_cal
-
-    out["ks_d_raw"] = out["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_d", np.nan)
-    )
-    out["ks_p_raw"] = out["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_p", np.nan)
-    )
-    out["ks_n_raw"] = out["test_mode"].map(
-        lambda mode: ks_raw_map.get(mode, {}).get("ks_n", 0)
-    )
-    out["ks_d_calibrated"] = out["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_d", np.nan)
-    )
-    out["ks_p_calibrated"] = out["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_p", np.nan)
-    )
-    out["ks_n_calibrated"] = out["test_mode"].map(
-        lambda mode: ks_cal_map.get(mode, {}).get("ks_n", 0)
-    )
-    out["lambda_gc_90_raw"] = out["test_mode"].map(lambda90_raw_map)
-    out["lambda_gc_90_calibrated"] = out["test_mode"].map(lambda90_cal_map)
     return out
 
 

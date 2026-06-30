@@ -33,6 +33,9 @@ from orthoglmm.calibrate_config import (
     solver_fit_input_paths as package_solver_fit_input_paths,
     validate_solver_permutation_args as package_validate_solver_permutation_args,
 )
+from orthoglmm.calibrate_diagnostics import (
+    add_calibration_diagnostics as package_add_calibration_diagnostics,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
     expand_paths as package_expand_paths,
@@ -1069,6 +1072,8 @@ def test_calibration_output_helpers_normalize_modes_and_inputs():
 
 
 def test_add_calibration_diagnostics_adds_qc_columns_and_payload_metrics():
+    assert _MODULE._add_calibration_diagnostics is package_add_calibration_diagnostics
+
     df = pd.DataFrame(
         {
             "orthogroup_id": ["OG1", "OG2", "OG3"],
