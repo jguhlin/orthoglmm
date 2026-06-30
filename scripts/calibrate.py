@@ -30,6 +30,13 @@ from orthoglmm.calibrate_artifacts import (
     write_calibration_artifacts as _write_calibration_artifacts,
 )
 from orthoglmm.calibrate_cli import build_parser
+from orthoglmm.calibrate_config import (
+    apply_auto_rho as _apply_auto_rho,
+    calibration_input_paths as _calibration_input_paths,
+    ensure_test_mode_column as _ensure_test_mode_column,
+    solver_fit_input_paths as _solver_fit_input_paths,
+    validate_solver_permutation_args as _validate_solver_permutation_args,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as _SOLVER_NULL_COLUMNS,
     expand_paths as _expand_paths,
@@ -120,7 +127,7 @@ from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
 from orthoglmm.solver_screen import solve_reverse_score, solve_reverse_score_batch
 from orthoglmm.solver_types import SolverOptions
-from orthoglmm.solver_utils import assemble_design_matrix, find_optimal_rho
+from orthoglmm.solver_utils import assemble_design_matrix
 
 
 def bh_fdr(pvals: np.ndarray) -> np.ndarray:
@@ -1741,53 +1748,6 @@ def _add_pval_fields(
     return out
 
 
-def _ensure_test_mode_column(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if "test_mode" not in out.columns:
-        if "test" in out.columns:
-            out["test_mode"] = out["test"]
-        else:
-            out["test_mode"] = "presence_absence"
-    return out
-
-
-def _calibration_input_paths(args: argparse.Namespace) -> list[str | Path]:
-    input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
-    if getattr(args, "count_matrix", None):
-        input_paths.append(args.count_matrix)
-    elif getattr(args, "feature_matrix", None):
-        input_paths.append(args.feature_matrix)
-        if getattr(args, "feature_metadata", None):
-            input_paths.append(args.feature_metadata)
-    elif getattr(args, "solver_meta", None):
-        input_paths.append(args.solver_meta)
-    elif getattr(args, "gene_tree_list", None):
-        input_paths.append(args.gene_tree_list)
-    elif getattr(args, "gene_tree_glob", None):
-        input_paths.append(args.gene_tree_glob)
-    input_paths.extend(getattr(args, "solver_null_input", None) or [])
-    return input_paths
-
-
-def _solver_fit_input_paths(args: argparse.Namespace) -> list[str | Path]:
-    input_paths: list[str | Path] = [args.genome_wide, args.prep_npz]
-    if getattr(args, "count_matrix", None):
-        input_paths.append(args.count_matrix)
-    elif getattr(args, "feature_matrix", None):
-        input_paths.append(args.feature_matrix)
-        if getattr(args, "feature_metadata", None):
-            input_paths.append(args.feature_metadata)
-    elif getattr(args, "solver_meta", None):
-        input_paths.append(args.solver_meta)
-    elif getattr(args, "gene_tree_list", None):
-        input_paths.append(args.gene_tree_list)
-    else:
-        input_paths.append(args.gene_tree_glob)
-    if getattr(args, "solver_null_pool_plan", None):
-        input_paths.append(args.solver_null_pool_plan)
-    return input_paths
-
-
 def _add_calibration_diagnostics(
     df: pd.DataFrame,
     mode_payload: dict[str, dict],
@@ -1859,80 +1819,6 @@ def _add_calibration_diagnostics(
     out["lambda_gc_90_raw"] = out["test_mode"].map(lambda90_raw_map)
     out["lambda_gc_90_calibrated"] = out["test_mode"].map(lambda90_cal_map)
     return out
-
-
-def _apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
-    """Resolve --auto-rho in place from solver metadata or phylogenetic covariance."""
-
-    if not args.auto_rho:
-        return
-    if args.solver_meta and Path(args.solver_meta).exists():
-        with open(args.solver_meta) as fh:
-            solver_meta = json.load(fh)
-        args.rho_blend = solver_meta["rho_blend"]
-        print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
-        return
-    n = len(prep.get("phenotype", []))
-    pql_dim = n + 3
-    if getattr(args, "solver_backend", "auto") in {
-        "pc_ridge",
-        "ridge",
-        "pc_score",
-        "reverse_score",
-    } or (
-        getattr(args, "solver_backend", "auto") == "auto"
-        and int(getattr(args, "max_pql_dim", 512)) > 0
-        and pql_dim > int(getattr(args, "max_pql_dim", 512))
-    ):
-        print(
-            "Auto-rho: skipped dense tuning because scalable solver backend is active"
-        )
-        return
-    rho_opt = find_optimal_rho(
-        np.asarray(prep["phylo_cov"], float), target_neff=args.neff_threshold
-    )
-    args.rho_blend = min(1.0, rho_opt + 0.05)
-    print(
-        f"Auto-rho: optimal={rho_opt:.4f}, using={args.rho_blend:.4f} (with +0.05 margin)"
-    )
-
-
-def _validate_solver_permutation_args(args: argparse.Namespace) -> None:
-    """Validate inputs required by solver-permutation calibration."""
-
-    solver_meta_has_features = False
-    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
-        try:
-            meta = json.loads(Path(args.solver_meta).read_text())
-            solver_meta_has_features = bool(meta.get("feature_matrix"))
-        except Exception:
-            solver_meta_has_features = False
-    if not (
-        args.gene_tree_glob
-        or args.gene_tree_list
-        or args.count_matrix
-        or getattr(args, "feature_matrix", None)
-        or solver_meta_has_features
-    ):
-        raise ValueError(
-            "solver-permutation calibration requires --gene-tree-glob/--gene-tree-list, "
-            "--count-matrix, --feature-matrix, or solver_meta.json with feature_matrix"
-        )
-    if args.solver_null_perms <= 0:
-        raise ValueError(
-            "--solver-null-perms must be > 0 for solver-permutation calibration"
-        )
-    if (
-        getattr(args, "solver_null_pool_plan", None)
-        and not Path(args.solver_null_pool_plan).exists()
-    ):
-        raise ValueError(
-            f"--solver-null-pool-plan not found: {args.solver_null_pool_plan}"
-        )
-    if int(getattr(args, "solver_null_workers", 1)) <= 0:
-        raise ValueError("--solver-null-workers must be > 0")
-    if int(getattr(args, "solver_null_n_chunks", 1)) <= 0:
-        raise ValueError("--solver-null-n-chunks must be > 0")
 
 
 def _finalize_calibration_results(

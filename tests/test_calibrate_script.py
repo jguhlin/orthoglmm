@@ -25,6 +25,14 @@ from orthoglmm.calibrate_artifacts import (
     write_calibration_artifacts as package_write_calibration_artifacts,
 )
 from orthoglmm.calibrate_cli import build_parser as package_build_parser
+import orthoglmm.calibrate_config as package_calibrate_config
+from orthoglmm.calibrate_config import (
+    apply_auto_rho as package_apply_auto_rho,
+    calibration_input_paths as package_calibration_input_paths,
+    ensure_test_mode_column as package_ensure_test_mode_column,
+    solver_fit_input_paths as package_solver_fit_input_paths,
+    validate_solver_permutation_args as package_validate_solver_permutation_args,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
     expand_paths as package_expand_paths,
@@ -1022,6 +1030,10 @@ def test_selected_predictor_fingerprint_changes_when_values_change():
 
 
 def test_calibration_output_helpers_normalize_modes_and_inputs():
+    assert _MODULE._ensure_test_mode_column is package_ensure_test_mode_column
+    assert _MODULE._calibration_input_paths is package_calibration_input_paths
+    assert _MODULE._solver_fit_input_paths is package_solver_fit_input_paths
+
     no_mode = pd.DataFrame({"orthogroup_id": ["OG1"]})
     from_test = pd.DataFrame({"orthogroup_id": ["OG2"], "test": ["copy_number"]})
 
@@ -1165,6 +1177,11 @@ def test_auto_rho_validation_and_output_artifact_helpers(
     assert _MODULE._calibration_output_paths is package_calibration_output_paths
     assert _MODULE._read_result_table is package_read_result_table
     assert _MODULE._write_calibration_artifacts is package_write_calibration_artifacts
+    assert _MODULE._apply_auto_rho is package_apply_auto_rho
+    assert (
+        _MODULE._validate_solver_permutation_args
+        is package_validate_solver_permutation_args
+    )
 
     args = Namespace(
         auto_rho=True,
@@ -1178,7 +1195,9 @@ def test_auto_rho_validation_and_output_artifact_helpers(
     assert "read rho=0.3500" in capsys.readouterr().out
 
     args.solver_meta = str(tmp_path / "missing.json")
-    monkeypatch.setattr(_MODULE, "find_optimal_rho", lambda *a, **k: 0.97)
+    monkeypatch.setattr(
+        package_calibrate_config, "find_optimal_rho", lambda *a, **k: 0.97
+    )
     _MODULE._apply_auto_rho(args, {"phylo_cov": np.eye(3)})
     assert args.rho_blend == 1.0
 
