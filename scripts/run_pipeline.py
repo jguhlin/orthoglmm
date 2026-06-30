@@ -111,25 +111,50 @@ def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
         if getattr(args, "feature_matrix_sep", None):
             cmd += ["--feature-matrix-sep", args.feature_matrix_sep]
     elif getattr(args, "orthofinder_results", None):
-        cmd += ["--orthofinder-results", args.orthofinder_results]
-        cmd += [
-            "--hog-prune-similarity",
-            str(getattr(args, "hog_prune_similarity", 0.95)),
-        ]
-        cmd += ["--hog-max-per-parent", str(getattr(args, "hog_max_per_parent", 0))]
-        cmd += ["--hog-levels", str(getattr(args, "hog_levels", "auto"))]
-        if not getattr(args, "include_orthogroups", True):
-            cmd += ["--no-include-orthogroups"]
-        if not getattr(args, "include_hogs", True):
-            cmd += ["--no-include-hogs"]
-        if not getattr(args, "include_duplications", True):
-            cmd += ["--no-include-duplications"]
-        if not getattr(args, "include_xenologs", True):
-            cmd += ["--no-include-xenologs"]
+        _append_hog_options(cmd, args)
     elif getattr(args, "gene_tree_list", None):
         cmd += ["--gene-tree-list", args.gene_tree_list]
     else:
         cmd += ["--gene-tree-glob", args.gene_tree_glob]
+    return cmd
+
+
+def _append_hog_options(cmd: list[str], args: argparse.Namespace) -> list[str]:
+    cmd += ["--orthofinder-results", args.orthofinder_results]
+    cmd += [
+        "--hog-prune-similarity",
+        str(getattr(args, "hog_prune_similarity", 0.95)),
+    ]
+    cmd += ["--hog-max-per-parent", str(getattr(args, "hog_max_per_parent", 0))]
+    cmd += ["--hog-levels", str(getattr(args, "hog_levels", "auto"))]
+    if not getattr(args, "include_orthogroups", True):
+        cmd += ["--no-include-orthogroups"]
+    if not getattr(args, "include_hogs", True):
+        cmd += ["--no-include-hogs"]
+    if not getattr(args, "include_duplications", True):
+        cmd += ["--no-include-duplications"]
+    if not getattr(args, "include_xenologs", True):
+        cmd += ["--no-include-xenologs"]
+    return cmd
+
+
+def _append_solver_backend_options(
+    cmd: list[str], args: argparse.Namespace
+) -> list[str]:
+    if getattr(args, "solver_backend", None):
+        cmd += ["--solver-backend", args.solver_backend]
+    if getattr(args, "max_pql_dim", None) is not None:
+        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
+    if getattr(args, "pql_iterations", None) is not None:
+        cmd += ["--pql-iterations", str(args.pql_iterations)]
+    if getattr(args, "solver_maxiter", None) is not None:
+        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
+    if getattr(args, "firth_policy", None):
+        cmd += ["--firth-policy", args.firth_policy]
+    if getattr(args, "firth_max_iter", None) is not None:
+        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
+    if getattr(args, "firth_tol", None) is not None:
+        cmd += ["--firth-tol", str(args.firth_tol)]
     return cmd
 
 
@@ -228,20 +253,7 @@ def build_solver_command(
     if getattr(args, "build_matrix_cache", False):
         cmd += ["--build-matrix-cache"]
     _append_matrix_options(cmd, args)
-    if getattr(args, "solver_backend", None):
-        cmd += ["--solver-backend", args.solver_backend]
-    if getattr(args, "max_pql_dim", None) is not None:
-        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
-    if getattr(args, "pql_iterations", None) is not None:
-        cmd += ["--pql-iterations", str(args.pql_iterations)]
-    if getattr(args, "solver_maxiter", None) is not None:
-        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
-    if getattr(args, "firth_policy", None):
-        cmd += ["--firth-policy", args.firth_policy]
-    if getattr(args, "firth_max_iter", None) is not None:
-        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
-    if getattr(args, "firth_tol", None) is not None:
-        cmd += ["--firth-tol", str(args.firth_tol)]
+    _append_solver_backend_options(cmd, args)
     return _append_gene_source(cmd, args)
 
 
@@ -293,20 +305,7 @@ def build_calibrate_command(
     ]
     _append_calibration_gene_source(cmd, args)
     _append_matrix_options(cmd, args)
-    if getattr(args, "solver_backend", None):
-        cmd += ["--solver-backend", args.solver_backend]
-    if getattr(args, "max_pql_dim", None) is not None:
-        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
-    if getattr(args, "pql_iterations", None) is not None:
-        cmd += ["--pql-iterations", str(args.pql_iterations)]
-    if getattr(args, "solver_maxiter", None) is not None:
-        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
-    if getattr(args, "firth_policy", None):
-        cmd += ["--firth-policy", args.firth_policy]
-    if getattr(args, "firth_max_iter", None) is not None:
-        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
-    if getattr(args, "firth_tol", None) is not None:
-        cmd += ["--firth-tol", str(args.firth_tol)]
+    _append_solver_backend_options(cmd, args)
     resolved_scheme = _resolve_pipeline_solver_null_scheme(args)
     if args.species_tree and resolved_scheme in {"clade", "fixed_trait_clade"}:
         cmd += ["--species-tree", args.species_tree]

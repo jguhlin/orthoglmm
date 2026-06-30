@@ -160,6 +160,171 @@ def validate_prep_bundle(prep: dict) -> None:
         )
 
 
+def _load_covariance_matrix(cov_matrix_file, n_species: int) -> np.ndarray:
+    P_reg = np.array(np.loadtxt(cov_matrix_file), dtype=float)
+    P_reg = 0.5 * (P_reg + P_reg.T)
+    _ensure_finite("covariance matrix", P_reg)
+    if P_reg.shape[0] != n_species:
+        raise ValueError(
+            "Mismatch between species list and covariance matrix dimensions."
+        )
+
+    try:
+        eigvals = np.linalg.eigvalsh(P_reg)
+        if np.any(eigvals <= 0):
+            warnings.warn(
+                f"Covariance matrix from {cov_matrix_file} is not positive definite. "
+                f"Smallest eigenvalue: {np.min(eigvals)}",
+                UserWarning,
+            )
+    except np.linalg.LinAlgError:
+        warnings.warn(
+            f"Could not compute eigenvalues for covariance matrix from {cov_matrix_file}. "
+            "It may be ill-conditioned.",
+            UserWarning,
+        )
+    return P_reg
+
+
+def _load_phenotype_dataframe(phenotype_file, phenotype_column) -> pd.DataFrame:
+    pheno_df = pd.read_csv(phenotype_file, sep=None, engine="python")
+    pheno_df.columns = pheno_df.columns.str.strip()
+    if phenotype_column not in pheno_df.columns:
+        raise ValueError(
+            f"Phenotype column '{phenotype_column}' not found in {phenotype_file}"
+        )
+    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(
+        phenotype_to_binary_or_nan
+    )
+    return pheno_df
+
+
+def _filter_missing_phenotypes(
+    species_list: list[str],
+    P_reg: np.ndarray,
+    pheno_df: pd.DataFrame,
+    *,
+    drop_missing_phenotypes: bool,
+) -> tuple[list[str], np.ndarray, np.ndarray]:
+    pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
+    mask = ~pheno_df_aligned["pheno_binary"].isna()
+    if drop_missing_phenotypes:
+        kept_idx = np.where(mask.values)[0]
+        if kept_idx.size == 0:
+            raise ValueError("No species with non-missing phenotype after filtering.")
+        species_list = [species_list[i] for i in kept_idx]
+        P_reg = P_reg[np.ix_(kept_idx, kept_idx)]
+        pheno_vals = pheno_df_aligned["pheno_binary"].values[kept_idx]
+    else:
+        pheno_vals = pheno_df_aligned["pheno_binary"].values
+    y_phenotype = np.asarray(pheno_vals, dtype=np.int32)
+    _ensure_finite("phenotype vector", y_phenotype)
+    return species_list, P_reg, y_phenotype
+
+
+def _load_aligned_busco(
+    *,
+    pheno_df: pd.DataFrame,
+    species_list: list[str],
+    busco_file: str | None,
+    busco_column: str | None,
+    drop_missing_phenotypes: bool,
+) -> np.ndarray | None:
+    if busco_column:
+        col_norm = {c.lower().strip(): c for c in pheno_df.columns}
+        key = busco_column.lower().strip()
+        if key not in col_norm:
+            raise ValueError(
+                f"BUSCO column '{busco_column}' not found in phenotype file"
+            )
+        return align_numeric_column(pheno_df, species_list, col_norm[key])
+    if busco_file:
+        busco_vec = load_busco_vector(busco_file, species_list)
+        if drop_missing_phenotypes and busco_vec is not None:
+            busco_vec = busco_vec[: len(species_list)]
+        return busco_vec
+    return None
+
+
+def _standardize_busco_and_keep_mask(
+    busco_vec: np.ndarray | None, species_list: list[str]
+) -> tuple[np.ndarray | None, np.ndarray]:
+    keep_mask = np.ones(len(species_list), dtype=bool)
+    if busco_vec is None:
+        return None, keep_mask
+
+    busco_missing_mask = ~np.isfinite(np.asarray(busco_vec, dtype=float))
+    busco_vec, finite_mask = standardize_optional_vector(busco_vec)
+    if busco_vec is None:
+        warnings.warn(
+            "BUSCO column was requested, but all aligned BUSCO values are "
+            "missing or non-finite; BUSCO adjustment will be disabled.",
+            UserWarning,
+        )
+        return None, keep_mask
+
+    if busco_missing_mask.any():
+        missing_species = [
+            species_list[i]
+            for i, missing in enumerate(busco_missing_mask.tolist())
+            if missing
+        ]
+        preview = ", ".join(missing_species[:10])
+        suffix = "" if len(missing_species) <= 10 else ", ..."
+        warnings.warn(
+            f"BUSCO column has missing/non-finite values for "
+            f"{len(missing_species)} / {len(species_list)} aligned species; "
+            f"these species will be removed from the prepared analysis: "
+            f"{preview}{suffix}",
+            UserWarning,
+        )
+    keep_mask &= finite_mask
+    return busco_vec, keep_mask
+
+
+def _load_covariate_matrix(
+    pheno_df: pd.DataFrame,
+    species_list: list[str],
+    covariate_columns: list[str] | None,
+) -> tuple[np.ndarray | None, list[str]]:
+    cov_mat = None
+    cov_names: list[str] = []
+    if not covariate_columns:
+        return cov_mat, cov_names
+
+    cov_cols_clean = [c.strip() for c in covariate_columns]
+    pheno_lower = {c.lower().strip(): c for c in pheno_df.columns}
+    mats = []
+    for col in cov_cols_clean:
+        if col.lower() not in pheno_lower:
+            raise ValueError(f"Covariate column '{col}' not found in phenotype file")
+        cname = pheno_lower[col.lower()]
+        cov_names.append(cname)
+        mats.append(align_numeric_column(pheno_df, species_list, cname))
+    cov_mat = np.column_stack(mats) if mats else None
+    return cov_mat, cov_names
+
+
+def _apply_keep_mask(
+    species_list: list[str],
+    P_reg: np.ndarray,
+    y_phenotype: np.ndarray,
+    busco_vec: np.ndarray | None,
+    cov_mat: np.ndarray | None,
+    keep_mask: np.ndarray,
+) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    if busco_vec is None or keep_mask.all():
+        return species_list, P_reg, y_phenotype, busco_vec, cov_mat
+    idx = np.where(keep_mask)[0]
+    species_list = [species_list[i] for i in idx]
+    P_reg = P_reg[np.ix_(idx, idx)]
+    y_phenotype = y_phenotype[idx]
+    busco_vec = busco_vec[idx]
+    if cov_mat is not None:
+        cov_mat = cov_mat[idx]
+    return species_list, P_reg, y_phenotype, busco_vec, cov_mat
+
+
 def load_data(
     species_list_file,
     cov_matrix_file,
@@ -175,117 +340,28 @@ def load_data(
 
     species_list = read_species_list(species_list_file)
     n_species = len(species_list)
-    P_reg = np.array(np.loadtxt(cov_matrix_file), dtype=float)
-    P_reg = 0.5 * (P_reg + P_reg.T)
-    _ensure_finite("covariance matrix", P_reg)
-    if P_reg.shape[0] != n_species:
-        raise ValueError(
-            "Mismatch between species list and covariance matrix dimensions."
-        )
-
-    try:
-        eigvals = np.linalg.eigvalsh(P_reg)
-        if np.any(eigvals <= 0):
-            warnings.warn(
-                f"Covariance matrix from {cov_matrix_file} is not positive definite. Smallest eigenvalue: {np.min(eigvals)}",
-                UserWarning,
-            )
-    except np.linalg.LinAlgError:
-        warnings.warn(
-            f"Could not compute eigenvalues for covariance matrix from {cov_matrix_file}. It may be ill-conditioned.",
-            UserWarning,
-        )
-
-    pheno_df = pd.read_csv(phenotype_file, sep=None, engine="python")
-    pheno_df.columns = pheno_df.columns.str.strip()
-
-    if phenotype_column not in pheno_df.columns:
-        raise ValueError(
-            f"Phenotype column '{phenotype_column}' not found in {phenotype_file}"
-        )
-
-    pheno_df["pheno_binary"] = pheno_df[phenotype_column].apply(
-        phenotype_to_binary_or_nan
+    P_reg = _load_covariance_matrix(cov_matrix_file, n_species)
+    pheno_df = _load_phenotype_dataframe(phenotype_file, phenotype_column)
+    species_list, P_reg, y_phenotype = _filter_missing_phenotypes(
+        species_list,
+        P_reg,
+        pheno_df,
+        drop_missing_phenotypes=drop_missing_phenotypes,
     )
-    pheno_df_aligned = pheno_df.set_index("Species").reindex(species_list)
-    mask = ~pheno_df_aligned["pheno_binary"].isna()
-    if drop_missing_phenotypes:
-        kept_idx = np.where(mask.values)[0]
-        if kept_idx.size == 0:
-            raise ValueError("No species with non-missing phenotype after filtering.")
-        species_list = [species_list[i] for i in kept_idx]
-        P_reg = P_reg[np.ix_(kept_idx, kept_idx)]
-        pheno_vals = pheno_df_aligned["pheno_binary"].values[kept_idx]
-    else:
-        pheno_vals = pheno_df_aligned["pheno_binary"].values
-    y_phenotype = np.asarray(pheno_vals, dtype=np.int32)
-    _ensure_finite("phenotype vector", y_phenotype)
-
-    busco_vec = None
-    if busco_column:
-        col_norm = {c.lower().strip(): c for c in pheno_df.columns}
-        key = busco_column.lower().strip()
-        if key not in col_norm:
-            raise ValueError(
-                f"BUSCO column '{busco_column}' not found in phenotype file"
-            )
-        busco_vec = align_numeric_column(pheno_df, species_list, col_norm[key])
-    elif busco_file:
-        busco_vec = load_busco_vector(busco_file, species_list)
-        if drop_missing_phenotypes and busco_vec is not None:
-            busco_vec = busco_vec[: len(species_list)]
-
-    keep_mask = np.ones(len(species_list), dtype=bool)
-    if busco_vec is not None:
-        busco_missing_mask = ~np.isfinite(np.asarray(busco_vec, dtype=float))
-        busco_vec, finite_mask = standardize_optional_vector(busco_vec)
-        if busco_vec is None:
-            warnings.warn(
-                "BUSCO column was requested, but all aligned BUSCO values are "
-                "missing or non-finite; BUSCO adjustment will be disabled.",
-                UserWarning,
-            )
-        elif busco_missing_mask.any():
-            missing_species = [
-                species_list[i]
-                for i, missing in enumerate(busco_missing_mask.tolist())
-                if missing
-            ]
-            preview = ", ".join(missing_species[:10])
-            suffix = "" if len(missing_species) <= 10 else ", ..."
-            warnings.warn(
-                f"BUSCO column has missing/non-finite values for "
-                f"{len(missing_species)} / {len(species_list)} aligned species; "
-                f"these species will be removed from the prepared analysis: "
-                f"{preview}{suffix}",
-                UserWarning,
-            )
-        keep_mask &= finite_mask
-
-    cov_mat = None
-    cov_names: list[str] = []
-    if covariate_columns:
-        cov_cols_clean = [c.strip() for c in covariate_columns]
-        pheno_lower = {c.lower().strip(): c for c in pheno_df.columns}
-        mats = []
-        for col in cov_cols_clean:
-            if col.lower() not in pheno_lower:
-                raise ValueError(
-                    f"Covariate column '{col}' not found in phenotype file"
-                )
-            cname = pheno_lower[col.lower()]
-            cov_names.append(cname)
-            mats.append(align_numeric_column(pheno_df, species_list, cname))
-        cov_mat = np.column_stack(mats) if mats else None
-
-    if busco_vec is not None and not keep_mask.all():
-        idx = np.where(keep_mask)[0]
-        species_list = [species_list[i] for i in idx]
-        P_reg = P_reg[np.ix_(idx, idx)]
-        y_phenotype = y_phenotype[idx]
-        busco_vec = busco_vec[idx]
-        if cov_mat is not None:
-            cov_mat = cov_mat[idx]
+    busco_vec = _load_aligned_busco(
+        pheno_df=pheno_df,
+        species_list=species_list,
+        busco_file=busco_file,
+        busco_column=busco_column,
+        drop_missing_phenotypes=drop_missing_phenotypes,
+    )
+    busco_vec, keep_mask = _standardize_busco_and_keep_mask(busco_vec, species_list)
+    cov_mat, cov_names = _load_covariate_matrix(
+        pheno_df, species_list, covariate_columns
+    )
+    species_list, P_reg, y_phenotype, busco_vec, cov_mat = _apply_keep_mask(
+        species_list, P_reg, y_phenotype, busco_vec, cov_mat, keep_mask
+    )
 
     if return_busco:
         return species_list, P_reg, y_phenotype, busco_vec, cov_mat, cov_names
