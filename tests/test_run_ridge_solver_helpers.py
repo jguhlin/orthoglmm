@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 import scripts.run_ridge_solver as ridge_mod
+import orthoglmm.solver_runner as solver_runner
 from scripts.run_ridge_solver import (
     AsyncProgressLogger,
     build_solver_meta,
@@ -57,6 +58,16 @@ from orthoglmm.solver_config import (
     tree_paths_from_args as package_tree_paths_from_args,
 )
 from orthoglmm.solver_output import solver_result_row
+from orthoglmm.solver_runner import (
+    EXACT_RESPONSE_RESULT_CACHE as package_exact_response_result_cache,
+    exact_response_cache_key as package_exact_response_cache_key,
+    solve_for_feature_row as package_solve_for_feature_row,
+    solve_for_predictors as package_solve_for_predictors,
+    solve_response_pair as package_solve_response_pair,
+    solver_covariates_and_weights as package_solver_covariates_and_weights,
+    solver_pad_target as package_solver_pad_target,
+    use_pc_fallback as package_use_pc_fallback,
+)
 
 
 def _write_prep(path: Path, **overrides) -> None:
@@ -106,6 +117,8 @@ def test_validate_prep_bundle_reports_alignment_errors(tmp_path: Path):
 
 
 def test_pc_fallback_requires_pcs_and_low_neff():
+    assert _use_pc_fallback is package_use_pc_fallback
+
     prep = {"pc_covariates": np.ones((3, 2)), "n_eff": 4.0}
     assert _use_pc_fallback(prep, neff_threshold=5.0)
     assert not _use_pc_fallback(prep, neff_threshold=3.0)
@@ -355,6 +368,9 @@ def test_build_solver_meta_and_input_paths():
 
 
 def test_solver_covariate_weight_and_pad_helpers():
+    assert _solver_covariates_and_weights is package_solver_covariates_and_weights
+    assert _solver_pad_target is package_solver_pad_target
+
     base = np.arange(6).reshape(3, 2)
     pcs = np.ones((3, 1))
     weights = np.array([0.1, 0.2, 0.3])
@@ -385,6 +401,8 @@ def test_solver_covariate_weight_and_pad_helpers():
 
 
 def test_solve_response_pair_runs_unweighted_only_without_pc():
+    assert _solve_response_pair is package_solve_response_pair
+
     calls = []
 
     def fake_solver(x_pheno, y_vec, phylo_cov, **kwargs):
@@ -508,13 +526,17 @@ def test_solve_response_pair_forwards_exact_solver_options():
 
 
 def test_solve_for_feature_row_reuses_duplicate_exact_response(monkeypatch):
+    assert ridge_mod._EXACT_RESPONSE_RESULT_CACHE is package_exact_response_result_cache
+    assert _solve_for_feature_row is package_solve_for_feature_row
+    assert ridge_mod._exact_response_cache_key is package_exact_response_cache_key
+
     calls = []
 
     def fake_solver(_x_pheno, y_vec, _phylo_cov, **kwargs):
         calls.append((tuple(np.asarray(y_vec, dtype=float)), kwargs["family"]))
         return {"z_beta": float(len(calls)), "method": "fake"}
 
-    monkeypatch.setattr(ridge_mod, "solve_glmm_robust", fake_solver)
+    monkeypatch.setattr(solver_runner, "solve_glmm_robust", fake_solver)
     ridge_mod._EXACT_RESPONSE_RESULT_CACHE.clear()
     prep = {
         "species_list": ["A", "B", "C", "D"],
@@ -565,6 +587,7 @@ def test_solve_for_feature_row_reuses_duplicate_exact_response(monkeypatch):
 
 def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch):
     assert _solver_result_row is solver_result_row
+    assert _solve_for_predictors is package_solve_for_predictors
 
     row = _solver_result_row(
         orthogroup_id="OG1",
@@ -675,7 +698,7 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
         assembled["extra_covariates"] = extra_covariates
         return np.asarray(phenotype, float), np.ones((len(phenotype), 1))
 
-    monkeypatch.setattr(rrs, "assemble_design_matrix", fake_assemble)
+    monkeypatch.setattr(solver_runner, "assemble_design_matrix", fake_assemble)
     calls = []
 
     def fake_solver(_x_pheno, _y_vec, _phylo_cov, **kwargs):
