@@ -226,34 +226,45 @@ def calculate_specificity(trait_vec: np.ndarray, gene_vec: np.ndarray) -> float:
     return float(tn / denom)
 
 
+def _ete_fitch_child_sets(children, attr_name: str) -> set:
+    child_sets = [getattr(child, attr_name) for child in children]
+    inter = set.intersection(*child_sets)
+    return inter if inter else set.union(*child_sets)
+
+
+def _assign_ete_fitch_sets(tree, phenotype_map: dict, gene_map: dict) -> None:
+    for node in tree.traverse("postorder"):
+        if node.is_leaf():
+            node.p_set = {phenotype_map.get(node.name, 0)}
+            node.g_set = {gene_map.get(node.name, 0)}
+            continue
+        node.p_set = _ete_fitch_child_sets(node.children, "p_set")
+        node.g_set = _ete_fitch_child_sets(node.children, "g_set")
+
+
+def _single_state(state_set: set):
+    return list(state_set)[0]
+
+
+def _is_matching_transition(node) -> bool:
+    p_curr = _single_state(node.p_set)
+    p_parent = _single_state(node.up.p_set)
+    g_curr = _single_state(node.g_set)
+    g_parent = _single_state(node.up.g_set)
+    return (p_curr != p_parent) and (g_curr != g_parent) and (p_curr == g_curr)
+
+
 def count_convergence(tree_newick: str, phenotype_map: dict, gene_map: dict) -> int:
     if Tree is None:
         warnings.warn("ete3 not installed; convergence count skipped", RuntimeWarning)
         return np.nan
     t = _load_tree(tree_newick)
-
-    for node in t.traverse("postorder"):
-        if node.is_leaf():
-            node.p_set = {phenotype_map.get(node.name, 0)}
-            node.g_set = {gene_map.get(node.name, 0)}
-        else:
-            child_p = [c.p_set for c in node.children]
-            inter_p = set.intersection(*child_p)
-            node.p_set = inter_p if inter_p else set.union(*child_p)
-
-            child_g = [c.g_set for c in node.children]
-            inter_g = set.intersection(*child_g)
-            node.g_set = inter_g if inter_g else set.union(*child_g)
-
+    _assign_ete_fitch_sets(t, phenotype_map, gene_map)
     events = 0
     for node in t.traverse("preorder"):
         if node.is_root():
             continue
-        p_curr = list(node.p_set)[0]
-        p_parent = list(node.up.p_set)[0]
-        g_curr = list(node.g_set)[0]
-        g_parent = list(node.up.g_set)[0]
-        if (p_curr != p_parent) and (g_curr != g_parent) and (p_curr == g_curr):
+        if _is_matching_transition(node):
             events += 1
     return int(events)
 
@@ -284,19 +295,11 @@ def calculate_loco_stability(
     if base_t is None:
         return np.nan
     # baseline sign
-    base_r = np.corrcoef(base_t, base_g)[0, 1] if base_t.size > 2 else np.nan
+    base_r = _safe_corr(base_t, base_g)
     keep = 0
     total = 0
-    for child in t.get_children():
-        leaves = [lf.name for lf in child.iter_leaves()]
-        if len(leaves) < min_clade_size:
-            continue
-        mask_trait = trait_map.drop(index=leaves, errors="ignore")
-        mask_gene = gene_map.drop(index=leaves, errors="ignore")
-        tt, gg, _ = _align_vectors(mask_trait, mask_gene)
-        if tt is None or tt.size < 4:
-            continue
-        r = np.corrcoef(tt, gg)[0, 1] if tt.size > 2 else np.nan
+    for tt, gg in _root_child_leaveout_vectors(t, trait_map, gene_map, min_clade_size):
+        r = _safe_corr(tt, gg)
         if np.isnan(r) or np.isnan(base_r):
             continue
         total += 1
@@ -315,6 +318,27 @@ def calculate_bridge_impact(
     if not (np.isfinite(z_weighted) and np.isfinite(z_unweighted)):
         return np.nan
     return float(abs(float(z_weighted) - float(z_unweighted)))
+
+
+def _safe_corr(x: np.ndarray, y: np.ndarray) -> float:
+    return np.corrcoef(x, y)[0, 1] if x.size > 2 else np.nan
+
+
+def _root_child_leaveout_vectors(
+    tree,
+    trait_map: pd.Series,
+    gene_map: pd.Series,
+    min_clade_size: int,
+):
+    for child in tree.get_children():
+        leaves = [lf.name for lf in child.iter_leaves()]
+        if len(leaves) < min_clade_size:
+            continue
+        mask_trait = trait_map.drop(index=leaves, errors="ignore")
+        mask_gene = gene_map.drop(index=leaves, errors="ignore")
+        tt, gg, _ = _align_vectors(mask_trait, mask_gene)
+        if tt is not None and tt.size >= 4:
+            yield tt, gg
 
 
 def _fitch_states(tree, state_map: dict):
@@ -349,6 +373,34 @@ def _collect_gains(tree):
     return gains
 
 
+def _node_ancestor_labels(node) -> set[str]:
+    ancestors = set()
+    while node.parent_node is not None:
+        node = node.parent_node
+        if node.taxon:
+            ancestors.add(node.taxon.label)
+        elif node.label:
+            ancestors.add(node.label)
+    return ancestors
+
+
+def _node_descendant_labels(node) -> set[str]:
+    return {leaf.taxon.label for leaf in node.leaf_iter() if leaf.taxon}
+
+
+def _temporal_class_for_node(
+    node, target_name: str, gene_gains: set
+) -> tuple[float, str]:
+    name_set = {node.taxon.label} if node.taxon else {target_name}
+    if gene_gains & name_set:
+        return 1.0, "Synchronous"
+    if _node_ancestor_labels(node) & gene_gains:
+        return 0.75, "Pre-adaptation"
+    if _node_descendant_labels(node) & gene_gains:
+        return 0.5, "Consolidation"
+    return 0.0, "Clade-Linked"
+
+
 def evaluate_temporal_concordance(
     tree_newick: str, trait_map: dict, gene_map: dict, target_branches: list[str]
 ):
@@ -362,37 +414,15 @@ def evaluate_temporal_concordance(
     _fitch_states(t, gene_map)
     gene_gains = _collect_gains(t)
 
-    def ancestors(node):
-        anc = set()
-        while node.parent_node is not None:
-            node = node.parent_node
-            if node.taxon:
-                anc.add(node.taxon.label)
-            elif node.label:
-                anc.add(node.label)
-        return anc
-
-    def descendants(node):
-        return {leaf.taxon.label for leaf in node.leaf_iter() if leaf.taxon}
-
     best_score = 0.0
     best_class = "Clade-Linked"
-
     for tgt_name in target_branches:
         node = t.find_node_with_label(tgt_name) or t.find_node_with_taxon_label(
             tgt_name
         )
         if node is None:
             continue
-        name_set = {node.taxon.label} if node.taxon else {tgt_name}
-        if gene_gains & name_set:
-            score, cls = 1.0, "Synchronous"
-        elif ancestors(node) & gene_gains:
-            score, cls = 0.75, "Pre-adaptation"
-        elif descendants(node) & gene_gains:
-            score, cls = 0.5, "Consolidation"
-        else:
-            score, cls = 0.0, "Clade-Linked"
+        score, cls = _temporal_class_for_node(node, tgt_name, gene_gains)
         if score > best_score:
             best_score, best_class = score, cls
     if best_score == 0.0 and best_class == "Clade-Linked":
@@ -532,6 +562,81 @@ def is_content_feature_mode(test_mode: str | None) -> bool:
     return is_presence_like_mode(test_mode) or is_count_like_mode(test_mode)
 
 
+def _presence_based_metrics(
+    *,
+    test_mode: str,
+    trait: pd.Series,
+    tree_path: str,
+    gene_presence: pd.Series | None,
+    target_branches: list[str],
+) -> tuple[float, float, float, float, str]:
+    spec_val = np.nan
+    conv_val = np.nan
+    loco_val = np.nan
+    temp_score = np.nan
+    temp_class = "NA"
+    if gene_presence is None:
+        return spec_val, conv_val, loco_val, temp_score, temp_class
+
+    t_vec, g_vec, _ = _align_vectors(trait, gene_presence)
+    if t_vec is None:
+        return spec_val, conv_val, loco_val, temp_score, temp_class
+
+    content_mode = is_content_feature_mode(test_mode)
+    if content_mode:
+        spec_val = calculate_specificity(t_vec, g_vec)
+        conv_val = count_convergence(
+            tree_path, trait.to_dict(), gene_presence.to_dict()
+        )
+    loco_val = calculate_loco_stability(tree_path, trait, gene_presence)
+    if target_branches and content_mode:
+        temp_score, temp_class = evaluate_temporal_concordance(
+            tree_path,
+            trait.to_dict(),
+            gene_presence.to_dict(),
+            target_branches,
+        )
+    return spec_val, conv_val, loco_val, temp_score, temp_class
+
+
+def _dosage_metric(
+    *, test_mode: str, trait: pd.Series, gene_copy: pd.Series | None
+) -> float:
+    if gene_copy is None or not is_presence_like_mode(test_mode):
+        return np.nan
+    t_vec, c_vec, _ = _align_vectors(trait, gene_copy)
+    return calculate_dosage_z_score(c_vec, t_vec)
+
+
+def _lambda_quantile_metric(
+    *,
+    row,
+    og: str | None,
+    test_mode: str,
+    calibrator_obj: dict | None,
+) -> float:
+    if calibrator_obj is None:
+        return np.nan
+    try:
+        return lambda_quantile_from_calibrator(
+            getattr(row, "z_score", np.nan), calibrator_obj, test_mode
+        )
+    except Exception as exc:
+        warnings.warn(
+            f"Failed to apply calibrator for {og} ({test_mode}): {exc}",
+            RuntimeWarning,
+        )
+        return np.nan
+
+
+def _bridge_impact_metric(row) -> float:
+    if not (hasattr(row, "z_score_weighted") and hasattr(row, "z_score_unweighted")):
+        return np.nan
+    return calculate_bridge_impact(
+        getattr(row, "z_score_weighted"), getattr(row, "z_score_unweighted")
+    )
+
+
 def calculate_candidate_metrics(
     *,
     row,
@@ -546,52 +651,18 @@ def calculate_candidate_metrics(
 ) -> dict:
     """Calculate verification metrics for one candidate row."""
 
-    spec_val = np.nan
-    conv_val = np.nan
-    loco_val = np.nan
-    dosage_val = np.nan
-    lambda_quant = np.nan
-    bridge_impact = np.nan
-    temp_score = np.nan
-    temp_class = "NA"
-
-    if gene_presence is not None:
-        t_vec, g_vec, _ = _align_vectors(trait, gene_presence)
-        if t_vec is not None:
-            if is_content_feature_mode(test_mode):
-                spec_val = calculate_specificity(t_vec, g_vec)
-                conv_val = count_convergence(
-                    tree_path, trait.to_dict(), gene_presence.to_dict()
-                )
-            loco_val = calculate_loco_stability(tree_path, trait, gene_presence)
-            if target_branches and is_content_feature_mode(test_mode):
-                temp_score, temp_class = evaluate_temporal_concordance(
-                    tree_path,
-                    trait.to_dict(),
-                    gene_presence.to_dict(),
-                    target_branches,
-                )
-
-    if gene_copy is not None and is_presence_like_mode(test_mode):
-        t_vec, c_vec, _ = _align_vectors(trait, gene_copy)
-        dosage_val = calculate_dosage_z_score(c_vec, t_vec)
-
-    if calibrator_obj is not None:
-        try:
-            lambda_quant = lambda_quantile_from_calibrator(
-                getattr(row, "z_score", np.nan), calibrator_obj, test_mode
-            )
-        except Exception as exc:
-            warnings.warn(
-                f"Failed to apply calibrator for {og} ({test_mode}): {exc}",
-                RuntimeWarning,
-            )
-            lambda_quant = np.nan
-
-    if hasattr(row, "z_score_weighted") and hasattr(row, "z_score_unweighted"):
-        bridge_impact = calculate_bridge_impact(
-            getattr(row, "z_score_weighted"), getattr(row, "z_score_unweighted")
-        )
+    spec_val, conv_val, loco_val, temp_score, temp_class = _presence_based_metrics(
+        test_mode=test_mode,
+        trait=trait,
+        tree_path=tree_path,
+        gene_presence=gene_presence,
+        target_branches=target_branches,
+    )
+    dosage_val = _dosage_metric(test_mode=test_mode, trait=trait, gene_copy=gene_copy)
+    lambda_quant = _lambda_quantile_metric(
+        row=row, og=og, test_mode=test_mode, calibrator_obj=calibrator_obj
+    )
+    bridge_impact = _bridge_impact_metric(row)
 
     return {
         "n_independent_events": conv_val,
@@ -764,9 +835,7 @@ def prepare_verified_candidates(args: argparse.Namespace) -> pd.DataFrame:
         if "parent_orthogroup_id" in hits.columns
         else list(hits[args.og_column].unique())
     )
-    rf_rank_map = compute_rf_importance(
-        trait, presence_lookup, rf_ogs
-    )
+    rf_rank_map = compute_rf_importance(trait, presence_lookup, rf_ogs)
     dating_data = calculate_dating_summary(args, tree_path, trait)
     return build_verified_candidates_df(
         hits=hits,
