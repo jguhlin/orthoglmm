@@ -140,26 +140,44 @@ def load_prep_bundle(prep_npz_path: str | Path) -> dict:
     return prep
 
 
-def validate_prep_bundle(prep: dict) -> None:
-    """Validate species, phenotype, and covariance alignment in a prep bundle."""
+def _require_prep_key(prep: dict, key: str):
+    if key not in prep:
+        raise ValueError(f"prep_npz is missing required key '{key}'.")
+    return prep[key]
 
-    if "species_list" not in prep:
-        raise ValueError("prep_npz is missing required key 'species_list'.")
-    n_species = len(prep["species_list"])
-    phy = prep.get("phylo_cov")
-    pheno = prep.get("phenotype")
-    if phy is None or pheno is None:
-        raise ValueError(
-            "prep_npz is missing required keys 'phylo_cov' or 'phenotype'."
-        )
-    if phy.shape[0] != n_species or phy.shape[1] != n_species:
+
+def _require_prep_values(prep: dict, keys: tuple[str, ...]) -> tuple:
+    values = tuple(prep.get(key) for key in keys)
+    if any(value is None for value in values):
+        joined = "' or '".join(keys)
+        raise ValueError(f"prep_npz is missing required keys '{joined}'.")
+    return values
+
+
+def _validate_phylo_cov_shape(phy: np.ndarray, n_species: int) -> None:
+    if getattr(phy, "shape", None) != (n_species, n_species):
         raise ValueError(
             f"Mismatch between phylo_cov shape {phy.shape} and species_list length {n_species}."
         )
-    if len(pheno) != n_species:
+
+
+def _validate_aligned_length(
+    name: str, values: np.ndarray, n_species: int, source_name: str
+) -> None:
+    if len(values) != n_species:
         raise ValueError(
-            f"Mismatch between phenotype length {len(pheno)} and species_list length {n_species}."
+            f"Mismatch between {name} length {len(values)} and {source_name} length {n_species}."
         )
+
+
+def validate_prep_bundle(prep: dict) -> None:
+    """Validate species, phenotype, and covariance alignment in a prep bundle."""
+
+    species_list = _require_prep_key(prep, "species_list")
+    phy, pheno = _require_prep_values(prep, ("phylo_cov", "phenotype"))
+    n_species = len(species_list)
+    _validate_phylo_cov_shape(phy, n_species)
+    _validate_aligned_length("phenotype", pheno, n_species, "species_list")
 
 
 def _load_covariance_matrix(cov_matrix_file, n_species: int) -> np.ndarray:
@@ -201,6 +219,16 @@ def _load_phenotype_dataframe(phenotype_file, phenotype_column) -> pd.DataFrame:
     return pheno_df
 
 
+def _resolve_case_insensitive_column(
+    df: pd.DataFrame, requested: str, label: str
+) -> str:
+    normalized = {c.lower().strip(): c for c in df.columns}
+    key = requested.lower().strip()
+    if key not in normalized:
+        raise ValueError(f"{label} column '{requested}' not found in phenotype file")
+    return normalized[key]
+
+
 def _filter_missing_phenotypes(
     species_list: list[str],
     P_reg: np.ndarray,
@@ -233,13 +261,8 @@ def _load_aligned_busco(
     drop_missing_phenotypes: bool,
 ) -> np.ndarray | None:
     if busco_column:
-        col_norm = {c.lower().strip(): c for c in pheno_df.columns}
-        key = busco_column.lower().strip()
-        if key not in col_norm:
-            raise ValueError(
-                f"BUSCO column '{busco_column}' not found in phenotype file"
-            )
-        return align_numeric_column(pheno_df, species_list, col_norm[key])
+        column = _resolve_case_insensitive_column(pheno_df, busco_column, "BUSCO")
+        return align_numeric_column(pheno_df, species_list, column)
     if busco_file:
         busco_vec = load_busco_vector(busco_file, species_list)
         if drop_missing_phenotypes and busco_vec is not None:
@@ -295,12 +318,9 @@ def _load_covariate_matrix(
         return cov_mat, cov_names
 
     cov_cols_clean = [c.strip() for c in covariate_columns]
-    pheno_lower = {c.lower().strip(): c for c in pheno_df.columns}
     mats = []
     for col in cov_cols_clean:
-        if col.lower() not in pheno_lower:
-            raise ValueError(f"Covariate column '{col}' not found in phenotype file")
-        cname = pheno_lower[col.lower()]
+        cname = _resolve_case_insensitive_column(pheno_df, col, "Covariate")
         cov_names.append(cname)
         mats.append(align_numeric_column(pheno_df, species_list, cname))
     cov_mat = np.column_stack(mats) if mats else None
