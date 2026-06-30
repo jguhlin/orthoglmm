@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 from hypothesis import given, settings, strategies as st
 
 repo_root = Path(__file__).resolve().parents[1]
@@ -12,6 +13,7 @@ assert spec.loader is not None
 spec.loader.exec_module(sr)  # type: ignore
 _fmt = sr._fmt
 _significance_from_ci = sr._significance_from_ci
+_tail_probability_line = sr._tail_probability_line
 
 
 @settings(max_examples=150, deadline=None)
@@ -67,6 +69,35 @@ def test_significance_from_ci_handles_nan():
     assert _significance_from_ci(0.0, float("nan"), 0.0) is None
 
 
+@pytest.mark.parametrize(
+    "p_value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -0.01,
+        1.01,
+        "not-a-number",
+    ],
+)
+def test_tail_probability_line_warns_on_invalid_pvalues(p_value):
+    with pytest.warns(RuntimeWarning, match="invalid Bayesian p-value"):
+        line = _tail_probability_line("Bayesian", p_value, 0.05)
+
+    assert line == "  Bayesian: NaN -> invalid"
+
+
+@pytest.mark.parametrize(
+    ("p_value", "expected"),
+    [
+        (0.0, "  Bayesian: 0 -> sig"),
+        (1.0, "  Bayesian: 1 -> ns"),
+    ],
+)
+def test_tail_probability_line_handles_boundary_pvalues(p_value, expected):
+    assert _tail_probability_line("Bayesian", p_value, 0.05) == expected
+
+
 def test_summarize_includes_main_node_and_provenance_sections():
     text = sr.summarize(
         {
@@ -111,3 +142,29 @@ def test_summarize_includes_main_node_and_provenance_sections():
     assert "node 3:" in text
     assert "input sha256: abc" in text
     assert "Interpretation Guide" in text
+
+
+def test_summarize_warns_on_invalid_canary_pvalue():
+    result = {
+        "orthogroup_id": "OG_bad_null",
+        "gene_presence_enrichment": {
+            "effect_logit": 0.5,
+            "ci_logit": [0.1, 0.9],
+            "bayes_two_sided": 0.01,
+        },
+        "canary_null": {"presence": [{"bayes_two_sided": "not-a-number"}]},
+    }
+
+    with pytest.warns(RuntimeWarning) as recorded:
+        text = sr.summarize(
+            result,
+            alpha=0.05,
+            emp_alpha=0.1,
+            markdown=False,
+            metrics_csv=None,
+        )
+
+    assert "Gene presence ~ phenotype" in text
+    messages = "\n".join(str(w.message) for w in recorded)
+    assert "failed to compute empirical gate for presence" in messages
+    assert "invalid Bayesian two-sided tail prob p-value" in messages
