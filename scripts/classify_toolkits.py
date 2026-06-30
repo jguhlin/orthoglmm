@@ -117,6 +117,40 @@ def _mode_prefix(mode: str) -> str:
     return prefix or "mode"
 
 
+def _empty_clade_stats(prefix: str) -> dict[str, object]:
+    return {
+        prefix + "n": 0,
+        prefix + "n_trait": 0,
+        prefix + "n_control": 0,
+        prefix + "presence_fisher_p": math.nan,
+        prefix + "presence_odds": math.nan,
+        prefix + "copy_mw_p": math.nan,
+        prefix + "fixed_present": False,
+        prefix + "flat_absent": False,
+        prefix + "segregating": False,
+    }
+
+
+def _clade_species_index(
+    counts: pd.Series, trait: pd.Series, meta: pd.DataFrame, clade_col: str, clade: str
+):
+    idx = counts.index.intersection(trait.index).intersection(meta.index)
+    return idx[meta.loc[idx, clade_col].astype(str).str.strip().eq(clade)]
+
+
+def _presence_fisher(n_trait: int, n_ctrl: int, p_trait: int, p_ctrl: int):
+    if not (n_trait and n_ctrl):
+        return math.nan, math.nan
+    table = [[p_trait, n_trait - p_trait], [p_ctrl, n_ctrl - p_ctrl]]
+    return stats.fisher_exact(table, alternative="greater")
+
+
+def _copy_mw_p(c: pd.Series, trait_mask: pd.Series, ctrl_mask: pd.Series) -> float:
+    if not (trait_mask.sum() and ctrl_mask.sum()):
+        return math.nan
+    return float(mannwhitneyu_greater(c.loc[trait_mask], c.loc[ctrl_mask])["p"])
+
+
 def _clade_stats(
     counts: pd.Series,
     trait: pd.Series,
@@ -124,21 +158,10 @@ def _clade_stats(
     clade_col: str,
     clade: str,
 ) -> dict[str, object]:
-    idx = counts.index.intersection(trait.index).intersection(meta.index)
-    idx = idx[meta.loc[idx, clade_col].astype(str).str.strip().eq(clade)]
     prefix = f"{clade.lower()}_"
+    idx = _clade_species_index(counts, trait, meta, clade_col, clade)
     if len(idx) == 0:
-        return {
-            prefix + "n": 0,
-            prefix + "n_trait": 0,
-            prefix + "n_control": 0,
-            prefix + "presence_fisher_p": math.nan,
-            prefix + "presence_odds": math.nan,
-            prefix + "copy_mw_p": math.nan,
-            prefix + "fixed_present": False,
-            prefix + "flat_absent": False,
-            prefix + "segregating": False,
-        }
+        return _empty_clade_stats(prefix)
 
     c = counts.loc[idx].astype(float)
     y = trait.loc[idx].astype(int)
@@ -153,17 +176,8 @@ def _clade_stats(
     prop_ctrl = _safe_ratio(p_ctrl, n_ctrl)
     mean_trait = float(c.loc[trait_mask].mean()) if n_trait else math.nan
     mean_ctrl = float(c.loc[ctrl_mask].mean()) if n_ctrl else math.nan
-
-    fisher_p = math.nan
-    odds = math.nan
-    if n_trait and n_ctrl:
-        table = [[p_trait, n_trait - p_trait], [p_ctrl, n_ctrl - p_ctrl]]
-        odds, fisher_p = stats.fisher_exact(table, alternative="greater")
-
-    mw_p = math.nan
-    if n_trait and n_ctrl:
-        mw_p = float(mannwhitneyu_greater(c.loc[trait_mask], c.loc[ctrl_mask])["p"])
-
+    odds, fisher_p = _presence_fisher(n_trait, n_ctrl, p_trait, p_ctrl)
+    mw_p = _copy_mw_p(c, trait_mask, ctrl_mask)
     copy_fold = _safe_ratio(mean_trait, mean_ctrl)
     return {
         prefix + "n": int(len(idx)),
@@ -241,20 +255,16 @@ def _clade_signal(
     n_trait = int(row.get(prefix + "n_trait", 0) or 0)
     n_ctrl = int(row.get(prefix + "n_control", 0) or 0)
 
-    significant = (np.isfinite(pq) and pq <= alpha) or (np.isfinite(cq) and cq <= alpha)
+    significant = _any_significant([pq, cq], alpha)
     fixed = n_trait > 0 and prop_trait >= fixed_threshold
-    enriched = (
-        significant
-        and n_trait > 0
-        and n_ctrl > 0
-        and (
-            (
-                prop_trait > prop_ctrl
-                and np.isfinite(presence_fold)
-                and presence_fold >= 1.5
-            )
-            or (np.isfinite(copy_fold) and copy_fold >= 1.5)
-        )
+    enriched = _is_enriched_signal(
+        significant=significant,
+        n_trait=n_trait,
+        n_ctrl=n_ctrl,
+        prop_trait=prop_trait,
+        prop_ctrl=prop_ctrl,
+        presence_fold=presence_fold,
+        copy_fold=copy_fold,
     )
     present = n_trait > 0 and prop_trait >= 0.5
     segregating = bool(row.get(prefix + "segregating", False))
@@ -265,6 +275,38 @@ def _clade_signal(
         "present": present,
         "segregating": segregating,
     }
+
+
+def _any_significant(qvals: list[float], alpha: float) -> bool:
+    return any(np.isfinite(q) and q <= alpha for q in qvals)
+
+
+def _is_fold_enriched(
+    prop_trait: float, prop_ctrl: float, presence_fold: float, copy_fold: float
+) -> bool:
+    presence_enriched = (
+        prop_trait > prop_ctrl and np.isfinite(presence_fold) and presence_fold >= 1.5
+    )
+    copy_enriched = np.isfinite(copy_fold) and copy_fold >= 1.5
+    return bool(presence_enriched or copy_enriched)
+
+
+def _is_enriched_signal(
+    *,
+    significant: bool,
+    n_trait: int,
+    n_ctrl: int,
+    prop_trait: float,
+    prop_ctrl: float,
+    presence_fold: float,
+    copy_fold: float,
+) -> bool:
+    return bool(
+        significant
+        and n_trait > 0
+        and n_ctrl > 0
+        and _is_fold_enriched(prop_trait, prop_ctrl, presence_fold, copy_fold)
+    )
 
 
 def _classify(
@@ -278,16 +320,10 @@ def _classify(
     signals = {
         clade: _clade_signal(row, clade, alpha, fixed_threshold) for clade in clades
     }
-    sig = [c for c, s in signals.items() if s["enriched"]]
-    fixed = [c for c, s in signals.items() if s["fixed"]]
-    present = [c for c, s in signals.items() if s["present"]]
-    segregating_sig = list(sig)
-
-    node_count = row.get("node_significant_count", math.nan)
-    try:
-        node_count_num = int(node_count) if np.isfinite(float(node_count)) else None
-    except (TypeError, ValueError):
-        node_count_num = None
+    sig = _signal_clades(signals, "enriched")
+    fixed = _signal_clades(signals, "fixed")
+    present = _signal_clades(signals, "present")
+    node_count_num = _node_count_number(row.get("node_significant_count", math.nan))
 
     if node_count_num is not None and node_count_num >= 2:
         labels = row.get("node_labels", "")
@@ -305,10 +341,10 @@ def _classify(
             "UNIVERSAL",
             "significant in " + ",".join(sig) + f"; node_count={node_count_num}",
         )
-    if fixed and segregating_sig:
+    if fixed and sig:
         return "HYBRID", "fixed/high in " + ",".join(
             fixed
-        ) + "; segregating signal in " + ",".join(segregating_sig)
+        ) + "; segregating signal in " + ",".join(sig)
     if len(fixed) > 1:
         return (
             "BROAD_FIXED_MARKER",
@@ -328,6 +364,17 @@ def _classify(
             f"fixed/high in {fixed[0]} without within-clade contrast",
         )
     return "UNCLASSIFIED", "no within-clade enrichment under current thresholds"
+
+
+def _signal_clades(signals: dict[str, dict[str, object]], field: str) -> list[str]:
+    return [clade for clade, signal in signals.items() if signal[field]]
+
+
+def _node_count_number(node_count: object) -> int | None:
+    try:
+        return int(node_count) if np.isfinite(float(node_count)) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _load_trait_and_meta(
