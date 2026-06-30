@@ -95,6 +95,12 @@ from orthoglmm.calibrate_solver_apply import (
     mark_not_testable_calibration as package_mark_not_testable_calibration,
     solver_pool_payload_common as package_solver_pool_payload_common,
 )
+from orthoglmm.calibrate_predictors import (
+    iter_predictor_batches as package_iter_predictor_batches,
+    load_predictor_map as package_load_predictor_map,
+    stream_count_solver_metadata as package_stream_count_solver_metadata,
+    stream_feature_solver_metadata as package_stream_feature_solver_metadata,
+)
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
     build_solver_bin_metadata as package_build_solver_bin_metadata,
@@ -403,6 +409,16 @@ def test_solver_bin_metadata_and_tasks_support_dynamic_feature_modes(tmp_path: P
     assert _MODULE._feature_metadata_for_args is package_feature_metadata_for_args
     assert (
         _MODULE._mode_responses_for_predictor is package_mode_responses_for_predictor
+    )
+    assert _MODULE._package_load_predictor_map is package_load_predictor_map
+    assert _MODULE._package_iter_predictor_batches is package_iter_predictor_batches
+    assert (
+        _MODULE._package_stream_feature_solver_metadata
+        is package_stream_feature_solver_metadata
+    )
+    assert (
+        _MODULE._package_stream_count_solver_metadata
+        is package_stream_count_solver_metadata
     )
 
     matrix = tmp_path / "features.tsv"

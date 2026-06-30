@@ -120,6 +120,12 @@ from orthoglmm.calibrate_solver_apply import (
     mark_not_testable_calibration as _mark_not_testable_calibration,
     solver_pool_payload_common as _solver_pool_payload_common,
 )
+from orthoglmm.calibrate_predictors import (
+    iter_predictor_batches as _package_iter_predictor_batches,
+    load_predictor_map as _package_load_predictor_map,
+    stream_count_solver_metadata as _package_stream_count_solver_metadata,
+    stream_feature_solver_metadata as _package_stream_feature_solver_metadata,
+)
 from orthoglmm.calibrate_solver_nulls import (
     clade_permutation_indices as _clade_permutation_indices,
     generate_solver_null_batch as _generate_solver_null_batch,
@@ -361,89 +367,13 @@ def _stream_feature_solver_metadata(
     presence_bins: int,
     copy_bins: int,
 ) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
-    """Summarize feature predictors for null representative selection."""
-
-    feature_matrix, feature_metadata = _feature_matrix_paths_for_args(args)
-    if not feature_matrix:
-        raise ValueError("No feature matrix is available for streaming metadata")
-
-    mode_meta: dict[str, dict[str, dict]] = {}
-    count_stats: dict[str, dict[str, list[float]]] = {}
-    global_meta: list[dict[str, object]] = []
-    seen_global: set[str] = set()
-    metadata_by_id: dict[str, dict] = {}
-    if getattr(args, "matrix_cache", None):
-        store = MatrixStore(
-            matrix_path=None,
-            cache_path=getattr(args, "matrix_cache", None),
-            species_list=species_list,
-            metadata_path=feature_metadata,
-            sep=getattr(args, "feature_matrix_sep", "\t"),
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type=getattr(args, "feature_type", "orthogroup"),
-        )
-        feature_iter = store.iter_rows(row_ids=candidate_ids)
-    else:
-        feature_iter = iter_feature_matrix_rows(
-            feature_matrix,
-            species_list,
-            metadata_path=feature_metadata,
-            sep=getattr(args, "feature_matrix_sep", "\t"),
-            chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
-            feature_ids=candidate_ids,
-        )
-
-    for feature in feature_iter:
-        feature_id = getattr(feature, "feature_id", None)
-        if feature_id is None:
-            feature_id = feature.row_id
-        og_id = str(feature_id)
-        metadata = feature.metadata
-        counts = np.asarray(feature.counts, float)
-        metadata_by_id[og_id] = metadata
-        feature_type = str(metadata.get("feature_type", "orthogroup"))
-        for mode_name, response, _family in mode_specs_for_feature(
-            counts, feature_type
-        ):
-            values = np.asarray(response, dtype=float)
-            n = max(int(values.size), 1)
-            if og_id not in seen_global:
-                first_present = int(np.sum(values > 0))
-                if first_present > 0:
-                    global_meta.append(
-                        {
-                            "og_id": og_id,
-                            "n_present": first_present,
-                            "prevalence": float(first_present / n),
-                        }
-                    )
-                seen_global.add(og_id)
-            mode_meta.setdefault(mode_name, {})
-            if is_presence_mode(mode_name):
-                mode_meta[mode_name][og_id] = _presence_mode_metadata(
-                    values, presence_bins
-                )
-            else:
-                mean_count = float(np.nanmean(values)) if values.size else float("nan")
-                zero_fraction = (
-                    float(np.mean(values <= 0)) if values.size else float("nan")
-                )
-                count_stats.setdefault(mode_name, {"means": [], "zeros": []})
-                count_stats[mode_name]["means"].append(mean_count)
-                count_stats[mode_name]["zeros"].append(zero_fraction)
-                mode_meta[mode_name][og_id] = {
-                    "mean_count": mean_count,
-                    "zero_fraction": zero_fraction,
-                    "valid_representative": bool(
-                        np.isfinite(mean_count) and np.nanvar(values) > 0
-                    ),
-                }
-
-    args._feature_metadata_by_id = metadata_by_id
-    bin_payload = _bin_payload_for_mode_metadata(
-        mode_meta, count_stats, presence_bins=presence_bins, copy_bins=copy_bins
+    return _package_stream_feature_solver_metadata(
+        args,
+        species_list,
+        candidate_ids,
+        presence_bins=presence_bins,
+        copy_bins=copy_bins,
     )
-    return mode_meta, bin_payload, global_meta
 
 
 def _stream_count_solver_metadata(
@@ -454,37 +384,12 @@ def _stream_count_solver_metadata(
     presence_bins: int,
     copy_bins: int,
 ) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
-    """Summarize count-matrix predictors without materializing the matrix."""
-
-    store = MatrixStore(
-        matrix_path=getattr(args, "count_matrix", None),
-        cache_path=getattr(args, "matrix_cache", None),
-        species_list=species_list,
-        sep=getattr(args, "count_matrix_sep", None),
-        chunksize=getattr(args, "matrix_read_batch_size", 20000),
-        default_feature_type="orthogroup",
-    )
-    predictor_map: dict[str, object] = {}
-    for row in store.iter_rows(row_ids=candidate_ids):
-        predictor_map[str(row.row_id)] = tuple(
-            np.asarray(x, float) for x in matrix_to_predictors(row.counts)
-        )
-    return _build_solver_bin_metadata(
-        predictor_map,
+    return _package_stream_count_solver_metadata(
+        args,
+        species_list,
         candidate_ids,
         presence_bins=presence_bins,
         copy_bins=copy_bins,
-        args=args,
-    ) + (
-        [
-            {
-                "og_id": og_id,
-                "n_present": int(np.sum(pred[0] > 0)),
-                "prevalence": float(np.mean(pred[0] > 0)),
-            }
-            for og_id, pred in predictor_map.items()
-            if int(np.sum(pred[0] > 0)) > 0
-        ],
     )
 
 
@@ -645,122 +550,7 @@ def _load_predictor_map(
     species_list: list[str],
     feature_id_subset: set[str] | list[str] | None = None,
 ) -> dict[str, object]:
-    predictors: dict[str, object] = {}
-    feature_matrix = getattr(args, "feature_matrix", None)
-    feature_metadata = getattr(args, "feature_metadata", None)
-    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
-        with open(args.solver_meta) as fh:
-            meta = json.load(fh)
-        feature_matrix = feature_matrix or meta.get("feature_matrix")
-        feature_metadata = feature_metadata or meta.get("feature_metadata")
-    if feature_matrix:
-        requested = (
-            None if feature_id_subset is None else {str(x) for x in feature_id_subset}
-        )
-        if getattr(args, "matrix_cache", None):
-            store = MatrixStore(
-                matrix_path=None,
-                cache_path=getattr(args, "matrix_cache", None),
-                species_list=species_list,
-                metadata_path=feature_metadata,
-                sep=getattr(args, "feature_matrix_sep", "\t"),
-                chunksize=getattr(args, "matrix_read_batch_size", 20000),
-                default_feature_type=getattr(args, "feature_type", "orthogroup"),
-            )
-            metadata = {}
-            for row in store.iter_rows(row_ids=requested):
-                predictors[str(row.row_id)] = np.asarray(row.counts, float)
-                metadata[str(row.row_id)] = row.metadata
-            args._feature_metadata_by_id = metadata
-            return predictors
-
-        if requested is not None:
-            metadata: dict[str, dict] = {}
-            for feature in iter_feature_matrix_rows(
-                feature_matrix,
-                species_list,
-                metadata_path=feature_metadata,
-                sep=getattr(args, "feature_matrix_sep", "\t"),
-                chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
-                feature_ids=requested,
-            ):
-                predictors[str(feature.feature_id)] = np.asarray(feature.counts, float)
-                metadata[str(feature.feature_id)] = feature.metadata
-            args._feature_metadata_by_id = metadata
-            return predictors
-
-        feature_ids, counts, metadata = load_feature_bundle(
-            feature_matrix,
-            species_list,
-            metadata_path=feature_metadata,
-            sep=getattr(args, "feature_matrix_sep", "\t"),
-        )
-        args._feature_metadata_by_id = metadata
-        for feature_id, row in zip(feature_ids, counts):
-            predictors[str(feature_id)] = np.asarray(row, float)
-        return predictors
-
-    if getattr(args, "count_matrix", None):
-        requested = (
-            None if feature_id_subset is None else {str(x) for x in feature_id_subset}
-        )
-        if requested is not None or getattr(args, "matrix_cache", None):
-            store = MatrixStore(
-                matrix_path=(
-                    args.count_matrix
-                    if not getattr(args, "matrix_cache", None)
-                    else None
-                ),
-                cache_path=getattr(args, "matrix_cache", None),
-                species_list=species_list,
-                sep=args.count_matrix_sep,
-                chunksize=getattr(args, "matrix_read_batch_size", 20000),
-                default_feature_type="orthogroup",
-            )
-            for row in store.iter_rows(row_ids=requested):
-                predictors[str(row.row_id)] = tuple(
-                    np.asarray(x, float) for x in matrix_to_predictors(row.counts)
-                )
-            return predictors
-        family_ids, counts = load_count_matrix(
-            args.count_matrix, species_list, sep=args.count_matrix_sep
-        )
-        for fam_id, row in zip(family_ids, counts):
-            predictors[str(fam_id)] = tuple(
-                np.asarray(x, float) for x in matrix_to_predictors(row)
-            )
-        return predictors
-
-    if getattr(args, "gene_tree_list", None):
-        with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
-            tree_paths = [Path(line.strip()) for line in fh if line.strip()]
-    else:
-        tree_paths = [Path(p) for p in glob.glob(args.gene_tree_glob)]
-
-    for tree_path in sorted(tree_paths):
-        try:
-            tree = dendropy.Tree.get(
-                path=str(tree_path),
-                schema="newick",
-                preserve_underscores=True,
-                suppress_internal_node_taxa=True,
-                suppress_leaf_node_taxa=True,
-                rooting="force-rooted",
-            )
-            x_presence, x_copynumber = generate_predictors_from_tree(tree, species_list)
-            predictors[tree_path.name.replace("_tree.txt", "")] = (
-                np.asarray(x_presence, float),
-                np.asarray(x_copynumber, float),
-            )
-        except Exception as exc:
-            warnings.warn(
-                "Skipping gene tree during solver calibration predictor loading: "
-                f"path={tree_path}, error={type(exc).__name__}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            continue
-    return predictors
+    return _package_load_predictor_map(args, species_list, feature_id_subset)
 
 
 def _iter_predictor_batches(
@@ -770,90 +560,9 @@ def _iter_predictor_batches(
     *,
     batch_size: int,
 ):
-    """Yield predictor batches without forcing large matrices fully into memory."""
-
-    feature_matrix, feature_metadata = _feature_matrix_paths_for_args(args)
-    requested = {str(x) for x in feature_ids}
-    batch: list[tuple[str, object]] = []
-
-    def _emit(item: tuple[str, object]):
-        batch.append(item)
-        if len(batch) >= max(1, int(batch_size)):
-            out = batch[:]
-            batch.clear()
-            return out
-        return None
-
-    if feature_matrix:
-        if getattr(args, "matrix_cache", None):
-            store = MatrixStore(
-                matrix_path=None,
-                cache_path=getattr(args, "matrix_cache", None),
-                species_list=species_list,
-                metadata_path=feature_metadata,
-                sep=getattr(args, "feature_matrix_sep", "\t"),
-                chunksize=getattr(args, "matrix_read_batch_size", 20000),
-                default_feature_type=getattr(args, "feature_type", "orthogroup"),
-            )
-            metadata = {}
-            for row in store.iter_rows(row_ids=requested):
-                row_id = str(row.row_id)
-                metadata[row_id] = row.metadata
-                emitted = _emit((row_id, np.asarray(row.counts, float)))
-                if emitted is not None:
-                    args._feature_metadata_by_id = metadata
-                    yield emitted
-            args._feature_metadata_by_id = metadata
-        else:
-            metadata = {}
-            for feature in iter_feature_matrix_rows(
-                feature_matrix,
-                species_list,
-                metadata_path=feature_metadata,
-                sep=getattr(args, "feature_matrix_sep", "\t"),
-                chunksize=getattr(args, "feature_matrix_read_chunksize", 20000),
-                feature_ids=requested,
-            ):
-                row_id = str(feature.feature_id)
-                metadata[row_id] = feature.metadata
-                emitted = _emit((row_id, np.asarray(feature.counts, float)))
-                if emitted is not None:
-                    args._feature_metadata_by_id = metadata
-                    yield emitted
-            args._feature_metadata_by_id = metadata
-    elif getattr(args, "count_matrix", None) or getattr(args, "matrix_cache", None):
-        store = MatrixStore(
-            matrix_path=(
-                getattr(args, "count_matrix", None)
-                if not getattr(args, "matrix_cache", None)
-                else None
-            ),
-            cache_path=getattr(args, "matrix_cache", None),
-            species_list=species_list,
-            sep=getattr(args, "count_matrix_sep", None),
-            chunksize=getattr(args, "matrix_read_batch_size", 20000),
-            default_feature_type="orthogroup",
-        )
-        for row in store.iter_rows(row_ids=requested):
-            emitted = _emit(
-                (
-                    str(row.row_id),
-                    tuple(
-                        np.asarray(x, float) for x in matrix_to_predictors(row.counts)
-                    ),
-                )
-            )
-            if emitted is not None:
-                yield emitted
-    else:
-        predictor_map = _load_predictor_map(args, species_list, requested)
-        for item in predictor_map.items():
-            emitted = _emit(item)
-            if emitted is not None:
-                yield emitted
-
-    if batch:
-        yield batch
+    yield from _package_iter_predictor_batches(
+        args, species_list, feature_ids, batch_size=batch_size
+    )
 
 
 def _mid_p_from_abs(obs_z: float, null_z: np.ndarray) -> float:
