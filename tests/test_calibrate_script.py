@@ -92,6 +92,15 @@ from orthoglmm.calibrate_solver_metadata import (
     select_solver_null_orthogroups as package_select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta as package_select_solver_null_orthogroups_from_meta,
 )
+from orthoglmm.calibrate_solver_nulls import (
+    clade_permutation_indices as package_clade_permutation_indices,
+    generate_solver_null_batch as package_generate_solver_null_batch,
+    generate_solver_response_permutation_indices as package_generate_solver_response_permutation_indices,
+    is_response_null_scheme as package_is_response_null_scheme,
+    permute_within_blocks as package_permute_within_blocks,
+    resolve_solver_null_binning as package_resolve_solver_null_binning,
+    resolve_solver_null_scheme as package_resolve_solver_null_scheme,
+)
 from orthoglmm.calibrate_solver_tasks import (
     collect_solver_null_pools as package_collect_solver_null_pools,
     iter_solver_null_tasks as package_iter_solver_null_tasks,
@@ -114,6 +123,7 @@ from orthoglmm.calibrate_state import (
     solver_settings_payload as package_solver_settings_payload,
     task_allowed_by_pool_plan as package_task_allowed_by_pool_plan,
 )
+from orthoglmm.solver_runner import use_pc_fallback as package_use_pc_fallback
 from orthoglmm.nulls import (
     simulate_liability_threshold_nulls,
     simulate_rank_matched_nulls,
@@ -702,6 +712,17 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     assert prep["covariates"] is None
     assert prep["busco"] is None
     assert prep["n_eff"] == 2.0
+    assert _MODULE._use_pc_fallback is package_use_pc_fallback
+    assert _MODULE._permute_within_blocks is package_permute_within_blocks
+    assert _MODULE._clade_permutation_indices is package_clade_permutation_indices
+    assert _MODULE._resolve_solver_null_scheme is package_resolve_solver_null_scheme
+    assert _MODULE._resolve_solver_null_binning is package_resolve_solver_null_binning
+    assert _MODULE._is_response_null_scheme is package_is_response_null_scheme
+    assert _MODULE._generate_solver_null_batch is package_generate_solver_null_batch
+    assert (
+        _MODULE._generate_solver_response_permutation_indices
+        is package_generate_solver_response_permutation_indices
+    )
     assert _MODULE._use_pc_fallback(prep, neff_threshold=3.0)
     assert not _MODULE._use_pc_fallback(prep, neff_threshold=1.0)
 

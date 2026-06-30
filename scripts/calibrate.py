@@ -101,6 +101,15 @@ from orthoglmm.calibrate_solver_metadata import (
     select_solver_null_orthogroups as _select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta as _select_solver_null_orthogroups_from_meta,
 )
+from orthoglmm.calibrate_solver_nulls import (
+    clade_permutation_indices as _clade_permutation_indices,
+    generate_solver_null_batch as _generate_solver_null_batch,
+    generate_solver_response_permutation_indices as _generate_solver_response_permutation_indices,
+    is_response_null_scheme as _is_response_null_scheme,
+    permute_within_blocks as _permute_within_blocks,
+    resolve_solver_null_binning as _resolve_solver_null_binning,
+    resolve_solver_null_scheme as _resolve_solver_null_scheme,
+)
 from orthoglmm.calibrate_solver_tasks import (
     collect_solver_null_pools as _package_collect_solver_null_pools,
     iter_solver_null_tasks as _package_iter_solver_null_tasks,
@@ -137,10 +146,7 @@ from orthoglmm.statistics import (
 )
 from orthoglmm.nulls import (
     estimate_pagels_lambda,
-    is_binary_trait,
     simulate_lambda_nulls,
-    simulate_liability_threshold_nulls,
-    simulate_rank_matched_nulls,
     apply_isotonic_calibrator,
     isotonic_decreasing_fit,
 )
@@ -161,6 +167,7 @@ from orthoglmm.feature_matrix import (
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import hash_jsonable, write_provenance
 from orthoglmm.solver_robust import solve_glmm_robust
+from orthoglmm.solver_runner import use_pc_fallback as _use_pc_fallback
 from orthoglmm.solver_screen import solve_reverse_score, solve_reverse_score_batch
 from orthoglmm.solver_types import SolverOptions
 from orthoglmm.solver_utils import assemble_design_matrix
@@ -343,147 +350,6 @@ def _compute_null_stats(plan: list[dict], ctx: dict) -> dict:
 
 def _load_prep_bundle(prep_path: str) -> dict:
     return _pipeline_load_prep_bundle(prep_path)
-
-
-def _use_pc_fallback(
-    prep: dict,
-    neff_threshold: float,
-    *,
-    solver_backend: str = "auto",
-    max_pql_dim: int = 512,
-) -> bool:
-    pcs = prep.get("pc_covariates", None)
-    if pcs is None or getattr(pcs, "size", 0) <= 0:
-        return False
-    if str(solver_backend) in {"pc_ridge", "pc_score", "reverse_score"}:
-        return True
-    if str(solver_backend) == "auto" and int(max_pql_dim) > 0:
-        n = len(prep.get("phenotype", []))
-        if n + 3 + int(getattr(pcs, "shape", [0, 0])[1]) > int(max_pql_dim):
-            return True
-    return bool(
-        pcs is not None
-        and getattr(pcs, "size", 0) > 0
-        and prep.get("n_eff", np.nan) < neff_threshold
-    )
-
-
-def _permute_within_blocks(
-    values: np.ndarray, blocks: list[np.ndarray], rng: np.random.Generator
-) -> np.ndarray:
-    out = np.asarray(values, float).copy()
-    for block in blocks:
-        block = np.asarray(block, dtype=int)
-        if block.size > 1:
-            out[block] = rng.permutation(out[block])
-    return out
-
-
-def _clade_permutation_indices(
-    n_items: int,
-    blocks: list[np.ndarray],
-    rng: np.random.Generator,
-) -> np.ndarray:
-    perm_idx = np.arange(int(n_items), dtype=int)
-    for block in blocks:
-        block = np.asarray(block, dtype=int)
-        if block.size > 1:
-            perm_idx[block] = rng.permutation(perm_idx[block])
-    return perm_idx
-
-
-def _resolve_solver_null_scheme(scheme: str, phenotype: np.ndarray) -> str:
-    scheme = str(scheme).strip().lower()
-    if scheme == "phylo_matched":
-        return "liability" if is_binary_trait(phenotype) else "rank_match"
-    return scheme
-
-
-def _resolve_solver_null_binning(binning: str, resolved_scheme: str) -> str:
-    binning = str(binning).strip().lower()
-    if binning != "auto":
-        return binning
-    if resolved_scheme == "fixed_trait_clade":
-        return "hybrid"
-    if resolved_scheme in {"liability", "rank_match"}:
-        return "matched"
-    return "global"
-
-
-def _is_response_null_scheme(resolved_scheme: str) -> bool:
-    return resolved_scheme == "fixed_trait_clade"
-
-
-def _generate_solver_null_batch(
-    *,
-    prep: dict,
-    resolved_scheme: str,
-    n_null: int,
-    lam_hat: float,
-    clade_blocks: list[np.ndarray] | None,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    phenotype = np.asarray(prep["phenotype"], float)
-    if n_null <= 0:
-        return np.empty((0, phenotype.size), dtype=float)
-    if resolved_scheme == "iid":
-        return np.vstack([rng.permutation(phenotype) for _ in range(n_null)]).astype(
-            float
-        )
-    if resolved_scheme == "clade":
-        if clade_blocks is None:
-            raise ValueError(
-                "--species-tree is required for --solver-null-scheme clade"
-            )
-        return np.vstack(
-            [
-                _permute_within_blocks(phenotype, clade_blocks, rng)
-                for _ in range(n_null)
-            ]
-        ).astype(float)
-    if resolved_scheme == "liability":
-        return simulate_liability_threshold_nulls(
-            phenotype,
-            np.asarray(prep["phylo_cov"], float),
-            lam_hat,
-            n_null,
-            rng,
-        )
-    if resolved_scheme == "rank_match":
-        return simulate_rank_matched_nulls(
-            phenotype,
-            np.asarray(prep["phylo_cov"], float),
-            lam_hat,
-            n_null,
-            rng,
-        )
-    raise ValueError(f"Unsupported solver null scheme: {resolved_scheme}")
-
-
-def _generate_solver_response_permutation_indices(
-    *,
-    n_species: int,
-    resolved_scheme: str,
-    n_null: int,
-    clade_blocks: list[np.ndarray] | None,
-    rng: np.random.Generator,
-) -> np.ndarray | None:
-    if not _is_response_null_scheme(resolved_scheme):
-        return None
-    if n_null <= 0:
-        return np.empty((0, int(n_species)), dtype=int)
-    if resolved_scheme == "fixed_trait_clade":
-        if clade_blocks is None:
-            raise ValueError(
-                "--species-tree is required for --solver-null-scheme fixed_trait_clade"
-            )
-        return np.vstack(
-            [
-                _clade_permutation_indices(n_species, clade_blocks, rng)
-                for _ in range(n_null)
-            ]
-        ).astype(int)
-    raise ValueError(f"Unsupported solver response null scheme: {resolved_scheme}")
 
 
 def _stream_feature_solver_metadata(
