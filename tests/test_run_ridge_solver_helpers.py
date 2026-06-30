@@ -44,10 +44,18 @@ from orthoglmm.matrix_store import MatrixStore, build_matrix_cache
 from orthoglmm.solver_io import (
     AsyncProgressLogger as PackageAsyncProgressLogger,
     StreamingResultWriter as PackageStreamingResultWriter,
+    find_resume_checkpoint as package_find_resume_checkpoint,
+    load_resume_rows as package_load_resume_rows,
+    resolve_checkpoint_path as package_resolve_checkpoint_path,
     write_checkpoint as package_write_checkpoint,
     write_solver_outputs as package_write_solver_outputs,
 )
 from orthoglmm.solver_cli import build_parser as package_build_parser
+from orthoglmm.solver_config import (
+    build_solver_meta as package_build_solver_meta,
+    solver_input_paths as package_solver_input_paths,
+    tree_paths_from_args as package_tree_paths_from_args,
+)
 from orthoglmm.solver_output import solver_result_row
 
 
@@ -106,6 +114,9 @@ def test_pc_fallback_requires_pcs_and_low_neff():
 
 
 def test_checkpoint_path_resolution_and_legacy_resume(tmp_path: Path, capsys):
+    assert _resolve_checkpoint_path is package_resolve_checkpoint_path
+    assert _find_resume_checkpoint is package_find_resume_checkpoint
+
     args = Namespace(out_csv=str(tmp_path / "stats.csv"), checkpoint_path=None)
     preferred = _resolve_checkpoint_path(args)
     assert preferred == tmp_path / "checkpoints" / "stats.checkpoint.csv"
@@ -170,6 +181,8 @@ def test_async_progress_logger_reports_full_queue_without_starting_thread():
 
 
 def test_resume_rows_and_checkpoint_due_helpers(tmp_path: Path, capsys):
+    assert _load_resume_rows is package_load_resume_rows
+
     args = Namespace(
         out_csv=str(tmp_path / "stats.csv"),
         checkpoint_path=None,
@@ -257,6 +270,8 @@ def test_slice_family_chunk_handles_full_and_empty_chunks():
 
 
 def test_tree_paths_from_args_reads_list_and_glob(tmp_path: Path):
+    assert tree_paths_from_args is package_tree_paths_from_args
+
     first = tmp_path / "OG1_tree.txt"
     second = tmp_path / "OG2_tree.txt"
     first.write_text("(A,B);\n", encoding="utf-8")
@@ -305,6 +320,9 @@ def test_write_solver_outputs_respects_format_and_creates_parent(tmp_path: Path)
 
 
 def test_build_solver_meta_and_input_paths():
+    assert build_solver_meta is package_build_solver_meta
+    assert solver_input_paths is package_solver_input_paths
+
     args = Namespace(
         prep_npz="prep.npz",
         count_matrix="counts.tsv",

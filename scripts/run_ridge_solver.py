@@ -7,7 +7,6 @@ Output: genome-wide stats CSV with raw z/beta/SE per test_mode (presence, copynu
 from __future__ import annotations
 
 import argparse
-import glob
 from pathlib import Path
 import json
 import sys
@@ -36,11 +35,20 @@ from orthoglmm.orthofinder_features import load_orthofinder_features
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
 from orthoglmm.solver_cli import build_parser
+from orthoglmm.solver_config import (
+    build_solver_meta,
+    is_screen_backend as _is_screen_backend,
+    solver_input_paths,
+    tree_paths_from_args,
+)
 from orthoglmm.solver_robust import solve_glmm_robust
 from orthoglmm.solver_screen import solve_reverse_score, solve_reverse_score_batch
 from orthoglmm.solver_io import (
     AsyncProgressLogger,
     StreamingResultWriter,
+    find_resume_checkpoint as _find_resume_checkpoint,
+    load_resume_rows as _load_resume_rows,
+    resolve_checkpoint_path as _resolve_checkpoint_path,
     write_checkpoint,
     write_solver_outputs,
 )
@@ -86,76 +94,6 @@ def slice_family_chunk(
     return family_ids[start:end], counts[start:end], start, end
 
 
-def tree_paths_from_args(args: argparse.Namespace) -> list[Path]:
-    """Resolve gene tree paths from --gene-tree-list or --gene-tree-glob."""
-
-    if args.gene_tree_list:
-        with open(args.gene_tree_list, "r", encoding="utf-8") as fh:
-            entries = [line.strip() for line in fh if line.strip()]
-        tree_paths = [Path(entry) for entry in entries]
-    else:
-        tree_paths = sorted([Path(p) for p in glob.glob(args.gene_tree_glob)])
-    if not tree_paths:
-        raise ValueError(
-            "No gene tree files found. Check --gene-tree-glob/--gene-tree-list inputs."
-        )
-    return tree_paths
-
-
-def build_solver_meta(
-    tree_paths: list[Path], n_families: int, args: argparse.Namespace, rho: float
-) -> dict:
-    meta = {
-        "gene_trees": len(tree_paths),
-        "families_matrix": int(n_families),
-        "ridge_lambda": args.ridge_lambda,
-        "neff_threshold": args.neff_threshold,
-        "rho_blend": rho,
-        "auto_rho": args.auto_rho,
-    }
-    if hasattr(args, "solver_backend"):
-        meta["solver_backend"] = getattr(args, "solver_backend", "auto")
-        meta["max_pql_dim"] = int(getattr(args, "max_pql_dim", 512))
-        meta["pql_iterations"] = int(getattr(args, "pql_iterations", 3))
-        meta["solver_maxiter"] = int(getattr(args, "solver_maxiter", 1000))
-        meta["firth_policy"] = str(getattr(args, "firth_policy", "always"))
-        meta["firth_max_iter"] = int(getattr(args, "firth_max_iter", 25))
-        meta["firth_tol"] = float(getattr(args, "firth_tol", 1e-5))
-        if _is_screen_backend(getattr(args, "solver_backend", "auto")):
-            meta["screen_batch_size"] = int(getattr(args, "screen_batch_size", 200))
-    if getattr(args, "_feature_matrix_load_mode", None):
-        meta["feature_matrix_load_mode"] = args._feature_matrix_load_mode
-        meta["feature_matrix_read_chunksize"] = int(
-            getattr(args, "feature_matrix_read_chunksize", 20000)
-        )
-    if getattr(args, "_matrix_store_mode", None):
-        meta["matrix_store_mode"] = args._matrix_store_mode
-        meta["matrix_read_batch_size"] = int(
-            getattr(args, "matrix_read_batch_size", 20000)
-        )
-        if getattr(args, "matrix_cache", None):
-            meta["matrix_cache"] = args.matrix_cache
-        meta["matrix_cache_layout"] = getattr(args, "matrix_cache_layout", "dense")
-    return meta
-
-
-def solver_input_paths(args: argparse.Namespace) -> list[str | Path]:
-    input_paths: list[str | Path] = [args.prep_npz]
-    if args.count_matrix:
-        input_paths.append(args.count_matrix)
-    elif getattr(args, "feature_matrix", None):
-        input_paths.append(args.feature_matrix)
-        if getattr(args, "feature_metadata", None):
-            input_paths.append(args.feature_metadata)
-    elif getattr(args, "orthofinder_results", None):
-        input_paths.append(args.orthofinder_results)
-    elif args.gene_tree_list:
-        input_paths.append(args.gene_tree_list)
-    else:
-        input_paths.append(args.gene_tree_glob)
-    return input_paths
-
-
 def _solver_covariates_and_weights(
     prep: dict, use_pc: bool, solver_backend: str = "auto"
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -175,10 +113,6 @@ def _solver_covariates_and_weights(
         extra_covs = np.column_stack([base_covs, pcs])
     weights_used = None if use_pc else prep.get("bridge_weights")
     return extra_covs, weights_used
-
-
-def _is_screen_backend(solver_backend: str) -> bool:
-    return str(solver_backend) in {"reverse_score", "pc_score"}
 
 
 _EXACT_RESPONSE_RESULT_CACHE: dict[tuple[object, ...], tuple[dict, dict]] = {}
@@ -611,27 +545,6 @@ def run_on_tree(
             print(f"Skipping {tree_path.name}: {e}", file=sys.stderr)
             return []  # Return empty list - this orthogroup will be skipped
         raise
-
-
-def _load_resume_rows(
-    args: argparse.Namespace, checkpoint_path: Path | None
-) -> tuple[list[dict], set[str], int]:
-    """Load checkpoint rows and completed OG ids for resume mode."""
-
-    if not args.resume or checkpoint_path is None:
-        return [], set(), 0
-
-    resume_path = _find_resume_checkpoint(args, checkpoint_path)
-    if resume_path is None:
-        return [], set(), 0
-
-    resume_df = pd.read_csv(resume_path)
-    rows = resume_df.to_dict("records")
-    done_ogs = set(resume_df["orthogroup_id"].astype(str).unique())
-    print(
-        f"[solver] Resume: loaded {len(rows)} rows ({len(done_ogs)} OGs) from {resume_path}"
-    )
-    return rows, done_ogs, len(rows)
 
 
 def _maybe_write_checkpoint(
@@ -1684,30 +1597,6 @@ def main(args: argparse.Namespace) -> None:
     out_csv = Path(args.out_csv)
     target_desc = ", ".join(written) if written else str(out_csv)
     print(f"Wrote {target_desc} ({n_output_rows} rows)")
-
-
-def _resolve_checkpoint_path(args: argparse.Namespace) -> Path:
-    if getattr(args, "checkpoint_path", None):
-        return Path(args.checkpoint_path)
-    out_csv = Path(args.out_csv)
-    return out_csv.parent / "checkpoints" / f"{out_csv.stem}.checkpoint.csv"
-
-
-def _legacy_checkpoint_path(args: argparse.Namespace) -> Path:
-    return Path(args.out_csv).with_suffix(".checkpoint.csv")
-
-
-def _find_resume_checkpoint(args: argparse.Namespace, preferred: Path) -> Path | None:
-    if preferred.exists():
-        return preferred
-    legacy = _legacy_checkpoint_path(args)
-    if legacy.exists():
-        print(
-            f"WARNING: using legacy sibling checkpoint {legacy}; future checkpoints will be written to {preferred}",
-            file=sys.stderr,
-        )
-        return legacy
-    return None
 
 
 if __name__ == "__main__":

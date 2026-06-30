@@ -5,9 +5,53 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 import queue
+import sys
 import threading
 
 import pandas as pd
+
+
+def resolve_checkpoint_path(args) -> Path:
+    if getattr(args, "checkpoint_path", None):
+        return Path(args.checkpoint_path)
+    out_csv = Path(args.out_csv)
+    return out_csv.parent / "checkpoints" / f"{out_csv.stem}.checkpoint.csv"
+
+
+def legacy_checkpoint_path(args) -> Path:
+    return Path(args.out_csv).with_suffix(".checkpoint.csv")
+
+
+def find_resume_checkpoint(args, preferred: Path) -> Path | None:
+    if preferred.exists():
+        return preferred
+    legacy = legacy_checkpoint_path(args)
+    if legacy.exists():
+        print(
+            f"WARNING: using legacy sibling checkpoint {legacy}; future checkpoints will be written to {preferred}",
+            file=sys.stderr,
+        )
+        return legacy
+    return None
+
+
+def load_resume_rows(args, checkpoint_path: Path | None) -> tuple[list[dict], set[str], int]:
+    """Load checkpoint rows and completed OG ids for resume mode."""
+
+    if not args.resume or checkpoint_path is None:
+        return [], set(), 0
+
+    resume_path = find_resume_checkpoint(args, checkpoint_path)
+    if resume_path is None:
+        return [], set(), 0
+
+    resume_df = pd.read_csv(resume_path)
+    rows = resume_df.to_dict("records")
+    done_ogs = set(resume_df["orthogroup_id"].astype(str).unique())
+    print(
+        f"[solver] Resume: loaded {len(rows)} rows ({len(done_ogs)} OGs) from {resume_path}"
+    )
+    return rows, done_ogs, len(rows)
 
 
 def write_checkpoint(rows: list[dict], checkpoint_path: Path) -> None:
