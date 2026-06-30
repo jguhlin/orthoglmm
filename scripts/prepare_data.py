@@ -19,8 +19,8 @@ from orthoglmm.provenance import write_provenance
 from orthoglmm.solver_utils import calculate_neff_from_cov
 
 
-def main(args: argparse.Namespace) -> None:
-    prep = prepare_trait_inputs(
+def _prepare_inputs(args: argparse.Namespace) -> dict:
+    return prepare_trait_inputs(
         args.species_list,
         args.cov_matrix,
         args.phenotype_file,
@@ -33,32 +33,47 @@ def main(args: argparse.Namespace) -> None:
         bridge_mode="off" if args.large_n_mode else args.bridge_mode,
     )
 
+
+def _lambda_and_neff(prep: dict, large_n_mode: bool):
+    if large_n_mode:
+        return float("nan"), {"status": "skipped_large_n"}, float("nan")
+    lam_hat, lam_res = estimate_pagels_lambda(prep["phenotype"], prep["phylo_cov"])
+    return lam_hat, lam_res, calculate_neff_from_cov(prep["phylo_cov"])
+
+
+def _dense_pc_covariates(phylo_cov: np.ndarray, pc_k: int) -> np.ndarray:
+    w, v = np.linalg.eigh(phylo_cov)
+    order = np.argsort(w)[::-1]
+    return v[:, order[:pc_k]]
+
+
+def _large_n_pc_covariates(phylo_cov: np.ndarray, pc_k: int) -> np.ndarray:
+    from scipy.sparse.linalg import eigsh
+
+    k = min(int(pc_k), max(1, phylo_cov.shape[0] - 2))
+    _w, v = eigsh(phylo_cov, k=k, which="LA")
+    return v
+
+
+def _pc_covariates(prep: dict, args: argparse.Namespace) -> np.ndarray | None:
+    if args.pc_k <= 0:
+        return None
     if args.large_n_mode:
-        lam_hat, lam_res = float("nan"), {"status": "skipped_large_n"}
-        n_eff = float("nan")
-    else:
-        lam_hat, lam_res = estimate_pagels_lambda(prep["phenotype"], prep["phylo_cov"])
-        n_eff = calculate_neff_from_cov(prep["phylo_cov"])
+        return _large_n_pc_covariates(prep["phylo_cov"], args.pc_k)
+    return _dense_pc_covariates(prep["phylo_cov"], args.pc_k)
 
-    # PC covariates for low n_eff cases
-    pc_cov = None
-    if args.pc_k > 0:
-        try:
-            if args.large_n_mode:
-                from scipy.sparse.linalg import eigsh
 
-                k = min(int(args.pc_k), max(1, prep["phylo_cov"].shape[0] - 2))
-                _w, v = eigsh(prep["phylo_cov"], k=k, which="LA")
-                pc_cov = v
-            else:
-                w, v = np.linalg.eigh(prep["phylo_cov"])
-                order = np.argsort(w)[::-1]
-                pcs = v[:, order[: args.pc_k]]
-                pc_cov = pcs
-        except Exception:
-            pc_cov = None
+def _optional_pc_covariates(prep: dict, args: argparse.Namespace) -> np.ndarray | None:
+    try:
+        return _pc_covariates(prep, args)
+    except Exception:
+        return None
 
-    out_npz = Path(args.out_prefix + ".npz")
+
+def _write_prep_bundle(
+    prep: dict, out_prefix: str, pc_cov: np.ndarray | None, n_eff: float
+) -> Path:
+    out_npz = Path(out_prefix + ".npz")
     np.savez(
         out_npz,
         species_list=np.array(prep["species_list"], dtype=str),
@@ -76,8 +91,11 @@ def main(args: argparse.Namespace) -> None:
         ),
         n_eff=np.array([n_eff], dtype=float),
     )
+    return out_npz
 
-    meta = {
+
+def _prepare_meta(args: argparse.Namespace, prep: dict, lam_hat: float, lam_res, n_eff):
+    return {
         "phenotype_column": args.phenotype_column,
         "covariate_columns": prep["covariate_names"],
         "busco_column": args.busco_column,
@@ -87,8 +105,17 @@ def main(args: argparse.Namespace) -> None:
         "n_eff": n_eff,
         "pc_k": args.pc_k,
     }
-    out_meta = Path(args.out_prefix + "_meta.json")
+
+
+def _write_meta(out_prefix: str, meta: dict) -> Path:
+    out_meta = Path(out_prefix + "_meta.json")
     out_meta.write_text(json.dumps(meta, indent=2))
+    return out_meta
+
+
+def _write_prepare_provenance(
+    args: argparse.Namespace, out_npz: Path, out_meta: Path, meta: dict
+) -> None:
     out_prov = Path(args.out_prefix + "_provenance.json")
     write_provenance(
         out_prov,
@@ -98,6 +125,16 @@ def main(args: argparse.Namespace) -> None:
         outputs=[out_npz, out_meta],
         extra={"stage": "prepare_data", "meta": meta},
     )
+
+
+def main(args: argparse.Namespace) -> None:
+    prep = _prepare_inputs(args)
+    lam_hat, lam_res, n_eff = _lambda_and_neff(prep, args.large_n_mode)
+    pc_cov = _optional_pc_covariates(prep, args)
+    out_npz = _write_prep_bundle(prep, args.out_prefix, pc_cov, n_eff)
+    meta = _prepare_meta(args, prep, lam_hat, lam_res, n_eff)
+    out_meta = _write_meta(args.out_prefix, meta)
+    _write_prepare_provenance(args, out_npz, out_meta, meta)
     print(f"Wrote {out_npz} and {out_meta}")
 
 
