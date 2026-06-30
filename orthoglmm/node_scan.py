@@ -11,7 +11,6 @@ from orthoglmm.node_scan_data import (
     load_gene_tree_scan_data as _load_gene_tree_scan_data,
     load_prep_npz,
 )
-from orthoglmm import node_scan_engine as _node_scan_engine
 from orthoglmm.node_scan_fit import (
     fit_node_membership,
     scan_candidate_matrix as _scan_candidate_matrix,
@@ -22,7 +21,7 @@ from orthoglmm.node_scan_nulls import (
     permute_candidate_matrix as _permute_candidate_matrix,
     stable_seed as _stable_seed,
 )
-from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
+from orthoglmm.node_scan_types import NodeCandidate, NodeScanConfig
 from orthoglmm.node_scan_run_api import (
     _expand_input_paths,
     _shard_perm_indices,
@@ -30,6 +29,11 @@ from orthoglmm.node_scan_run_api import (
     run_node_scan_apply_shards,
     run_node_scan_fit_shard,
     run_node_scan_null_shard,
+)
+from orthoglmm.node_scan_scan_api import (
+    _run_stepwise_scan,
+    scan_gene_tree,
+    scan_gene_tree_nulls_only,
 )
 from orthoglmm.node_scan_results import (
     best_row_by_abs_z as _best_row_by_abs_z,
@@ -112,68 +116,4 @@ def _derive_clade_blocks_uncached(
 
     return derive_clade_blocks(
         species_tree_file, species_list, target_blocks=target_blocks
-    )
-
-
-def scan_gene_tree_nulls_only(
-    tree_path: str | Path,
-    prep: dict,
-    species_tree: str | Path,
-    config: NodeScanConfig,
-    *,
-    null_perm_indices: Sequence[int] | None = None,
-) -> list[dict]:
-    """Generate primary max-stat null rows without refitting observed nodes."""
-
-    return _node_scan_engine.scan_gene_tree_nulls_only(
-        tree_path,
-        prep,
-        species_tree,
-        config,
-        derive_blocks_fn=_derive_clade_blocks_cached,
-        null_max_stats_fn=_null_max_stats,
-        stable_seed_fn=_stable_seed,
-        null_perm_indices=null_perm_indices,
-    )
-
-
-def _run_stepwise_scan(
-    *,
-    data: GeneTreeScanData,
-    best_row: dict,
-    blocks: list[Sequence[int]],
-    config: NodeScanConfig,
-) -> list[dict]:
-    return _node_scan_engine._run_stepwise_scan(
-        data=data,
-        best_row=best_row,
-        blocks=blocks,
-        config=config,
-        null_max_stats_fn=_null_max_stats,
-        stable_seed_fn=_stable_seed,
-    )
-
-
-def scan_gene_tree(
-    tree_path: str | Path,
-    prep: dict,
-    species_tree: str | Path,
-    config: NodeScanConfig,
-    *,
-    null_perm_indices: Sequence[int] | None = None,
-    include_null_rows: bool = False,
-) -> (
-    tuple[dict, list[dict], list[dict]]
-    | tuple[dict, list[dict], list[dict], list[dict]]
-):
-    return _node_scan_engine.scan_gene_tree(
-        tree_path,
-        prep,
-        species_tree,
-        config,
-        derive_blocks_fn=_derive_clade_blocks_cached,
-        null_max_stats_fn=_null_max_stats,
-        stable_seed_fn=_stable_seed,
-        null_perm_indices=null_perm_indices,
-        include_null_rows=include_null_rows,
     )
