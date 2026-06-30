@@ -80,6 +80,10 @@ def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
     except Exception as e:
         # Fallback: save the data as CSV for plotting elsewhere
         outcsv = outfile.with_suffix(".csv")
+        warnings.warn(
+            f"Could not save QQ plot image {outfile}; wrote fallback CSV {outcsv}: {e}",
+            RuntimeWarning,
+        )
         df = pd.DataFrame({"expected_neglog10p": x, "observed_neglog10p": y})
         df.to_csv(outcsv, index=False)
 
@@ -209,14 +213,22 @@ def _load_null_z_scores(null_dir: str | Path) -> list[float]:
     for jf in ndir.glob("NULL_*.json"):
         try:
             obj = json.loads(jf.read_text())
-        except Exception:
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping unreadable null JSON {jf}: {exc}",
+                RuntimeWarning,
+            )
             continue
         pres = obj.get("gene_presence_enrichment", {})
         z = pres.get("stat_z_beta")
         if z is not None:
             try:
                 z_null.append(float(z))
-            except Exception:
+            except Exception as exc:
+                warnings.warn(
+                    f"Skipping non-numeric null z-score in {jf}: {z!r} ({exc})",
+                    RuntimeWarning,
+                )
                 continue
     return z_null
 

@@ -132,20 +132,24 @@ def test_node_and_null_suite_branches_write_expected_outputs(tmp_path):
     calibrator.write_text(json.dumps({"presence": {"z": [0.0, 1.0], "p": [0.8, 0.2]}}))
 
     out = tmp_path / "qq"
-    qp.main(
-        [
-            "--summary_csv",
-            str(summary),
-            "--nodes_csv",
-            str(nodes),
-            "--null-dir",
-            str(null_dir),
-            "--null-calibrator",
-            str(calibrator),
-            "--outdir",
-            str(out),
-        ]
-    )
+    with pytest.warns(RuntimeWarning) as seen:
+        qp.main(
+            [
+                "--summary_csv",
+                str(summary),
+                "--nodes_csv",
+                str(nodes),
+                "--null-dir",
+                str(null_dir),
+                "--null-calibrator",
+                str(calibrator),
+                "--outdir",
+                str(out),
+            ]
+        )
+    warning_text = "\n".join(str(w.message) for w in seen)
+    assert "Skipping unreadable null JSON" in warning_text
+    assert "Skipping non-numeric null z-score" in warning_text
 
     expected = {
         "qq_presence_bayes.png",
@@ -173,14 +177,25 @@ def test_null_helpers_and_calibrator_warning_path(tmp_path):
         json.dumps({"gene_presence_enrichment": {"stat_z_beta": None}})
     )
     assert qp._load_null_z_scores(null_dir) == [1.5]
+    (null_dir / "NULL_bad.json").write_text("{not json")
+    (null_dir / "NULL_bad_z.json").write_text(
+        json.dumps({"gene_presence_enrichment": {"stat_z_beta": "bad"}})
+    )
+    with pytest.warns(RuntimeWarning) as seen:
+        assert qp._load_null_z_scores(null_dir) == [1.5]
+    warning_text = "\n".join(str(w.message) for w in seen)
+    assert "Skipping unreadable null JSON" in warning_text
+    assert "Skipping non-numeric null z-score" in warning_text
     assert np.isnan(qp._eval_stepwise_iso(1.0, [], []))
     assert qp._eval_stepwise_iso(0.5, [0.0, 1.5], [0.9, 0.1]) == 0.9
     assert qp._eval_stepwise_iso(2.0, [0.0, 1.5], [0.9, 0.1]) == 0.1
 
     bad_calibrator = tmp_path / "bad_calibrator.json"
     bad_calibrator.write_text("{not json")
-    with pytest.warns(RuntimeWarning, match="Could not generate calibrated null QQ"):
+    with pytest.warns(RuntimeWarning) as seen:
         qp._plot_null_suite(str(null_dir), str(bad_calibrator), tmp_path / "out")
+    warning_text = "\n".join(str(w.message) for w in seen)
+    assert "Could not generate calibrated null QQ" in warning_text
 
 
 def test_save_plot_falls_back_to_csv_when_matplotlib_fails(tmp_path, monkeypatch):
@@ -193,12 +208,13 @@ def test_save_plot_falls_back_to_csv_when_matplotlib_fails(tmp_path, monkeypatch
 
     monkeypatch.setattr(builtins, "__import__", fail_matplotlib_pyplot)
 
-    qp._save_plot(
-        np.array([0.5, 1.0]),
-        np.array([0.6, 1.2]),
-        "fallback",
-        tmp_path / "qq_fallback.png",
-    )
+    with pytest.warns(RuntimeWarning, match="wrote fallback CSV"):
+        qp._save_plot(
+            np.array([0.5, 1.0]),
+            np.array([0.6, 1.2]),
+            "fallback",
+            tmp_path / "qq_fallback.png",
+        )
 
     fallback = tmp_path / "qq_fallback.csv"
     assert fallback.exists()
