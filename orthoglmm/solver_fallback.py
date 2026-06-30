@@ -160,6 +160,99 @@ def _finite_fallback_inputs(
     )
 
 
+def _fallback_feature_matrix(
+    x_arr: np.ndarray, cov_np: Optional[np.ndarray]
+) -> np.ndarray:
+    feature_cols = [x_arr.reshape(-1, 1)]
+    if cov_np is not None:
+        feature_cols.append(cov_np)
+    return np.hstack(feature_cols)
+
+
+def _ridge_design(X_feat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    X_design = np.column_stack([np.ones(X_feat.shape[0]), X_feat])
+    focal_and_covariate_penalty = np.ones(X_feat.shape[1], dtype=float)
+    return X_design, np.concatenate([[0.0], focal_and_covariate_penalty])
+
+
+def _weighted_ridge_hessian(
+    X_design: np.ndarray,
+    weights: np.ndarray,
+    penalty_mask: np.ndarray,
+    ridge_lambda: float,
+) -> np.ndarray:
+    penalty_diag = ridge_lambda * penalty_mask
+    return X_design.T @ (weights[:, None] * X_design) + np.diag(penalty_diag)
+
+
+def _ridge_se_from_weights(
+    X_feat: np.ndarray,
+    weights: np.ndarray,
+    ridge_lambda: float,
+) -> float:
+    X_design, penalty_mask = _ridge_design(X_feat)
+    H = _weighted_ridge_hessian(X_design, weights, penalty_mask, ridge_lambda)
+    try:
+        cov = np.linalg.inv(H)
+        return float(np.sqrt(cov[1, 1]))
+    except Exception:
+        return float("nan")
+
+
+def _solve_gaussian_ridge(
+    X_feat: np.ndarray,
+    y_arr: np.ndarray,
+    sample_weight: Optional[np.ndarray],
+    ridge_lambda: float,
+) -> tuple[float, float]:
+    X_design, penalty_mask = _ridge_design(X_feat)
+    weights = (
+        np.ones(y_arr.shape[0], dtype=float)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=float)
+    )
+    H = _weighted_ridge_hessian(X_design, weights, penalty_mask, ridge_lambda)
+    coef = np.linalg.solve(H, X_design.T @ (weights * y_arr))
+    resid = y_arr - X_design @ coef
+    dof = max(len(y_arr) - X_design.shape[1], 1)
+    sigma2 = float(np.sum(weights * resid**2) / dof)
+    cov = np.linalg.inv(H)
+    se = float(np.sqrt(max(sigma2 * cov[1, 1], 1e-12)))
+    return float(coef[1]), se
+
+
+def _wald_z_and_p(beta: float, se: float) -> tuple[float, float]:
+    if np.isfinite(se) and se > 0:
+        z = beta / se
+        return z, float(2.0 * jstats.norm.sf(abs(z)))
+    return float("nan"), float("nan")
+
+
+def _successful_fallback_result(
+    beta: float,
+    se: float,
+    n_iter: int,
+    input_diag: dict,
+) -> dict:
+    z, p = _wald_z_and_p(beta, se)
+    return {
+        "beta": beta,
+        "se_beta": se,
+        "z_beta": z,
+        "wald_p": p,
+        "p_value": p,
+        "sigma_phylo": 0.0,
+        "converged": True,
+        "success": True,
+        "max_grad": 0.0,
+        "n_iter": int(n_iter),
+        "fun": 0.0,
+        "hessian_ok": True,
+        "method": "fallback_ridge",
+        **input_diag,
+    }
+
+
 def solve_ridge_fallback(
     x_pheno: np.ndarray,
     y: np.ndarray,
@@ -188,11 +281,7 @@ def solve_ridge_fallback(
             n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
         )
 
-    x_vec = x_arr.reshape(-1, 1)
-    feature_cols = [x_vec]
-    if cov_np is not None:
-        feature_cols.append(cov_np)
-    X_feat = np.hstack(feature_cols)
+    X_feat = _fallback_feature_matrix(x_arr, cov_np)
 
     if family == "bernoulli":
         if LogisticRegression is None:
@@ -215,14 +304,7 @@ def solve_ridge_fallback(
         work_w = probs * (1 - probs) + 1e-8
         if sw is not None:
             work_w = work_w * sw
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
-        try:
-            cov = np.linalg.inv(H)
-            se = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se = float("nan")
+        se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
         n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
     elif family == "poisson":
         if PoissonRegressor is None:
@@ -234,60 +316,15 @@ def solve_ridge_fallback(
         work_w = mu + 1e-8
         if sw is not None:
             work_w = work_w * sw
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        H = X_design.T @ (work_w[:, None] * X_design) + np.diag(penalty_diag)
-        try:
-            cov = np.linalg.inv(H)
-            se = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se = float("nan")
+        se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
         n_iter = int(getattr(model, "n_iter_", 0))
     elif family == "gaussian":
-        X_design = np.column_stack([np.ones(x_arr.shape[0]), X_feat])
-        weights = (
-            np.ones(x_arr.shape[0], dtype=float)
-            if sw is None
-            else np.asarray(sw, dtype=float)
-        )
-        penalty_diag = np.concatenate([[0.0], np.full(X_feat.shape[1], ridge_lambda)])
-        W = weights[:, None]
-        H = X_design.T @ (W * X_design) + np.diag(penalty_diag)
-        b = X_design.T @ (weights * y_arr)
-        coef = np.linalg.solve(H, b)
-        beta = float(coef[1])
-        resid = y_arr - X_design @ coef
-        dof = max(len(y_arr) - X_design.shape[1], 1)
-        sigma2 = float(np.sum(weights * resid**2) / dof)
-        cov = np.linalg.inv(H)
-        se = float(np.sqrt(max(sigma2 * cov[1, 1], 1e-12)))
+        beta, se = _solve_gaussian_ridge(X_feat, y_arr, sw, ridge_lambda)
         n_iter = 0
     else:
         return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
 
-    if np.isfinite(se) and se > 0:
-        z = beta / se
-        p = float(2.0 * jstats.norm.sf(abs(z)))
-    else:
-        z = float("nan")
-        p = float("nan")
-
-    return {
-        "beta": beta,
-        "se_beta": se,
-        "z_beta": z,
-        "wald_p": p,
-        "p_value": p,
-        "sigma_phylo": 0.0,
-        "converged": True,
-        "success": True,
-        "max_grad": 0.0,
-        "n_iter": int(n_iter),
-        "fun": 0.0,
-        "hessian_ok": True,
-        "method": "fallback_ridge",
-        **input_diag,
-    }
+    return _successful_fallback_result(beta, se, n_iter, input_diag)
 
 
 def _ridge_logistic_beta_se(

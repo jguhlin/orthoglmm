@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import math
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from orthoglmm.solver_fallback import (
     _finite_fallback_inputs,
+    _ridge_se_from_weights,
     _ridge_logistic_beta_se,
+    _wald_z_and_p,
     _warm_start,
     solve_ridge_fallback,
 )
@@ -56,6 +60,34 @@ def test_solve_ridge_fallback_gaussian_matches_penalized_normal_equations():
     assert out["beta"] == pytest.approx(float(coef[1]), abs=1e-12)
     assert out["method"] == "fallback_ridge"
     assert out["success"] is True
+
+
+def test_ridge_se_from_weights_matches_explicit_penalized_inverse():
+    x_feat = np.array([[0.0, 1.0], [1.0, -1.0], [2.0, 0.5], [3.0, 1.5]])
+    weights = np.array([0.5, 1.0, 1.5, 2.0])
+    ridge = 0.25
+
+    se = _ridge_se_from_weights(x_feat, weights, ridge)
+
+    X = np.column_stack([np.ones(x_feat.shape[0]), x_feat])
+    penalty = np.diag([0.0, ridge, ridge])
+    cov = np.linalg.inv(X.T @ (weights[:, None] * X) + penalty)
+    expected = np.sqrt(cov[1, 1])
+    assert se == pytest.approx(expected, rel=0, abs=1e-12)
+
+
+def test_wald_z_and_p_matches_normal_tail_formula():
+    z, p = _wald_z_and_p(beta=1.5, se=0.5)
+
+    assert z == 3.0
+    assert p == pytest.approx(math.erfc(abs(z) / math.sqrt(2.0)))
+
+
+def test_wald_z_and_p_reports_nan_for_invalid_standard_error():
+    z, p = _wald_z_and_p(beta=1.5, se=0.0)
+
+    assert np.isnan(z)
+    assert np.isnan(p)
 
 
 def test_ridge_logistic_beta_se_returns_positive_standard_error():
