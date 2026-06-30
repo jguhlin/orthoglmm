@@ -432,6 +432,160 @@ def _fit_pql_path(
     )
 
 
+def _invalid_input_result_or_none(robust: RobustInputs, requested_family: Family):
+    if robust.y.size < 3:
+        return _failed_solver_result(
+            "fewer than three finite observations after filtering",
+            family_fit=requested_family,
+            **robust.input_diag,
+        )
+    if (
+        robust.family_used == "bernoulli"
+        and np.unique(robust.y[np.isfinite(robust.y)]).size < 2
+    ):
+        return _failed_solver_result(
+            "bernoulli response has fewer than two classes after filtering",
+            family_fit=robust.family_used,
+            **robust.input_diag,
+        )
+    return None
+
+
+def _backend_guard_result_or_none(
+    *,
+    robust: RobustInputs,
+    solver_backend: str,
+    ridge_lambda: float,
+    rho_blend: float,
+    pql_dim_est: int,
+    max_pql_dim: int,
+) -> dict | None:
+    if solver_backend == "ridge":
+        return _ridge_path_result(
+            robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=float("nan"),
+            method="fallback_ridge_backend",
+            note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="backend_ridge",
+            extra_fields={
+                "pql_dim": pql_dim_est,
+                "max_pql_dim": max_pql_dim,
+            },
+        )
+
+    use_pc_guard = (
+        solver_backend == "pc_ridge"
+        or solver_backend == "auto"
+        and max_pql_dim > 0
+        and pql_dim_est > max_pql_dim
+    )
+    if not use_pc_guard:
+        return None
+
+    condition = (
+        "backend_pc_ridge" if solver_backend == "pc_ridge" else "large_n_pc_ridge"
+    )
+    return _ridge_path_result(
+        robust,
+        ridge_lambda=ridge_lambda,
+        n_eff=float("nan"),
+        method="fallback_pc_ridge_large_n",
+        note=(
+            f"PQL parameter dimension {pql_dim_est} exceeds "
+            f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
+            "backend."
+        ),
+        rho_blend=rho_blend,
+        solver_method="pc_ridge",
+        solver_condition=condition,
+        extra_fields={
+            "pql_dim": pql_dim_est,
+            "max_pql_dim": max_pql_dim,
+        },
+    )
+
+
+def _validate_exact_pql_dimension(
+    solver_backend: str, pql_dim_est: int, max_pql_dim: int
+) -> None:
+    if solver_backend == "exact_pql" and max_pql_dim > 0 and pql_dim_est > max_pql_dim:
+        raise ValueError(
+            f"solver_backend=exact_pql requires pql_dim={pql_dim_est}, "
+            f"which exceeds max_pql_dim={max_pql_dim}; raise max_pql_dim explicitly "
+            "or use solver_backend=auto/pc_ridge."
+        )
+
+
+def _early_ridge_result_or_none(
+    *,
+    robust: RobustInputs,
+    ridge_lambda: float,
+    n_eff: float,
+    neff_threshold: float,
+    rho_blend: float,
+) -> dict | None:
+    if rho_blend >= 0.85:
+        return _ridge_path_result(
+            robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=float(len(robust.y)),
+            method="fallback_ridge_high_rho",
+            note=(
+                f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
+                "(no random effect)."
+            ),
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="high_rho",
+        )
+
+    if np.isfinite(n_eff) and n_eff < neff_threshold:
+        return _ridge_path_result(
+            robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=n_eff,
+            method="fallback_ridge_low_neff",
+            note=f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="low_neff",
+        )
+    return None
+
+
+def _padded_dimension_guard_result_or_none(
+    *,
+    robust: RobustInputs,
+    ridge_lambda: float,
+    n_eff: float,
+    rho_blend: float,
+    pql_dim: int,
+    max_pql_dim: int,
+) -> dict | None:
+    if max_pql_dim <= 0 or pql_dim <= max_pql_dim:
+        return None
+    return _ridge_path_result(
+        robust,
+        ridge_lambda=ridge_lambda,
+        n_eff=n_eff,
+        method="fallback_ridge_pql_dim_guard",
+        note=(
+            f"PQL parameter dimension {pql_dim} exceeds "
+            f"max_pql_dim={max_pql_dim}; using ridge GLM."
+        ),
+        rho_blend=rho_blend,
+        solver_method="ridge",
+        solver_condition="pql_dim_guard",
+        extra_fields={
+            "pql_dim": pql_dim,
+            "max_pql_dim": int(max_pql_dim),
+        },
+    )
+
+
 def solve_glmm_robust(
     x_pheno: np.ndarray,
     y: np.ndarray,
@@ -468,127 +622,52 @@ def solve_glmm_robust(
         opts=opts,
     )
 
-    if robust.y.size < 3:
-        return _failed_solver_result(
-            "fewer than three finite observations after filtering",
-            family_fit=family,
-            **robust.input_diag,
-        )
-    if (
-        robust.family_used == "bernoulli"
-        and np.unique(robust.y[np.isfinite(robust.y)]).size < 2
-    ):
-        return _failed_solver_result(
-            "bernoulli response has fewer than two classes after filtering",
-            family_fit=robust.family_used,
-            **robust.input_diag,
-        )
+    invalid_result = _invalid_input_result_or_none(robust, family)
+    if invalid_result is not None:
+        return invalid_result
 
     rho_blend = float(max(0.0, min(1.0, rho_blend)))
     pql_dim_est = _pql_dimension(robust.y.shape[0], robust.covariates, pad_to_n)
     max_pql_dim = int(getattr(opts, "max_pql_dim", 0) or 0)
 
-    if solver_backend == "ridge":
-        return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=float("nan"),
-            method="fallback_ridge_backend",
-            note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="backend_ridge",
-            extra_fields={
-                "pql_dim": pql_dim_est,
-                "max_pql_dim": max_pql_dim,
-            },
-        )
-
-    if solver_backend == "pc_ridge" or (
-        solver_backend == "auto" and max_pql_dim > 0 and pql_dim_est > max_pql_dim
-    ):
-        condition = (
-            "backend_pc_ridge" if solver_backend == "pc_ridge" else "large_n_pc_ridge"
-        )
-        return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=float("nan"),
-            method="fallback_pc_ridge_large_n",
-            note=(
-                f"PQL parameter dimension {pql_dim_est} exceeds "
-                f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
-                "backend."
-            ),
-            rho_blend=rho_blend,
-            solver_method="pc_ridge",
-            solver_condition=condition,
-            extra_fields={
-                "pql_dim": pql_dim_est,
-                "max_pql_dim": max_pql_dim,
-            },
-        )
-
-    if solver_backend == "exact_pql" and max_pql_dim > 0 and pql_dim_est > max_pql_dim:
-        raise ValueError(
-            f"solver_backend=exact_pql requires pql_dim={pql_dim_est}, "
-            f"which exceeds max_pql_dim={max_pql_dim}; raise max_pql_dim explicitly "
-            "or use solver_backend=auto/pc_ridge."
-        )
+    backend_guard = _backend_guard_result_or_none(
+        robust=robust,
+        solver_backend=solver_backend,
+        ridge_lambda=ridge_lambda,
+        rho_blend=rho_blend,
+        pql_dim_est=pql_dim_est,
+        max_pql_dim=max_pql_dim,
+    )
+    if backend_guard is not None:
+        return backend_guard
+    _validate_exact_pql_dimension(solver_backend, pql_dim_est, max_pql_dim)
 
     P_blend, n_eff, blend_cache_key = _cached_blended_covariance(
         robust.P_cov, rho_blend, robust.family_used
     )
 
-    if rho_blend >= 0.85:
-        return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=float(len(robust.y)),
-            method="fallback_ridge_high_rho",
-            note=(
-                f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
-                "(no random effect)."
-            ),
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="high_rho",
-        )
-
-    if np.isfinite(n_eff) and n_eff < neff_threshold:
-        return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=n_eff,
-            method="fallback_ridge_low_neff",
-            note=f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="low_neff",
-        )
+    early_ridge = _early_ridge_result_or_none(
+        robust=robust,
+        ridge_lambda=ridge_lambda,
+        n_eff=n_eff,
+        neff_threshold=neff_threshold,
+        rho_blend=rho_blend,
+    )
+    if early_ridge is not None:
+        return early_ridge
 
     padded = _prepare_padded_pql_inputs(robust, P_blend, pad_to_n)
     pql_dim = padded.pql_dim
-    if int(getattr(opts, "max_pql_dim", 0) or 0) > 0 and pql_dim > int(
-        opts.max_pql_dim
-    ):
-        return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=n_eff,
-            method="fallback_ridge_pql_dim_guard",
-            note=(
-                f"PQL parameter dimension {pql_dim} exceeds "
-                f"max_pql_dim={opts.max_pql_dim}; using ridge GLM."
-            ),
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="pql_dim_guard",
-            extra_fields={
-                "pql_dim": pql_dim,
-                "max_pql_dim": int(opts.max_pql_dim),
-            },
-        )
+    padded_guard = _padded_dimension_guard_result_or_none(
+        robust=robust,
+        ridge_lambda=ridge_lambda,
+        n_eff=n_eff,
+        rho_blend=rho_blend,
+        pql_dim=pql_dim,
+        max_pql_dim=int(getattr(opts, "max_pql_dim", 0) or 0),
+    )
+    if padded_guard is not None:
+        return padded_guard
 
     pql_result, failure_reason = _fit_pql_path(
         robust=robust,
