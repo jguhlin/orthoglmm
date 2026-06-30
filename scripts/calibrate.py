@@ -117,6 +117,9 @@ from orthoglmm.calibrate_solver_nulls import (
     resolve_solver_null_binning as _resolve_solver_null_binning,
     resolve_solver_null_scheme as _resolve_solver_null_scheme,
 )
+from orthoglmm.calibrate_solver_state import (
+    build_solver_state as _package_build_solver_state,
+)
 from orthoglmm.calibrate_solver_tasks import (
     collect_solver_null_pools as _package_collect_solver_null_pools,
     iter_solver_null_tasks as _package_iter_solver_null_tasks,
@@ -977,207 +980,16 @@ def _finalize_calibration_results(
 def _solver_state(
     df: pd.DataFrame, prep: dict, args: argparse.Namespace, *, include_nulls: bool
 ) -> dict:
-    species_list = prep.get("species_list")
-    if not species_list:
-        raise ValueError(
-            "prep NPZ must include species_list for solver-permutation calibration"
-        )
-    candidate_ids = set(df["orthogroup_id"].astype(str))
-    feature_matrix, _feature_metadata = _feature_matrix_paths_for_args(args)
-    stream_feature_selection = bool(feature_matrix)
-    stream_count_selection = bool(
-        getattr(args, "count_matrix", None) or getattr(args, "matrix_cache", None)
+    return _package_build_solver_state(
+        df,
+        prep,
+        args,
+        include_nulls=include_nulls,
+        feature_matrix_paths_for_args=_feature_matrix_paths_for_args,
+        stream_feature_solver_metadata=_stream_feature_solver_metadata,
+        stream_count_solver_metadata=_stream_count_solver_metadata,
+        load_predictor_map=_load_predictor_map,
     )
-    predictor_map: dict[str, object] = {}
-    lam_hat, _ = estimate_pagels_lambda(
-        np.asarray(prep["phenotype"], float), np.asarray(prep["phylo_cov"], float)
-    )
-    resolved_scheme = _resolve_solver_null_scheme(
-        args.solver_null_scheme, np.asarray(prep["phenotype"], float)
-    )
-    resolved_binning = _resolve_solver_null_binning(
-        args.solver_null_binning, resolved_scheme
-    )
-    clade_blocks = None
-    if resolved_scheme in {"clade", "fixed_trait_clade"}:
-        if not args.species_tree:
-            raise ValueError(
-                f"--species-tree is required for --solver-null-scheme {resolved_scheme}"
-            )
-        clade_blocks = derive_clade_blocks(
-            args.species_tree, species_list, target_blocks=args.clade_blocks
-        )
-
-    pool_plan_path = getattr(args, "solver_null_pool_plan", None)
-    pool_plan_payload = _load_solver_null_pool_plan_payload(pool_plan_path)
-    pool_plan = _load_solver_null_pool_plan(pool_plan_path) if pool_plan_path else {}
-    pool_plan_seed_offset = int(pool_plan_payload.get("null_seed_offset", 0) or 0)
-
-    null_phenotypes = None
-    null_response_permutation_indices = None
-    if include_nulls:
-        rng = np.random.default_rng(int(args.seed) + pool_plan_seed_offset)
-        if _is_response_null_scheme(resolved_scheme):
-            null_phenotypes = np.repeat(
-                np.asarray(prep["phenotype"], float)[None, :],
-                int(args.solver_null_perms),
-                axis=0,
-            )
-            null_response_permutation_indices = (
-                _generate_solver_response_permutation_indices(
-                    n_species=len(species_list),
-                    resolved_scheme=resolved_scheme,
-                    n_null=args.solver_null_perms,
-                    clade_blocks=clade_blocks,
-                    rng=rng,
-                )
-            )
-        else:
-            null_phenotypes = _generate_solver_null_batch(
-                prep=prep,
-                resolved_scheme=resolved_scheme,
-                n_null=args.solver_null_perms,
-                lam_hat=float(lam_hat),
-                clade_blocks=clade_blocks,
-                rng=rng,
-            )
-
-    state: dict[str, object] = {
-        "species_list": species_list,
-        "predictor_map": predictor_map,
-        "candidate_ids": candidate_ids,
-        "lam_hat": float(lam_hat),
-        "resolved_scheme": resolved_scheme,
-        "resolved_binning": resolved_binning,
-        "null_phenotypes": null_phenotypes,
-        "null_response_permutation_indices": null_response_permutation_indices,
-        "pad_length": (
-            args.pad_length if args.pad_length > 0 else int(len(prep["phenotype"]))
-        ),
-        "args": args,
-    }
-    if pool_plan_path:
-        state["solver_null_pool_plan"] = pool_plan
-        state["solver_null_pool_plan_hash"] = _file_sha256(Path(pool_plan_path))
-        state["solver_null_pool_plan_seed_offset"] = pool_plan_seed_offset
-    else:
-        state["solver_null_pool_plan"] = {}
-        state["solver_null_pool_plan_hash"] = None
-        state["solver_null_pool_plan_seed_offset"] = 0
-
-    if resolved_binning == "global":
-        if stream_feature_selection:
-            _mode_meta_unused, _bin_payload_unused, global_meta = (
-                _stream_feature_solver_metadata(
-                    args,
-                    species_list,
-                    candidate_ids,
-                    presence_bins=args.solver_presence_bins,
-                    copy_bins=args.solver_copy_bins,
-                )
-            )
-            selected_ogs = _select_solver_null_orthogroups_from_meta(
-                global_meta, args.solver_null_ogs, args.seed
-            )
-            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
-        elif stream_count_selection:
-            _mode_meta_unused, _bin_payload_unused, global_meta = (
-                _stream_count_solver_metadata(
-                    args,
-                    species_list,
-                    candidate_ids,
-                    presence_bins=args.solver_presence_bins,
-                    copy_bins=args.solver_copy_bins,
-                )
-            )
-            selected_ogs = _select_solver_null_orthogroups_from_meta(
-                global_meta, args.solver_null_ogs, args.seed
-            )
-            predictor_map = _load_predictor_map(args, species_list, selected_ogs)
-        else:
-            predictor_map = _load_predictor_map(args, species_list)
-            selected_ogs = _select_solver_null_orthogroups(
-                predictor_map,
-                candidate_ids,
-                args.solver_null_ogs,
-                args.seed,
-            )
-        if not selected_ogs:
-            raise ValueError(
-                "Solver-permutation calibration did not select any orthogroups"
-            )
-        state["selected_ogs"] = selected_ogs
-    elif resolved_binning in {"matched", "hybrid"}:
-        if stream_feature_selection:
-            mode_meta, bin_payload, _global_meta = _stream_feature_solver_metadata(
-                args,
-                species_list,
-                candidate_ids,
-                presence_bins=args.solver_presence_bins,
-                copy_bins=args.solver_copy_bins,
-            )
-        elif stream_count_selection:
-            mode_meta, bin_payload, _global_meta = _stream_count_solver_metadata(
-                args,
-                species_list,
-                candidate_ids,
-                presence_bins=args.solver_presence_bins,
-                copy_bins=args.solver_copy_bins,
-            )
-        else:
-            predictor_map = _load_predictor_map(args, species_list)
-            mode_meta, bin_payload = _build_solver_bin_metadata(
-                predictor_map,
-                candidate_ids,
-                presence_bins=args.solver_presence_bins,
-                copy_bins=args.solver_copy_bins,
-                args=args,
-            )
-        _attach_solver_raw_p_metadata(mode_meta, df)
-        selected_by_mode: dict[str, dict[str, list[str]]] = {}
-        for mode_offset, (mode_name, meta_by_id) in enumerate(
-            sorted(mode_meta.items())
-        ):
-            selected_by_mode[mode_name] = _select_representatives_by_bin(
-                meta_by_id,
-                n_select=args.solver_null_ogs,
-                reps_per_bin=args.solver_reps_per_bin,
-                seed=args.seed + mode_offset,
-                min_raw_p=args.solver_representative_min_raw_p,
-            )
-        if not any(selected_by_mode[mode] for mode in selected_by_mode):
-            raise ValueError(
-                "Matched solver-permutation calibration did not select any representative orthogroups"
-            )
-        state["mode_meta"] = mode_meta
-        state["bin_payload"] = bin_payload
-        state["selected_by_mode"] = selected_by_mode
-        if stream_feature_selection or stream_count_selection:
-            selected_ids = {
-                og_id
-                for by_bin in selected_by_mode.values()
-                for ogs in by_bin.values()
-                for og_id in ogs
-            }
-            predictor_map = _load_predictor_map(args, species_list, selected_ids)
-    else:
-        raise ValueError(f"Unsupported solver null binning mode: {resolved_binning}")
-
-    state["predictor_map"] = predictor_map
-    settings_payload = _solver_settings_payload(
-        args=args,
-        state=state,
-        predictor_map=predictor_map,
-        clade_blocks=clade_blocks,
-        resolved_scheme=resolved_scheme,
-        resolved_binning=resolved_binning,
-    )
-    state["settings_payload"] = settings_payload
-    state["settings_hash"] = hash_jsonable(settings_payload)
-    state["compatibility_payload"] = _solver_compatibility_payload(settings_payload)
-    state["compatibility_hash"] = hash_jsonable(state["compatibility_payload"])
-    state["clade_blocks"] = clade_blocks
-    return state
 
 
 def _solve_z_for_fit(

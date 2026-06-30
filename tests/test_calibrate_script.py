@@ -106,6 +106,9 @@ from orthoglmm.calibrate_solver_nulls import (
     resolve_solver_null_binning as package_resolve_solver_null_binning,
     resolve_solver_null_scheme as package_resolve_solver_null_scheme,
 )
+from orthoglmm.calibrate_solver_state import (
+    build_solver_state as package_build_solver_state,
+)
 from orthoglmm.calibrate_solver_tasks import (
     collect_solver_null_pools as package_collect_solver_null_pools,
     iter_solver_null_tasks as package_iter_solver_null_tasks,
@@ -920,6 +923,7 @@ def test_path_expansion_and_solver_null_chunk_helpers(tmp_path: Path):
 
 
 def test_collect_solver_null_pools_global_records_errors_without_swallowing():
+    assert _MODULE._package_build_solver_state is package_build_solver_state
     assert _MODULE._package_iter_solver_null_tasks is package_iter_solver_null_tasks
     assert _MODULE._package_solver_null_tasks is package_solver_null_tasks
     assert _MODULE._package_solver_null_task_count is package_solver_null_task_count
