@@ -164,6 +164,7 @@ dmypy.json
 LAST_CONVO.md
 run_stuff/
 logs/
+.repowise/
 null_suite/
 null_suite_r2000/
 orthoglmm.md
