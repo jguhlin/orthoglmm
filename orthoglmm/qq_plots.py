@@ -47,6 +47,11 @@ def _ks_d_from_p(pvals: np.ndarray) -> float | None:
 
 
 def _qc_suffix_from_p(pvals: np.ndarray) -> str:
+    parts = _qc_suffix_parts(pvals)
+    return "\n" + "; ".join(parts) if parts else ""
+
+
+def _qc_suffix_parts(pvals: np.ndarray) -> list[str]:
     parts: list[str] = []
     lam = _lambda_gc_from_p(pvals)
     lam90 = _lambda_tail_from_p(pvals, 0.10)
@@ -57,35 +62,42 @@ def _qc_suffix_from_p(pvals: np.ndarray) -> str:
         parts.append(f"lambda90={lam90:.3f}")
     if ks_d is not None:
         parts.append(f"KS D={ks_d:.3f}")
-    return "\n" + "; ".join(parts) if parts else ""
+    return parts
 
 
 def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
     outfile.parent.mkdir(parents=True, exist_ok=True)
     try:
-        import matplotlib.pyplot as plt  # type: ignore
-
-        plt.figure(figsize=(6, 5.5))
-        plt.plot(x, y, marker="o", linestyle="", markersize=3, alpha=0.7)
-        lim = max(
-            float(x.max()) if x.size else 0.0, float(y.max()) if y.size else 0.0, 1.0
-        )
-        plt.plot([0, lim], [0, lim], color="black", linewidth=1)
-        plt.xlabel("Expected -log10(p)")
-        plt.ylabel("Observed -log10(p)")
-        plt.title(title)
-        plt.tight_layout(rect=(0, 0, 1, 0.96))
-        plt.savefig(outfile, dpi=160)
-        plt.close()
+        _write_plot_image(x, y, title, outfile)
     except Exception as e:
-        # Fallback: save the data as CSV for plotting elsewhere
-        outcsv = outfile.with_suffix(".csv")
-        warnings.warn(
-            f"Could not save QQ plot image {outfile}; wrote fallback CSV {outcsv}: {e}",
-            RuntimeWarning,
-        )
-        df = pd.DataFrame({"expected_neglog10p": x, "observed_neglog10p": y})
-        df.to_csv(outcsv, index=False)
+        _write_plot_fallback_csv(x, y, outfile, e)
+
+
+def _write_plot_image(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
+    import matplotlib.pyplot as plt  # type: ignore
+
+    plt.figure(figsize=(6, 5.5))
+    plt.plot(x, y, marker="o", linestyle="", markersize=3, alpha=0.7)
+    lim = max(float(x.max()) if x.size else 0.0, float(y.max()) if y.size else 0.0, 1.0)
+    plt.plot([0, lim], [0, lim], color="black", linewidth=1)
+    plt.xlabel("Expected -log10(p)")
+    plt.ylabel("Observed -log10(p)")
+    plt.title(title)
+    plt.tight_layout(rect=(0, 0, 1, 0.96))
+    plt.savefig(outfile, dpi=160)
+    plt.close()
+
+
+def _write_plot_fallback_csv(
+    x: np.ndarray, y: np.ndarray, outfile: Path, exc: Exception
+) -> None:
+    outcsv = outfile.with_suffix(".csv")
+    warnings.warn(
+        f"Could not save QQ plot image {outfile}; wrote fallback CSV {outcsv}: {exc}",
+        RuntimeWarning,
+    )
+    df = pd.DataFrame({"expected_neglog10p": x, "observed_neglog10p": y})
+    df.to_csv(outcsv, index=False)
 
 
 def _summary_test_mapping(df: pd.DataFrame) -> tuple[str, dict[str, str]]:
@@ -211,26 +223,38 @@ def _load_null_z_scores(null_dir: str | Path) -> list[float]:
     ndir = Path(null_dir)
     z_null: list[float] = []
     for jf in ndir.glob("NULL_*.json"):
-        try:
-            obj = json.loads(jf.read_text())
-        except Exception as exc:
-            warnings.warn(
-                f"Skipping unreadable null JSON {jf}: {exc}",
-                RuntimeWarning,
-            )
+        obj = _read_null_json(jf)
+        if obj is None:
             continue
-        pres = obj.get("gene_presence_enrichment", {})
-        z = pres.get("stat_z_beta")
+        z = _presence_null_z_score(obj, jf)
         if z is not None:
-            try:
-                z_null.append(float(z))
-            except Exception as exc:
-                warnings.warn(
-                    f"Skipping non-numeric null z-score in {jf}: {z!r} ({exc})",
-                    RuntimeWarning,
-                )
-                continue
+            z_null.append(z)
     return z_null
+
+
+def _read_null_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except Exception as exc:
+        warnings.warn(
+            f"Skipping unreadable null JSON {path}: {exc}",
+            RuntimeWarning,
+        )
+        return None
+
+
+def _presence_null_z_score(obj: dict, path: Path) -> float | None:
+    z = obj.get("gene_presence_enrichment", {}).get("stat_z_beta")
+    if z is None:
+        return None
+    try:
+        return float(z)
+    except Exception as exc:
+        warnings.warn(
+            f"Skipping non-numeric null z-score in {path}: {z!r} ({exc})",
+            RuntimeWarning,
+        )
+        return None
 
 
 def _eval_stepwise_iso(zv: float, xs: list[float], ys: list[float]) -> float:
@@ -264,24 +288,38 @@ def _plot_null_suite(
         return
 
     z_arr = np.asarray(z_null, dtype=float)
+    _plot_raw_null_presence(z_arr, outdir)
+
+    if null_calibrator and os.path.exists(null_calibrator):
+        _plot_calibrated_null_presence(z_arr, null_calibrator, outdir)
+
+
+def _plot_raw_null_presence(z_arr: np.ndarray, outdir: Path) -> None:
     p_raw = two_sided_p_from_z(z_arr)
     x, y = _qq_data(p_raw)
     ttl = "QQ – null presence (raw)" + _qc_suffix_from_p(p_raw)
     _save_plot(x, y, ttl, outdir / "qq_null_presence_raw.png")
 
-    if null_calibrator and os.path.exists(null_calibrator):
-        try:
-            xs, ys = _load_presence_calibrator(null_calibrator)
-            p_iso = np.array(
-                [_eval_stepwise_iso(z, xs, ys) for z in z_arr], dtype=float
-            )
-            x2, y2 = _qq_data(p_iso)
-            ttl2 = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
-            _save_plot(x2, y2, ttl2, outdir / "qq_null_presence_iso.png")
-        except Exception as exc:
-            warnings.warn(
-                f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning
-            )
+
+def _plot_calibrated_null_presence(
+    z_arr: np.ndarray, null_calibrator: str | Path, outdir: Path
+) -> None:
+    try:
+        p_iso = _calibrated_null_presence_pvalues(z_arr, null_calibrator)
+        x, y = _qq_data(p_iso)
+        ttl = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
+        _save_plot(x, y, ttl, outdir / "qq_null_presence_iso.png")
+    except Exception as exc:
+        warnings.warn(
+            f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning
+        )
+
+
+def _calibrated_null_presence_pvalues(
+    z_arr: np.ndarray, null_calibrator: str | Path
+) -> np.ndarray:
+    xs, ys = _load_presence_calibrator(null_calibrator)
+    return np.array([_eval_stepwise_iso(z, xs, ys) for z in z_arr], dtype=float)
 
 
 def main(argv: list[str] | None = None) -> None:
