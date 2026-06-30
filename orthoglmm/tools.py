@@ -2094,8 +2094,22 @@ def _scan_feature_metadata_path(args: argparse.Namespace) -> str | None:
     return args.feature_metadata
 
 
-def cmd_scan(args: argparse.Namespace) -> None:
-    solver = _load_run_ridge_solver_module()
+def _append_value_arg(
+    argv: list[str],
+    flag: str,
+    value: object,
+) -> None:
+    if value is None:
+        return
+    argv.extend([flag, str(value)])
+
+
+def _append_truthy_arg(argv: list[str], flag: str, value: object) -> None:
+    if value:
+        _append_value_arg(argv, flag, value)
+
+
+def _scan_base_argv(args: argparse.Namespace) -> list[str]:
     feature_metadata = _scan_feature_metadata_path(args)
     argv = [
         "--prep-npz",
@@ -2125,47 +2139,54 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "--out-meta",
         args.out_meta,
     ]
-    if feature_metadata:
-        argv.extend(["--feature-metadata", feature_metadata])
-    if args.feature_type:
-        argv.extend(["--feature-type", args.feature_type])
-    if args.feature_matrix_read_chunksize:
-        argv.extend(
-            [
-                "--feature-matrix-read-chunksize",
-                str(args.feature_matrix_read_chunksize),
-            ]
-        )
-    if args.matrix_cache:
-        argv.extend(["--matrix-cache", args.matrix_cache])
+    _append_truthy_arg(argv, "--feature-metadata", feature_metadata)
+    _append_truthy_arg(argv, "--feature-type", args.feature_type)
+    _append_truthy_arg(
+        argv,
+        "--feature-matrix-read-chunksize",
+        args.feature_matrix_read_chunksize,
+    )
+    return argv
+
+
+def _extend_scan_matrix_argv(argv: list[str], args: argparse.Namespace) -> None:
+    _append_truthy_arg(argv, "--matrix-cache", args.matrix_cache)
     if args.build_matrix_cache:
         argv.append("--build-matrix-cache")
-    if args.matrix_read_batch_size:
-        argv.extend(["--matrix-read-batch-size", str(args.matrix_read_batch_size)])
-    if args.matrix_cache_layout:
-        argv.extend(["--matrix-cache-layout", args.matrix_cache_layout])
-    if args.solver_backend:
-        argv.extend(["--solver-backend", args.solver_backend])
-    if args.max_pql_dim is not None:
-        argv.extend(["--max-pql-dim", str(args.max_pql_dim)])
-    if args.screen_batch_size is not None:
-        argv.extend(["--screen-batch-size", str(args.screen_batch_size)])
-    if args.pql_iterations is not None:
-        argv.extend(["--pql-iterations", str(args.pql_iterations)])
-    if args.solver_maxiter is not None:
-        argv.extend(["--solver-maxiter", str(args.solver_maxiter)])
-    if args.firth_policy:
-        argv.extend(["--firth-policy", args.firth_policy])
-    if args.firth_max_iter is not None:
-        argv.extend(["--firth-max-iter", str(args.firth_max_iter)])
-    if args.firth_tol is not None:
-        argv.extend(["--firth-tol", str(args.firth_tol)])
+    _append_truthy_arg(argv, "--matrix-read-batch-size", args.matrix_read_batch_size)
+    _append_truthy_arg(argv, "--matrix-cache-layout", args.matrix_cache_layout)
+
+
+def _extend_scan_solver_argv(argv: list[str], args: argparse.Namespace) -> None:
+    _append_truthy_arg(argv, "--solver-backend", args.solver_backend)
+    _append_value_arg(argv, "--max-pql-dim", args.max_pql_dim)
+    _append_value_arg(argv, "--screen-batch-size", args.screen_batch_size)
+    _append_value_arg(argv, "--pql-iterations", args.pql_iterations)
+    _append_value_arg(argv, "--solver-maxiter", args.solver_maxiter)
+    _append_truthy_arg(argv, "--firth-policy", args.firth_policy)
+    _append_value_arg(argv, "--firth-max-iter", args.firth_max_iter)
+    _append_value_arg(argv, "--firth-tol", args.firth_tol)
     if args.auto_rho:
         argv.append("--auto-rho")
+
+
+def _extend_scan_resume_argv(argv: list[str], args: argparse.Namespace) -> None:
     if args.resume:
         argv.append("--resume")
-    if args.checkpoint_path:
-        argv.extend(["--checkpoint-path", args.checkpoint_path])
+    _append_truthy_arg(argv, "--checkpoint-path", args.checkpoint_path)
+
+
+def _scan_solver_argv(args: argparse.Namespace) -> list[str]:
+    argv = _scan_base_argv(args)
+    _extend_scan_matrix_argv(argv, args)
+    _extend_scan_solver_argv(argv, args)
+    _extend_scan_resume_argv(argv, args)
+    return argv
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    solver = _load_run_ridge_solver_module()
+    argv = _scan_solver_argv(args)
     if args.dry_run:
         print("Dry run: would run ridge solver")
         print(" ".join(argv))
@@ -2315,24 +2336,55 @@ def _safe_numeric(values) -> pd.Series:
     return pd.to_numeric(pd.Series(values), errors="coerce")
 
 
+def _null_depth_perms(pool_size: int, reps: int) -> int:
+    return int(np.ceil(pool_size / reps)) if pool_size >= 0 else -1
+
+
+def _null_depth_projection_fields(
+    current_q: float,
+    current_n: int,
+    target_q: float,
+    reps: int,
+    safety_margin: float,
+) -> dict[str, object]:
+    required_n = required_null_pool_size_for_q_floor(current_q, current_n, target_q)
+    recommended_n = (
+        int(np.ceil(required_n * (1.0 + safety_margin))) if required_n >= 0 else -1
+    )
+    additional_n = max(0, required_n - current_n) if required_n >= 0 else -1
+    recommended_additional_n = (
+        max(0, recommended_n - current_n) if recommended_n >= 0 else -1
+    )
+    return {
+        "target_q_floor": target_q,
+        "required_null_pool_size": required_n,
+        "required_reps_per_bin": reps,
+        "required_perms_at_reps_per_bin": _null_depth_perms(required_n, reps),
+        "safety_margin": safety_margin,
+        "recommended_null_pool_size": recommended_n,
+        "recommended_perms_at_reps_per_bin": _null_depth_perms(recommended_n, reps),
+        "current_meets_target": bool(current_q <= target_q),
+        "additional_null_pool_size": additional_n,
+        "additional_perms_at_reps_per_bin": _null_depth_perms(additional_n, reps),
+        "recommended_additional_null_pool_size": recommended_additional_n,
+        "recommended_additional_perms_at_reps_per_bin": _null_depth_perms(
+            recommended_additional_n, reps
+        ),
+        "projected_q_floor_at_required": (
+            projected_empirical_q_floor(current_q, current_n, required_n)
+            if required_n >= 0
+            else np.nan
+        ),
+    }
+
+
 def _null_depth_manual_rows(args: argparse.Namespace) -> list[dict[str, object]]:
     current_q = float(args.current_q_floor)
     current_n = int(args.current_null_pool_size)
     reps = max(1, int(args.reps_per_bin))
+    safety_margin = float(args.safety_margin)
     rows: list[dict[str, object]] = []
     for target_q in args.target_q:
-        required_n = required_null_pool_size_for_q_floor(
-            current_q, current_n, float(target_q)
-        )
-        recommended_n = (
-            int(np.ceil(required_n * (1.0 + float(args.safety_margin))))
-            if required_n >= 0
-            else -1
-        )
-        additional_n = max(0, required_n - current_n) if required_n >= 0 else -1
-        recommended_additional_n = (
-            max(0, recommended_n - current_n) if recommended_n >= 0 else -1
-        )
         rows.append(
             {
                 "source": "manual",
@@ -2343,32 +2395,12 @@ def _null_depth_manual_rows(args: argparse.Namespace) -> list[dict[str, object]]
                 "current_min_empirical_p": np.nan,
                 "current_null_pool_size": current_n,
                 "current_empirical_p_floor": empirical_p_floor(current_n),
-                "target_q_floor": float(target_q),
-                "required_null_pool_size": required_n,
-                "required_reps_per_bin": reps,
-                "required_perms_at_reps_per_bin": (
-                    int(np.ceil(required_n / reps)) if required_n >= 0 else -1
-                ),
-                "safety_margin": float(args.safety_margin),
-                "recommended_null_pool_size": recommended_n,
-                "recommended_perms_at_reps_per_bin": (
-                    int(np.ceil(recommended_n / reps)) if recommended_n >= 0 else -1
-                ),
-                "current_meets_target": bool(current_q <= float(target_q)),
-                "additional_null_pool_size": additional_n,
-                "additional_perms_at_reps_per_bin": (
-                    int(np.ceil(additional_n / reps)) if additional_n >= 0 else -1
-                ),
-                "recommended_additional_null_pool_size": recommended_additional_n,
-                "recommended_additional_perms_at_reps_per_bin": (
-                    int(np.ceil(recommended_additional_n / reps))
-                    if recommended_additional_n >= 0
-                    else -1
-                ),
-                "projected_q_floor_at_required": (
-                    projected_empirical_q_floor(current_q, current_n, required_n)
-                    if required_n >= 0
-                    else np.nan
+                **_null_depth_projection_fields(
+                    current_q,
+                    current_n,
+                    float(target_q),
+                    reps,
+                    safety_margin,
                 ),
             }
         )
@@ -2396,6 +2428,7 @@ def _null_depth_table_rows(
         group_cols = [pool_col]
 
     reps = max(1, int(args.reps_per_bin))
+    safety_margin = float(args.safety_margin)
     q_values = _safe_numeric(df[q_col])
     p_values = _safe_numeric(df[p_col]) if p_col in df.columns else None
     pools = _safe_numeric(df[pool_col])
@@ -2428,47 +2461,15 @@ def _null_depth_table_rows(
             "current_empirical_p_floor": empirical_p_floor(pool_size),
         }
         for target_q in args.target_q:
-            required_n = required_null_pool_size_for_q_floor(
-                current_q, pool_size, float(target_q)
-            )
-            recommended_n = (
-                int(np.ceil(required_n * (1.0 + float(args.safety_margin))))
-                if required_n >= 0
-                else -1
-            )
-            additional_n = max(0, required_n - pool_size) if required_n >= 0 else -1
-            recommended_additional_n = (
-                max(0, recommended_n - pool_size) if recommended_n >= 0 else -1
-            )
             rows.append(
                 {
                     **base,
-                    "target_q_floor": float(target_q),
-                    "required_null_pool_size": required_n,
-                    "required_reps_per_bin": reps,
-                    "required_perms_at_reps_per_bin": (
-                        int(np.ceil(required_n / reps)) if required_n >= 0 else -1
-                    ),
-                    "safety_margin": float(args.safety_margin),
-                    "recommended_null_pool_size": recommended_n,
-                    "recommended_perms_at_reps_per_bin": (
-                        int(np.ceil(recommended_n / reps)) if recommended_n >= 0 else -1
-                    ),
-                    "current_meets_target": bool(current_q <= float(target_q)),
-                    "additional_null_pool_size": additional_n,
-                    "additional_perms_at_reps_per_bin": (
-                        int(np.ceil(additional_n / reps)) if additional_n >= 0 else -1
-                    ),
-                    "recommended_additional_null_pool_size": recommended_additional_n,
-                    "recommended_additional_perms_at_reps_per_bin": (
-                        int(np.ceil(recommended_additional_n / reps))
-                        if recommended_additional_n >= 0
-                        else -1
-                    ),
-                    "projected_q_floor_at_required": (
-                        projected_empirical_q_floor(current_q, pool_size, required_n)
-                        if required_n >= 0
-                        else np.nan
+                    **_null_depth_projection_fields(
+                        current_q,
+                        pool_size,
+                        float(target_q),
+                        reps,
+                        safety_margin,
                     ),
                 }
             )

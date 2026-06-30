@@ -586,6 +586,53 @@ def test_predict_null_depth_from_csv_and_manual_mode(
     assert int(manual.loc[0, "recommended_null_pool_size"]) == expected_recommended
 
 
+def test_scan_solver_argv_preserves_optional_flags() -> None:
+    args = argparse.Namespace(
+        prep_npz="prep.npz",
+        feature_matrix="features.tsv",
+        feature_matrix_sep="\t",
+        feature_metadata="metadata.tsv",
+        feature_type="pfam",
+        feature_matrix_read_chunksize=20000,
+        matrix_cache="matrix-cache",
+        build_matrix_cache=True,
+        matrix_read_batch_size=1000,
+        matrix_cache_layout="sparse",
+        ridge_lambda=0.25,
+        neff_threshold=15.0,
+        rho_blend=0.0,
+        auto_rho=True,
+        solver_backend="exact_pql",
+        max_pql_dim=0,
+        screen_batch_size=0,
+        pql_iterations=3,
+        solver_maxiter=1000,
+        firth_policy="auto",
+        firth_max_iter=25,
+        firth_tol=1e-5,
+        pad_length=0,
+        chunk_index=0,
+        n_chunks=1,
+        checkpoint_every=500,
+        checkpoint_path="scan.checkpoint.json",
+        resume=True,
+        out_format="parquet",
+        out_csv="scan.parquet",
+        out_meta="scan.meta.json",
+    )
+
+    argv = tools._scan_solver_argv(args)
+
+    assert argv[:2] == ["--prep-npz", "prep.npz"]
+    assert "--feature-metadata" in argv
+    assert "--build-matrix-cache" in argv
+    assert "--auto-rho" in argv
+    assert "--resume" in argv
+    assert argv[argv.index("--max-pql-dim") + 1] == "0"
+    assert argv[argv.index("--screen-batch-size") + 1] == "0"
+    assert argv[argv.index("--matrix-cache-layout") + 1] == "sparse"
+
+
 def test_task_manifest_auto_rho_hash_matches_apply(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
