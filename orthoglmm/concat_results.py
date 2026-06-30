@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import dataclass
 import glob
 import json
 import os
@@ -33,51 +34,62 @@ from orthoglmm.concat_nodes import (
 )
 
 
+@dataclass(frozen=True)
+class _MainTestConfig:
+    key: str
+    family: str | None
+    ratio_key: str | None
+    eff_key: str
+    ci_key: str
+    ci_ratio_key: str | None
+    var_key: str | None
+
+
 MAIN_TEST_CONFIGS = [
-    (
-        "gene_presence_enrichment",
-        "logistic",
-        "odds_ratio",
-        "effect_logit",
-        "ci_logit",
-        "ci_or",
-        "phylo_var_mean",
+    _MainTestConfig(
+        key="gene_presence_enrichment",
+        family="logistic",
+        ratio_key="odds_ratio",
+        eff_key="effect_logit",
+        ci_key="ci_logit",
+        ci_ratio_key="ci_or",
+        var_key="phylo_var_mean",
     ),
-    (
-        "gene_copynumber_enrichment",
-        None,
-        "rate_ratio",
-        "effect_log_rate",
-        "ci_log_rate",
-        "ci_rate_ratio",
-        "phylo_var_mean",
+    _MainTestConfig(
+        key="gene_copynumber_enrichment",
+        family=None,
+        ratio_key="rate_ratio",
+        eff_key="effect_log_rate",
+        ci_key="ci_log_rate",
+        ci_ratio_key="ci_rate_ratio",
+        var_key="phylo_var_mean",
     ),
-    (
-        "gene_duplication_enrichment",
-        None,
-        "rate_ratio",
-        "effect_log_rate",
-        "ci_log_rate",
-        "ci_rate_ratio",
-        "phylo_var_mean",
+    _MainTestConfig(
+        key="gene_duplication_enrichment",
+        family=None,
+        ratio_key="rate_ratio",
+        eff_key="effect_log_rate",
+        ci_key="ci_log_rate",
+        ci_ratio_key="ci_rate_ratio",
+        var_key="phylo_var_mean",
     ),
-    (
-        "gene_loss_enrichment",
-        None,
-        "rate_ratio",
-        "effect_log_rate",
-        "ci_log_rate",
-        "ci_rate_ratio",
-        "phylo_var_mean",
+    _MainTestConfig(
+        key="gene_loss_enrichment",
+        family=None,
+        ratio_key="rate_ratio",
+        eff_key="effect_log_rate",
+        ci_key="ci_log_rate",
+        ci_ratio_key="ci_rate_ratio",
+        var_key="phylo_var_mean",
     ),
-    (
-        "phenotype_vs_gene_random_slope",
-        "logistic",
-        None,
-        "effect_logit",
-        "ci_logit",
-        None,
-        None,
+    _MainTestConfig(
+        key="phenotype_vs_gene_random_slope",
+        family="logistic",
+        ratio_key=None,
+        eff_key="effect_logit",
+        ci_key="ci_logit",
+        ci_ratio_key=None,
+        var_key=None,
     ),
 ]
 
@@ -203,24 +215,18 @@ def _ranking_key_for_test(key: str) -> str | None:
 def _structured_main_row(
     rec: dict,
     og: str | None,
-    key: str,
-    family: str | None,
-    ratio_key: str | None,
-    eff_key: str,
-    ci_key: str,
-    ci_ratio_key: str | None,
-    var_key: str | None,
+    config: _MainTestConfig,
 ) -> dict | None:
-    if key not in rec:
+    if config.key not in rec:
         return None
-    d = rec[key]
-    ci_low, ci_high = _pair_values(d.get(ci_key))
+    d = rec[config.key]
+    ci_low, ci_high = _pair_values(d.get(config.ci_key))
     convergence = d.get("convergence") or {}
     row = {
         "orthogroup_id": og,
-        "test": key,
-        "family": d.get("family", family),
-        "effect": d.get(eff_key, np.nan),
+        "test": config.key,
+        "family": d.get("family", config.family),
+        "effect": d.get(config.eff_key, np.nan),
         "ci_low": ci_low,
         "ci_high": ci_high,
         "convergence_stalled": convergence.get("stalled"),
@@ -235,11 +241,11 @@ def _structured_main_row(
     }
     if row["family"] == "nb":
         row["overdisp_alpha_mean"] = d.get("overdisp_alpha_mean")
-    if ratio_key:
-        _add_ratio_fields(row, d, ratio_key, ci_ratio_key)
-    if var_key:
-        row["phylo_var_mean"] = d.get(var_key)
-    _add_ranking_fields(row, rec, key)
+    if config.ratio_key:
+        _add_ratio_fields(row, d, config.ratio_key, config.ci_ratio_key)
+    if config.var_key:
+        row["phylo_var_mean"] = d.get(config.var_key)
+    _add_ranking_fields(row, rec, config.key)
     return row
 
 
@@ -256,17 +262,16 @@ def _add_ratio_fields(
 def _legacy_main_row(
     rec: dict,
     og: str | None,
-    key: str,
-    family: str | None,
+    config: _MainTestConfig,
 ) -> dict | None:
-    prefix = LEGACY_PREFIX_MAP[key]
+    prefix = LEGACY_PREFIX_MAP[config.key]
     eff = rec.get(f"{prefix}_effect")
     if eff is None:
         return None
     return {
         "orthogroup_id": og,
-        "test": key,
-        "family": family,
+        "test": config.key,
+        "family": config.family,
         "effect": eff,
         "ci_low": rec.get(f"{prefix}_ci_low"),
         "ci_high": rec.get(f"{prefix}_ci_high"),
@@ -278,20 +283,10 @@ def _legacy_main_row(
 def summarize_main_tests(rec: dict) -> list[dict]:
     og = rec.get("orthogroup_id")
     out = []
-    for (
-        key,
-        family,
-        ratio_key,
-        eff_key,
-        ci_key,
-        ci_ratio_key,
-        var_key,
-    ) in MAIN_TEST_CONFIGS:
-        row = _structured_main_row(
-            rec, og, key, family, ratio_key, eff_key, ci_key, ci_ratio_key, var_key
-        )
+    for config in MAIN_TEST_CONFIGS:
+        row = _structured_main_row(rec, og, config)
         if row is None:
-            row = _legacy_main_row(rec, og, key, family)
+            row = _legacy_main_row(rec, og, config)
         if row is not None:
             out.append(row)
     return out
