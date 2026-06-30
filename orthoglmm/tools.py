@@ -10,16 +10,9 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
-import json
-import platform
 import shutil
 import sys
-from pathlib import Path
 
-import numpy as np
-import pandas as pd
-
-from orthoglmm.provenance import git_state
 from orthoglmm.node_scan_cli import (
     NODE_SCAN_CONFIG_ARG_NAMES as _NODE_SCAN_CONFIG_ARG_NAMES,
     NODE_SCAN_CONTROL_ARGS as _NODE_SCAN_CONTROL_ARGS,
@@ -113,6 +106,21 @@ from orthoglmm.tools_trait import (
     cmd_residualize_trait,
     cmd_trait_evolution,
 )
+from orthoglmm.tools_summary import (
+    _finite_numeric_summary,
+    _integer_range_summary,
+    _orthoglmm_version,
+    cmd_summarize,
+    cmd_summarize_og,
+    cmd_version,
+)
+from orthoglmm.tools_tasks import (
+    cmd_apply_null,
+    cmd_make_tasks,
+    cmd_merge_null,
+    cmd_plan_adaptive_nulls,
+    cmd_run_tasks,
+)
 
 
 # ---------------------------------- doctor ----------------------------------
@@ -122,28 +130,6 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     from orthoglmm.tools_doctor import cmd_doctor as _cmd_doctor
 
     _cmd_doctor(args, command_finder=shutil.which)
-
-
-# ------------------------------- summarize-og -------------------------------
-
-
-def cmd_summarize_og(args: argparse.Namespace) -> None:
-    try:
-        import summarize_result as _sr
-    except Exception as e:
-        raise SystemExit(f"Could not import summarize_result.py from repo root: {e}")
-    try:
-        obj = json.loads(Path(args.json_file).read_text())
-    except Exception as e:
-        raise SystemExit(f"Failed to read JSON: {e}")
-    txt = _sr.summarize(
-        obj,
-        alpha=args.alpha,
-        emp_alpha=args.emp_alpha,
-        markdown=args.markdown,
-        metrics_csv=args.metrics_csv,
-    )
-    print(txt)
 
 
 def cmd_annotate_pfam(args: argparse.Namespace) -> None:
@@ -230,170 +216,6 @@ def cmd_make_meta_features(args: argparse.Namespace) -> None:
     )
     for key, value in outputs.items():
         print(f"Wrote {key}: {value}")
-
-
-def _orthoglmm_version() -> str:
-    try:
-        from importlib.metadata import version
-
-        return version("orthoglmm")
-    except Exception:
-        return "unknown"
-
-
-def cmd_version(args: argparse.Namespace) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    git = git_state(repo_root)
-    print(f"orthoglmm { _orthoglmm_version() }")
-    print(f"python {platform.python_version()}")
-    if git.get("head"):
-        dirty = " dirty" if git.get("dirty") else ""
-        print(f"git {git.get('head')}{dirty}")
-
-
-def cmd_make_tasks(args: argparse.Namespace) -> None:
-    from orthoglmm.task_manifest import write_solver_null_manifest
-
-    outputs = write_solver_null_manifest(
-        calibrate_args=args.calibrate_args,
-        task_output_dir=args.task_output_dir,
-    )
-    print(f"Wrote task manifest: {outputs['manifest']}")
-    print(f"Wrote task table: {outputs['task_table']}")
-
-
-def cmd_run_tasks(args: argparse.Namespace) -> None:
-    from orthoglmm.task_manifest import read_manifest, run_manifest_fit
-
-    manifest = read_manifest(args.task_manifest)
-    selected = args.chunk_indices or ",".join(str(i) for i in manifest["chunk_indices"])
-    if args.dry_run:
-        paths = run_manifest_fit(
-            manifest_path=args.task_manifest,
-            chunk_indices=args.chunk_indices,
-            workers=args.workers,
-            resume=args.resume,
-            dry_run=True,
-        )
-        print(
-            "Dry run: would run solver-null fit "
-            f"chunks={selected} workers={args.workers or manifest.get('solver_null_workers', 1)}"
-        )
-        for path in paths:
-            print(f"  output: {path}")
-        return
-    paths = run_manifest_fit(
-        manifest_path=args.task_manifest,
-        chunk_indices=args.chunk_indices,
-        workers=args.workers,
-        resume=args.resume,
-    )
-    for path in paths:
-        print(f"Wrote solver-null chunk: {path}")
-
-
-def cmd_merge_null(args: argparse.Namespace) -> None:
-    from orthoglmm.task_manifest import merge_manifest_nulls
-
-    out = merge_manifest_nulls(manifest_path=args.task_manifest, out=args.out)
-    print(f"Wrote merged nulls: {out}")
-
-
-def cmd_apply_null(args: argparse.Namespace) -> None:
-    from orthoglmm.task_manifest import (
-        args_from_manifest,
-        load_calibrate_module,
-        manifest_chunk_paths,
-        read_manifest,
-    )
-
-    manifest = read_manifest(args.task_manifest)
-    cal = load_calibrate_module()
-    cal_args = args_from_manifest(manifest)
-    cal_args.solver_null_task = "apply"
-    cal_args.solver_null_input = (
-        list(args.null_input)
-        if args.null_input
-        else [str(path) for path in manifest_chunk_paths(manifest)]
-    )
-    if args.out_prefix:
-        cal_args.out_prefix = args.out_prefix
-    if args.dry_run:
-        print(
-            "Dry run: would apply solver-null shards "
-            f"inputs={cal_args.solver_null_input} out_prefix={cal_args.out_prefix}"
-        )
-        return
-    cal.main(cal_args)
-
-
-def cmd_plan_adaptive_nulls(args: argparse.Namespace) -> None:
-    from orthoglmm.task_manifest import plan_adaptive_nulls
-
-    outputs = plan_adaptive_nulls(
-        results=args.results,
-        task_manifest=args.task_manifest,
-        task_output_dir=args.task_output_dir,
-        target_fdr=args.target_fdr,
-        target_resolved_hits=args.target_resolved_hits,
-        max_null_pool_size=args.max_null_pool_size,
-        safety_margin=args.safety_margin,
-        raw_rank_col=args.raw_rank_col,
-        seed_offset=args.seed_offset,
-    )
-    print(f"Wrote adaptive pool plan: {outputs['pool_plan']}")
-    print(f"Wrote adaptive pool targets: {outputs['pool_targets']}")
-    if outputs["manifest"] is None:
-        print("No additional null tasks are required for the requested target.")
-    else:
-        print(f"Wrote adaptive task manifest: {outputs['manifest']}")
-        print(f"Wrote adaptive task table: {outputs['task_table']}")
-
-
-def cmd_summarize(args: argparse.Namespace) -> None:
-    df = _read_table_auto(args.results)
-    summary: dict[str, object] = {
-        "results": str(args.results),
-        "row_count": int(len(df)),
-        "columns": list(df.columns),
-    }
-    for col in ["test_mode", "calibration_status", "convergence_status"]:
-        if col in df.columns:
-            summary[f"{col}_counts"] = _value_counts(df[col])
-    for col in ["empirical_p", "empirical_q", "p_val_calibrated", "fdr"]:
-        if col in df.columns:
-            vals = pd.to_numeric(df[col], errors="coerce")
-            summary[col] = {
-                "finite": int(np.isfinite(vals).sum()),
-                "min": float(np.nanmin(vals)) if np.isfinite(vals).any() else None,
-                "max": float(np.nanmax(vals)) if np.isfinite(vals).any() else None,
-            }
-    for col in ["calibration_null_pool_size", "n_null_replicates"]:
-        if col in df.columns:
-            vals = pd.to_numeric(df[col], errors="coerce")
-            summary[col] = {
-                "min": int(np.nanmin(vals)) if np.isfinite(vals).any() else None,
-                "max": int(np.nanmax(vals)) if np.isfinite(vals).any() else None,
-            }
-    hash_cols = [
-        col
-        for col in [
-            "settings_hash",
-            "task_manifest_hash",
-            "tree_hash",
-            "trait_hash",
-            "covariate_hash",
-            "feature_matrix_hash",
-        ]
-        if col in df.columns
-    ]
-    summary["hash_columns"] = {
-        col: sorted(str(x) for x in df[col].dropna().unique()) for col in hash_cols
-    }
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
-    print(f"Wrote summary: {out}")
 
 
 def build_parser() -> argparse.ArgumentParser:
