@@ -324,20 +324,9 @@ def projected_empirical_q_floor(
     replacement for rerunning calibration.
     """
 
-    try:
-        q = float(current_q_floor)
-        n_current = float(current_null_pool_size)
-        n_target = float(target_null_pool_size)
-    except (TypeError, ValueError):
-        return float("nan")
-    if not (
-        np.isfinite(q)
-        and np.isfinite(n_current)
-        and np.isfinite(n_target)
-        and 0.0 <= q <= 1.0
-        and n_current >= 0
-        and n_target >= 0
-    ):
+    q, n_current = _q_floor_projection_inputs(current_q_floor, current_null_pool_size)
+    n_target = _coerce_finite_float(target_null_pool_size)
+    if q is None or n_current is None or n_target is None or n_target < 0:
         return float("nan")
     return float(q * (np.floor(n_current) + 1.0) / (np.floor(n_target) + 1.0))
 
@@ -349,23 +338,32 @@ def required_null_pool_size_for_q_floor(
 ) -> int:
     """Null pool size needed to project the empirical q-floor at or below target."""
 
-    try:
-        q = float(current_q_floor)
-        n_current = float(current_null_pool_size)
-        target = float(target_q_floor)
-    except (TypeError, ValueError):
-        return -1
-    if not (
-        np.isfinite(q)
-        and np.isfinite(n_current)
-        and np.isfinite(target)
-        and 0.0 <= q <= 1.0
-        and n_current >= 0
-        and 0.0 < target <= 1.0
-    ):
+    q, n_current = _q_floor_projection_inputs(current_q_floor, current_null_pool_size)
+    target = _coerce_finite_float(target_q_floor)
+    if q is None or n_current is None or target is None or not 0.0 < target <= 1.0:
         return -1
     required = np.ceil(q * (np.floor(n_current) + 1.0) / target - 1.0)
     return int(max(0, required))
+
+
+def _coerce_finite_float(value) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
+
+
+def _q_floor_projection_inputs(
+    current_q_floor: float, current_null_pool_size: int | float
+) -> tuple[float | None, float | None]:
+    q = _coerce_finite_float(current_q_floor)
+    n_current = _coerce_finite_float(current_null_pool_size)
+    if q is None or n_current is None:
+        return None, None
+    if not 0.0 <= q <= 1.0 or n_current < 0:
+        return None, None
+    return q, n_current
 
 
 def two_sided_p_from_z(z_vals) -> np.ndarray:
@@ -415,21 +413,7 @@ def _average_ranks(values: np.ndarray) -> np.ndarray:
 
     if values.size == 0:
         return values.astype(float)
-    order = np.argsort(values, kind="mergesort")
-    sorted_vals = values[order]
-    ranks_sorted = np.empty_like(sorted_vals, dtype=float)
-    n = sorted_vals.size
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_vals[j] == sorted_vals[i]:
-            j += 1
-        avg = 0.5 * (i + (j - 1))
-        ranks_sorted[i:j] = avg
-        i = j
-    ranks = np.empty_like(ranks_sorted)
-    ranks[order] = ranks_sorted
-    return ranks
+    return np.asarray(stats.rankdata(values, method="average"), dtype=float) - 1.0
 
 
 def rank_inverse_normal(
