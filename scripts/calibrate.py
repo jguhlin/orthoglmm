@@ -111,6 +111,15 @@ from orthoglmm.calibrate_solver_metadata import (
     select_solver_null_orthogroups as _select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta as _select_solver_null_orthogroups_from_meta,
 )
+from orthoglmm.calibrate_solver_apply import (
+    apply_solver_pools_to_df as _package_apply_solver_pools_to_df,
+    binned_solver_pool_payload as _binned_solver_pool_payload,
+    calibrate_binned_solver_rows as _calibrate_binned_solver_rows,
+    calibrate_global_solver_pool as _package_calibrate_global_solver_pool,
+    init_solver_calibration_columns as _init_solver_calibration_columns,
+    mark_not_testable_calibration as _mark_not_testable_calibration,
+    solver_pool_payload_common as _solver_pool_payload_common,
+)
 from orthoglmm.calibrate_solver_nulls import (
     clade_permutation_indices as _clade_permutation_indices,
     generate_solver_null_batch as _generate_solver_null_batch,
@@ -188,18 +197,6 @@ from orthoglmm.solver_utils import assemble_design_matrix
 
 def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     return _bh_fdr(pvals)
-
-
-def _mark_not_testable_calibration(
-    out_df: pd.DataFrame, sub: pd.DataFrame
-) -> tuple[pd.DataFrame, int]:
-    mask = _result_testable_mask(sub)
-    not_testable = sub.index[~mask.to_numpy()]
-    if len(not_testable):
-        out_df.loc[not_testable, "p_val_calibrated"] = 1.0
-        out_df.loc[not_testable, "calibration_bin"] = "not_testable"
-        out_df.loc[not_testable, "calibration_null_pool_size"] = 0
-    return sub.loc[mask], int(len(not_testable))
 
 
 def rank_top_candidates(df: pd.DataFrame, top_n: int) -> pd.DataFrame:
@@ -1254,37 +1251,6 @@ def _load_solver_null_pools(
     return pools
 
 
-def _init_solver_calibration_columns(df: pd.DataFrame, state: dict) -> pd.DataFrame:
-    out_df = df.copy()
-    out_df["calibration_bin"] = None
-    out_df["calibration_null_pool_size"] = 0
-    out_df["calibration_null_scheme"] = state["resolved_scheme"]
-    out_df["calibration_null_binning"] = state["resolved_binning"]
-    return out_df
-
-
-def _solver_pool_payload_common(
-    payload: dict,
-    *,
-    args: argparse.Namespace,
-    state: dict,
-    lambda_gc: float,
-    lambda_gc_cal: float,
-) -> dict:
-    payload.update(
-        {
-            "solver_null_scheme": args.solver_null_scheme,
-            "solver_null_scheme_resolved": state["resolved_scheme"],
-            "solver_null_binning": state["resolved_binning"],
-            "solver_null_perms": args.solver_null_perms,
-            "lambda_gc": lambda_gc,
-            "lambda_gc_raw": lambda_gc,
-            "lambda_gc_calibrated": lambda_gc_cal,
-        }
-    )
-    return payload
-
-
 def _calibrate_global_solver_pool(
     obs_z: np.ndarray,
     null_pool: np.ndarray,
@@ -1293,130 +1259,13 @@ def _calibrate_global_solver_pool(
     state: dict,
     mode_name: str,
 ) -> tuple[np.ndarray, dict, float, float]:
-    lambda_gc = lambda_gc_from_z(obs_z)
-    p_cal, payload = _calibrate_mode_from_pooled_null(
-        obs_z, null_pool, min_pool=args.solver_null_min_pool
-    )
-    lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
-    _solver_pool_payload_common(
-        payload,
+    return _package_calibrate_global_solver_pool(
+        obs_z,
+        null_pool,
         args=args,
         state=state,
-        lambda_gc=lambda_gc,
-        lambda_gc_cal=lambda_gc_cal,
-    )
-    payload["solver_null_ogs"] = _selected_solver_og_count_for_mode(state, mode_name)
-    if payload["solver_null_ogs"] == 0 and state.get("resolved_binning") == "global":
-        payload["solver_null_ogs"] = len(state.get("selected_ogs", []))
-    return p_cal, payload, lambda_gc, lambda_gc_cal
-
-
-def _calibrate_binned_solver_rows(
-    sub: pd.DataFrame,
-    *,
-    mode_name: str,
-    mode_meta: dict[str, dict],
-    bin_pools: dict[str, dict[str, list[float]]],
-    min_pool: int,
-) -> tuple[np.ndarray, list[str], list[int], int, int, np.ndarray]:
-    obs_z = sub["z_score"].to_numpy(dtype=float)
-    p_cal = np.full(obs_z.shape, np.nan, dtype=float)
-    row_bins: list[str] = []
-    row_pool_sizes: list[int] = []
-    fallback_count = 0
-    unavailable_count = 0
-    global_pool = np.asarray(
-        [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
-        dtype=float,
-    )
-    for pos, (_, row) in enumerate(sub.iterrows()):
-        og_id = str(row["orthogroup_id"])
-        bin_id = mode_meta.get(mode_name, {}).get(og_id, {}).get("bin")
-        if bin_id is None:
-            row_bins.append("unavailable")
-            row_pool_sizes.append(0)
-            unavailable_count += 1
-            continue
-        bin_pool = np.asarray(
-            bin_pools.get(mode_name, {}).get(str(bin_id), []), dtype=float
-        )
-        if bin_pool.size >= min_pool:
-            pool = bin_pool
-            row_bins.append(f"{mode_name}:{bin_id}")
-        elif global_pool.size >= min_pool:
-            pool = global_pool
-            row_bins.append(f"{mode_name}:{bin_id}:global_fallback")
-            fallback_count += 1
-        else:
-            row_bins.append(f"{mode_name}:{bin_id}:unavailable")
-            row_pool_sizes.append(int(bin_pool.size))
-            unavailable_count += 1
-            continue
-        row_pool_sizes.append(int(pool.size))
-        p_cal[pos] = _mid_p_from_abs(float(row["z_score"]), pool)
-    return (
-        p_cal,
-        row_bins,
-        row_pool_sizes,
-        fallback_count,
-        unavailable_count,
-        global_pool,
-    )
-
-
-def _binned_solver_pool_payload(
-    *,
-    args: argparse.Namespace,
-    state: dict,
-    mode_name: str,
-    selected_by_mode: dict[str, dict[str, list[str]]],
-    bin_payload: dict[str, object],
-    bin_pools: dict[str, dict[str, list[float]]],
-    global_pool: np.ndarray,
-    fallback_count: int,
-    unavailable_count: int,
-    lambda_gc: float,
-    lambda_gc_cal: float,
-) -> dict:
-    payload = {
-        "mode": "solver_permutation_binned_empirical",
-        "z_input": "abs_z_score",
-        "null_pool_size": int(global_pool.size),
-        "z": [],
-        "p": [],
-        "solver_null_ogs": int(
-            sum(len(v) for v in selected_by_mode.get(mode_name, {}).values())
-        ),
-        "solver_reps_per_bin": args.solver_reps_per_bin,
-        "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
-        "bin_edges": bin_payload.get(mode_name, {}),
-        "bins": {
-            bin_id: {
-                "representative_ogs": selected_by_mode.get(mode_name, {}).get(
-                    bin_id, []
-                ),
-                "null_pool_size": int(len(vals)),
-            }
-            for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
-        },
-        "global_fallback_rows": int(fallback_count),
-        "unavailable_rows": int(unavailable_count),
-        "min_p_resolution": float(
-            1.0
-            / (
-                1.0
-                + max(
-                    [len(vals) for vals in bin_pools.get(mode_name, {}).values()] or [0]
-                )
-            )
-        ),
-    }
-    return _solver_pool_payload_common(
-        payload,
-        args=args,
-        state=state,
-        lambda_gc=lambda_gc,
-        lambda_gc_cal=lambda_gc_cal,
+        mode_name=mode_name,
+        calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
     )
 
 
@@ -1426,89 +1275,13 @@ def _apply_solver_pools_to_df(
     state: dict,
     bin_pools: dict[str, dict[str, list[float]]],
 ) -> tuple[pd.DataFrame, dict[str, dict], dict[str, float], dict[str, float], float]:
-    out_df = _init_solver_calibration_columns(df, state)
-    mode_payload: dict[str, dict] = {}
-    lambda_raw_map: dict[str, float] = {}
-    lambda_cal_map: dict[str, float] = {}
-
-    resolved_binning = str(state["resolved_binning"])
-    mode_meta = state.get("mode_meta", {})
-    bin_payload = state.get("bin_payload", {})
-    selected_by_mode = state.get("selected_by_mode", {})
-
-    for mode_name, sub in out_df.groupby("test_mode"):
-        sub_testable, not_testable_count = _mark_not_testable_calibration(out_df, sub)
-        obs_z = sub_testable["z_score"].to_numpy(dtype=float)
-        if _mode_uses_global_solver_pool(resolved_binning, mode_name):
-            null_pool = (
-                np.asarray(bin_pools.get(mode_name, {}).get("global", []), dtype=float)
-                if resolved_binning == "global"
-                else _flatten_mode_null_pool(bin_pools, mode_name)
-            )
-            p_cal, payload, lambda_gc, lambda_gc_cal = _calibrate_global_solver_pool(
-                obs_z,
-                null_pool,
-                args=args,
-                state=state,
-                mode_name=mode_name,
-            )
-            out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
-            out_df.loc[sub_testable.index, "calibration_bin"] = (
-                "global" if resolved_binning == "global" else f"{mode_name}:global"
-            )
-            out_df.loc[sub_testable.index, "calibration_null_pool_size"] = int(
-                null_pool.size
-            )
-            payload["mode_null_binning"] = "global"
-            payload["not_testable_rows"] = not_testable_count
-            if resolved_binning == "hybrid":
-                payload["source_bins"] = {
-                    bin_id: int(len(vals))
-                    for bin_id, vals in sorted(bin_pools.get(mode_name, {}).items())
-                }
-            lambda_raw_map[mode_name] = lambda_gc
-            lambda_cal_map[mode_name] = lambda_gc_cal
-            mode_payload[mode_name] = payload
-            continue
-
-        lambda_gc = lambda_gc_from_z(obs_z)
-        lambda_raw_map[mode_name] = lambda_gc
-        (
-            p_cal,
-            row_bins,
-            row_pool_sizes,
-            fallback_count,
-            unavailable_count,
-            global_pool,
-        ) = _calibrate_binned_solver_rows(
-            sub_testable,
-            mode_name=mode_name,
-            mode_meta=mode_meta,
-            bin_pools=bin_pools,
-            min_pool=args.solver_null_min_pool,
-        )
-        out_df.loc[sub_testable.index, "p_val_calibrated"] = p_cal
-        out_df.loc[sub_testable.index, "calibration_bin"] = row_bins
-        out_df.loc[sub_testable.index, "calibration_null_pool_size"] = row_pool_sizes
-        lambda_gc_cal = float(lambda_gc_from_p(p_cal, empty=float("nan")))
-        payload = _binned_solver_pool_payload(
-            args=args,
-            state=state,
-            mode_name=mode_name,
-            selected_by_mode=selected_by_mode,
-            bin_payload=bin_payload,
-            bin_pools=bin_pools,
-            global_pool=global_pool,
-            fallback_count=fallback_count,
-            unavailable_count=unavailable_count,
-            lambda_gc=lambda_gc,
-            lambda_gc_cal=lambda_gc_cal,
-        )
-        payload["mode_null_binning"] = "matched"
-        payload["not_testable_rows"] = not_testable_count
-        lambda_cal_map[mode_name] = lambda_gc_cal
-        mode_payload[mode_name] = payload
-    return out_df, mode_payload, lambda_raw_map, lambda_cal_map, float(state["lam_hat"])
+    return _package_apply_solver_pools_to_df(
+        df,
+        args,
+        state,
+        bin_pools,
+        calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
+    )
 
 
 def _resolve_parametric_null_modes(args: argparse.Namespace) -> list[str]:

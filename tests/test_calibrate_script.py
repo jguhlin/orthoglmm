@@ -87,6 +87,14 @@ from orthoglmm.calibrate_solver_fit_metadata import (
 from orthoglmm.calibrate_solver_fit_chunk import (
     write_solver_null_fit_chunk as package_write_solver_null_fit_chunk,
 )
+from orthoglmm.calibrate_solver_apply import (
+    apply_solver_pools_to_df as package_apply_solver_pools_to_df,
+    binned_solver_pool_payload as package_binned_solver_pool_payload,
+    calibrate_binned_solver_rows as package_calibrate_binned_solver_rows,
+    init_solver_calibration_columns as package_init_solver_calibration_columns,
+    mark_not_testable_calibration as package_mark_not_testable_calibration,
+    solver_pool_payload_common as package_solver_pool_payload_common,
+)
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
     build_solver_bin_metadata as package_build_solver_bin_metadata,
@@ -2642,6 +2650,13 @@ def test_load_solver_null_pools_validates_shards(tmp_path: Path):
 
 
 def test_solver_pool_apply_helpers_global_payload_and_columns():
+    assert _MODULE._init_solver_calibration_columns is package_init_solver_calibration_columns
+    assert _MODULE._mark_not_testable_calibration is package_mark_not_testable_calibration
+    assert _MODULE._solver_pool_payload_common is package_solver_pool_payload_common
+    assert _MODULE._calibrate_binned_solver_rows is package_calibrate_binned_solver_rows
+    assert _MODULE._binned_solver_pool_payload is package_binned_solver_pool_payload
+    assert _MODULE._package_apply_solver_pools_to_df is package_apply_solver_pools_to_df
+
     df = pd.DataFrame({"orthogroup_id": ["OG1"], "test_mode": ["presence_absence"]})
     state = {
         "resolved_scheme": "liability",
