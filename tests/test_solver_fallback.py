@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from orthoglmm.solver_fallback import (
+    _finite_fallback_inputs,
+    _ridge_logistic_beta_se,
+    _warm_start,
+    solve_ridge_fallback,
+)
+
+
+def test_warm_start_gaussian_matches_independent_least_squares():
+    x = np.array([-1.0, 0.0, 1.0, 2.0])
+    y = 1.5 + 0.75 * x
+
+    warm = _warm_start(x, y, "gaussian")
+
+    expected = np.linalg.lstsq(np.column_stack([np.ones_like(x), x]), y, rcond=None)[0]
+    np.testing.assert_allclose(warm, expected, rtol=0, atol=1e-12)
+
+
+def test_finite_fallback_inputs_filters_nonfinite_rows_and_reports_counts():
+    x = np.array([0.0, 1.0, np.nan, 2.0])
+    y = np.array([1.0, 0.0, 1.0, 3.0])
+    cov = np.array([[1.0], [np.nan], [2.0], [3.0]])
+    weights = np.array([1.0, 2.0, 3.0, np.inf])
+
+    x_out, y_out, cov_out, weights_out, diag = _finite_fallback_inputs(
+        x, y, cov, weights
+    )
+
+    np.testing.assert_array_equal(x_out, [0.0])
+    np.testing.assert_array_equal(y_out, [1.0])
+    np.testing.assert_array_equal(cov_out, [[1.0]])
+    np.testing.assert_array_equal(weights_out, [1.0])
+    assert diag == {
+        "n_input_observations": 4,
+        "n_solver_observations": 1,
+        "n_solver_dropped_nonfinite": 3,
+    }
+
+
+def test_solve_ridge_fallback_gaussian_matches_penalized_normal_equations():
+    x = np.array([0.0, 1.0, 2.0, 3.0])
+    y = np.array([1.0, 2.0, 3.0, 4.0])
+    ridge = 0.5
+
+    out = solve_ridge_fallback(x, y, family="gaussian", ridge_lambda=ridge)
+
+    X = np.column_stack([np.ones_like(x), x])
+    H = X.T @ X + np.diag([0.0, ridge])
+    coef = np.linalg.solve(H, X.T @ y)
+    assert out["beta"] == pytest.approx(float(coef[1]), abs=1e-12)
+    assert out["method"] == "fallback_ridge"
+    assert out["success"] is True
+
+
+def test_ridge_logistic_beta_se_returns_positive_standard_error():
+    x = jnp.array([0.0, 0.0, 1.0, 1.0], dtype=jnp.float64)
+    y = jnp.array([0.0, 1.0, 0.0, 1.0], dtype=jnp.float64)
+
+    beta, se = _ridge_logistic_beta_se(x, y, ridge_lambda=0.25)
+
+    assert np.isfinite(float(beta))
+    assert float(se) > 0.0
