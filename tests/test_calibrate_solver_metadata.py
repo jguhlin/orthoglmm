@@ -13,6 +13,7 @@ from orthoglmm.calibrate_solver_metadata import (
     presence_bin_id,
     quantile_edges,
     select_representatives_by_bin,
+    select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta,
 )
 
@@ -133,3 +134,18 @@ def test_select_solver_null_orthogroups_from_meta_is_deterministic_and_stratifie
     assert first == second
     assert len(first) == 2
     assert set(first).issubset({item["og_id"] for item in meta})
+
+
+def test_select_solver_null_orthogroups_builds_meta_from_predictors():
+    selected = select_solver_null_orthogroups(
+        {
+            "OG1": (np.array([1, 0, 0]), np.array([1, 0, 0])),
+            "OG2": (np.array([0, 0, 0]), np.array([0, 0, 0])),
+            "OG3": (np.array([1, 1, 0]), np.array([2, 1, 0])),
+        },
+        {"OG1", "OG2", "OG3"},
+        n_select=0,
+        seed=11,
+    )
+
+    assert selected == ["OG1", "OG3"]

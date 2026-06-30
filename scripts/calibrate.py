@@ -98,6 +98,7 @@ from orthoglmm.calibrate_solver_metadata import (
     presence_mode_metadata as _presence_mode_metadata,
     quantile_edges as _quantile_edges,
     select_representatives_by_bin as _select_representatives_by_bin,
+    select_solver_null_orthogroups as _select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta as _select_solver_null_orthogroups_from_meta,
 )
 from orthoglmm.calibrate_solver_tasks import (
@@ -986,61 +987,6 @@ def _iter_predictor_batches(
 
     if batch:
         yield batch
-
-
-def _select_solver_null_orthogroups(
-    predictor_map: dict[str, object],
-    candidate_ids: set[str],
-    n_select: int,
-    seed: int,
-) -> list[str]:
-    meta = []
-    for og_id, predictor in predictor_map.items():
-        if og_id not in candidate_ids:
-            continue
-        responses = _mode_responses_for_predictor(og_id, predictor)
-        first_response = next(iter(responses.values()))[0]
-        n_present = int(np.sum(np.asarray(first_response) > 0))
-        if n_present <= 0:
-            continue
-        prevalence = float(np.mean(np.asarray(first_response) > 0))
-        meta.append({"og_id": og_id, "n_present": n_present, "prevalence": prevalence})
-
-    if not meta:
-        raise ValueError(
-            "No overlapping orthogroups available for solver-permutation calibration"
-        )
-
-    if n_select <= 0 or n_select >= len(meta):
-        return sorted(m["og_id"] for m in meta)
-
-    rng = np.random.default_rng(seed)
-    p_vals = np.array([m["prevalence"] for m in meta], dtype=float)
-    n_vals = np.array([m["n_present"] for m in meta], dtype=float)
-    p_edges = np.quantile(p_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
-    n_edges = np.quantile(n_vals, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
-
-    def _bin(value: float, edges: np.ndarray) -> int:
-        for i in range(len(edges) - 1):
-            if value <= edges[i + 1] or i == len(edges) - 2:
-                return i
-        return len(edges) - 2
-
-    bins: dict[tuple[int, int], list[str]] = {}
-    for m in meta:
-        key = (_bin(m["prevalence"], p_edges), _bin(m["n_present"], n_edges))
-        bins.setdefault(key, []).append(m["og_id"])
-
-    non_empty = [k for k, v in bins.items() if v]
-    base = n_select // len(non_empty)
-    rem = n_select % len(non_empty)
-    selected: list[str] = []
-    for idx, key in enumerate(sorted(non_empty)):
-        pool = bins[key][:]
-        rng.shuffle(pool)
-        quota = base + (1 if idx < rem else 0)
-        selected.extend(pool[: min(len(pool), quota)])
-    return sorted(set(selected))
 
 
 def _mid_p_from_abs(obs_z: float, null_z: np.ndarray) -> float:

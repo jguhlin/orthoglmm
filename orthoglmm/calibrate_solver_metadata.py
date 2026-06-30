@@ -211,6 +211,42 @@ def select_solver_null_orthogroups_from_meta(
     return sorted(set(selected))
 
 
+def select_solver_null_orthogroups(
+    predictor_map: dict[str, object],
+    candidate_ids: set[str],
+    n_select: int,
+    seed: int,
+    *,
+    mode_responses_for_predictor_fn=mode_responses_for_predictor,
+) -> list[str]:
+    meta = solver_null_orthogroup_meta(
+        predictor_map,
+        candidate_ids,
+        mode_responses_for_predictor_fn=mode_responses_for_predictor_fn,
+    )
+    return select_solver_null_orthogroups_from_meta(meta, n_select, seed)
+
+
+def solver_null_orthogroup_meta(
+    predictor_map: dict[str, object],
+    candidate_ids: set[str],
+    *,
+    mode_responses_for_predictor_fn=mode_responses_for_predictor,
+) -> list[dict[str, object]]:
+    meta = []
+    for og_id, predictor in predictor_map.items():
+        if og_id not in candidate_ids:
+            continue
+        responses = mode_responses_for_predictor_fn(og_id, predictor)
+        first_response = next(iter(responses.values()))[0]
+        n_present = int(np.sum(np.asarray(first_response) > 0))
+        if n_present <= 0:
+            continue
+        prevalence = float(np.mean(np.asarray(first_response) > 0))
+        meta.append({"og_id": og_id, "n_present": n_present, "prevalence": prevalence})
+    return meta
+
+
 def _stratified_global_meta_bins(
     meta: list[dict[str, object]],
 ) -> dict[tuple[int, int], list[str]]:

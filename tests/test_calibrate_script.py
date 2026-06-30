@@ -89,6 +89,7 @@ from orthoglmm.calibrate_solver_metadata import (
     presence_bin_id as package_presence_bin_id,
     quantile_edges as package_quantile_edges,
     select_representatives_by_bin as package_select_representatives_by_bin,
+    select_solver_null_orthogroups as package_select_solver_null_orthogroups,
     select_solver_null_orthogroups_from_meta as package_select_solver_null_orthogroups_from_meta,
 )
 from orthoglmm.calibrate_solver_tasks import (
@@ -801,6 +802,10 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     assert (
         _MODULE._select_solver_null_orthogroups_from_meta
         is package_select_solver_null_orthogroups_from_meta
+    )
+    assert (
+        _MODULE._select_solver_null_orthogroups
+        is package_select_solver_null_orthogroups
     )
     assert (
         _MODULE._attach_solver_raw_p_metadata
