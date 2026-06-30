@@ -159,75 +159,82 @@ def run_on_tree(
     )
 
 
-def main(args: argparse.Namespace) -> None:
-    """Main entry point for elastic solver."""
-    prep = load_prep_bundle(args.prep_npz)
-
-    # Create elastic kernel from species tree
+def _create_elastic_kernel(args: argparse.Namespace) -> ElasticPhyloKernel:
     print(f"Creating elastic kernel from species tree: {args.species_tree}")
     elastic_kernel = ElasticPhyloKernel(args.species_tree, preserve_underscores=True)
     print(
         f"  Loaded tree with {elastic_kernel.n_nodes} nodes and {elastic_kernel.n_branches} branches"
     )
+    return elastic_kernel
 
-    # Get gene tree paths
-    tree_paths = []
+
+def _tree_paths_from_args(args: argparse.Namespace) -> list[Path]:
     if args.tree_glob:
-        tree_paths = sorted(Path(p) for p in glob.glob(args.tree_glob))
-    elif args.tree_list:
+        return sorted(Path(p) for p in glob.glob(args.tree_glob))
+    if args.tree_list:
         with open(args.tree_list, "r") as f:
-            tree_paths = [Path(line.strip()) for line in f if line.strip()]
-    elif args.count_matrix:
+            return [Path(line.strip()) for line in f if line.strip()]
+    if args.count_matrix:
         raise NotImplementedError(
             "Count matrix mode not yet supported for elastic solver. "
             "Please provide --tree-glob or --tree-list."
         )
+    return []
 
-    if not tree_paths:
-        raise ValueError("No gene trees found. Check --tree-glob or --tree-list.")
 
-    print(f"Found {len(tree_paths)} gene trees to process")
-
-    # Process each tree
+def _process_tree_paths(
+    tree_paths: list[Path],
+    *,
+    prep: dict,
+    elastic_kernel: ElasticPhyloKernel,
+    branch_penalty: float,
+) -> list[dict]:
     all_rows = []
     for i, tree_path in enumerate(tree_paths):
         if (i + 1) % 100 == 0 or i == 0:
             print(f"Processing {i + 1}/{len(tree_paths)}: {tree_path.name}")
         try:
-            rows = run_on_tree(tree_path, prep, elastic_kernel, args.branch_penalty)
+            rows = run_on_tree(tree_path, prep, elastic_kernel, branch_penalty)
             all_rows.extend(rows)
         except Exception as e:
             import warnings
 
             warnings.warn(f"Failed to process {tree_path}: {e}")
             continue
+    return all_rows
 
-    # Write output
+
+def _write_branch_scalars(all_rows: list[dict], out_csv: Path) -> Path | None:
+    branch_data = []
+    for row in all_rows:
+        if "branch_scalars" in row and row.get("converged"):
+            branch_data.append(
+                {
+                    "orthogroup_id": row["orthogroup_id"],
+                    "test_mode": row["test_mode"],
+                    "branch_scalars": row.get("branch_scalars", []),
+                    "branch_stretch_factors": row.get("branch_stretch_factors", []),
+                }
+            )
+    if not branch_data:
+        return None
+    import pandas as pd
+
+    branch_df = pd.DataFrame(branch_data)
+    branch_path = out_csv.parent / "branch_scalars.parquet"
+    branch_df.to_parquet(branch_path, index=False)
+    print(f"Wrote branch scalars to {branch_path}")
+    return branch_path
+
+
+def _write_elastic_outputs(all_rows: list[dict], args: argparse.Namespace) -> list[str]:
     out_csv = Path(args.out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     import pandas as pd
 
     df = pd.DataFrame(all_rows)
-
-    # Save branch scalars separately if requested
     if args.save_branch_scalars and all_rows:
-        # Extract unique branch scalar vectors
-        branch_data = []
-        for row in all_rows:
-            if "branch_scalars" in row and row.get("converged"):
-                branch_data.append(
-                    {
-                        "orthogroup_id": row["orthogroup_id"],
-                        "test_mode": row["test_mode"],
-                        "branch_scalars": row.get("branch_scalars", []),
-                        "branch_stretch_factors": row.get("branch_stretch_factors", []),
-                    }
-                )
-        if branch_data:
-            branch_df = pd.DataFrame(branch_data)
-            branch_path = out_csv.parent / "branch_scalars.parquet"
-            branch_df.to_parquet(branch_path, index=False)
-            print(f"Wrote branch scalars to {branch_path}")
+        _write_branch_scalars(all_rows, out_csv)
 
     fmt = args.out_format
     written = []
@@ -240,10 +247,14 @@ def main(args: argparse.Namespace) -> None:
         )
         df.to_parquet(pq_path, index=False)
         written.append(str(pq_path))
+    return written
 
-    # Write metadata
+
+def _write_elastic_meta(
+    args: argparse.Namespace, elastic_kernel: ElasticPhyloKernel, n_trees: int
+) -> None:
     meta = {
-        "gene_trees": len(tree_paths),
+        "gene_trees": n_trees,
         "solver_type": "elastic",
         "species_tree": args.species_tree,
         "branch_penalty_weight": args.branch_penalty,
@@ -252,26 +263,46 @@ def main(args: argparse.Namespace) -> None:
     }
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
 
+
+def _print_elastic_summary(all_rows: list[dict], *, save_branch_scalars: bool) -> None:
+    if not all_rows:
+        return
+    converged_count = sum(1 for r in all_rows if r.get("converged"))
+    print(f"\nSummary:")
+    print(f"  Total models fit: {len(all_rows)}")
+    print(f"  Converged: {converged_count} ({100*converged_count/len(all_rows):.1f}%)")
+    if save_branch_scalars:
+        total_stretched = sum(
+            r.get("n_branches_stretched", 0) for r in all_rows if r.get("converged")
+        )
+        total_shrunk = sum(
+            r.get("n_branches_shrunk", 0) for r in all_rows if r.get("converged")
+        )
+        print(f"  Total branches stretched: {total_stretched}")
+        print(f"  Total branches shrunk: {total_shrunk}")
+
+
+def main(args: argparse.Namespace) -> None:
+    """Main entry point for elastic solver."""
+    prep = load_prep_bundle(args.prep_npz)
+    elastic_kernel = _create_elastic_kernel(args)
+    tree_paths = _tree_paths_from_args(args)
+    if not tree_paths:
+        raise ValueError("No gene trees found. Check --tree-glob or --tree-list.")
+
+    print(f"Found {len(tree_paths)} gene trees to process")
+    all_rows = _process_tree_paths(
+        tree_paths,
+        prep=prep,
+        elastic_kernel=elastic_kernel,
+        branch_penalty=args.branch_penalty,
+    )
+    written = _write_elastic_outputs(all_rows, args)
+    _write_elastic_meta(args, elastic_kernel, len(tree_paths))
+    out_csv = Path(args.out_csv)
     target_desc = ", ".join(written) if written else str(out_csv)
     print(f"Wrote {target_desc} ({len(all_rows)} rows)")
-
-    # Print summary statistics
-    if all_rows:
-        converged_count = sum(1 for r in all_rows if r.get("converged"))
-        print(f"\nSummary:")
-        print(f"  Total models fit: {len(all_rows)}")
-        print(
-            f"  Converged: {converged_count} ({100*converged_count/len(all_rows):.1f}%)"
-        )
-        if args.save_branch_scalars:
-            total_stretched = sum(
-                r.get("n_branches_stretched", 0) for r in all_rows if r.get("converged")
-            )
-            total_shrunk = sum(
-                r.get("n_branches_shrunk", 0) for r in all_rows if r.get("converged")
-            )
-            print(f"  Total branches stretched: {total_stretched}")
-            print(f"  Total branches shrunk: {total_shrunk}")
+    _print_elastic_summary(all_rows, save_branch_scalars=args.save_branch_scalars)
 
 
 def build_parser() -> argparse.ArgumentParser:

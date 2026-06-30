@@ -65,3 +65,49 @@ def test_significance_from_ci_basic(data):
 def test_significance_from_ci_handles_nan():
     assert _significance_from_ci(float("nan"), 1.0, 0.0) is None
     assert _significance_from_ci(0.0, float("nan"), 0.0) is None
+
+
+def test_summarize_includes_main_node_and_provenance_sections():
+    text = sr.summarize(
+        {
+            "orthogroup_id": "OG1",
+            "gene_presence_enrichment": {
+                "effect_logit": 0.5,
+                "ci_logit": [0.1, 0.9],
+                "bayes_two_sided": 0.01,
+                "convergence": {"final_loss": 3.0},
+            },
+            "canary_null": {
+                "presence": [
+                    {"bayes_two_sided": 0.2},
+                    {"bayes_two_sided": 0.5},
+                ]
+            },
+            "node_summary": {"tested": 2, "hits": 1},
+            "node_tests": [
+                {
+                    "node_id": 3,
+                    "clade_effect": 1.0,
+                    "clade_ci_low": 0.2,
+                    "clade_ci_high": 1.8,
+                    "clade_bayes_two_sided": 0.02,
+                }
+            ],
+            "input_fingerprint": {
+                "sha256": "abc",
+                "summary": {"n_species": 4, "presence_sum": 2, "copynumber_sum": 3},
+            },
+        },
+        alpha=0.05,
+        emp_alpha=0.1,
+        markdown=False,
+        metrics_csv=None,
+    )
+
+    assert "Summary for OG1" in text
+    assert "Gene presence ~ phenotype" in text
+    assert "empirical p (perm)" in text
+    assert "Node Summary" in text
+    assert "node 3:" in text
+    assert "input sha256: abc" in text
+    assert "Interpretation Guide" in text
