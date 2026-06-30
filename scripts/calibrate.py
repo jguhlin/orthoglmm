@@ -57,6 +57,16 @@ from orthoglmm.calibrate_io import (
     write_solver_null_fit_metadata as _write_solver_null_fit_metadata,
     write_solver_null_rows as _write_solver_null_rows,
 )
+from orthoglmm.calibrate_pvals import (
+    PVAL_ADD_COLUMNS,
+    apply_score_empirical_fields as _apply_score_empirical_fields,
+    apply_tail_fields as _apply_tail_fields,
+    empty_pval_add_columns as _empty_pval_add_columns,
+    flatten_mode_null_pool as _flatten_mode_null_pool,
+    load_solver_null_pools_for_column as _load_solver_null_pools_for_column,
+    pool_for_calibration_row as _pool_for_calibration_row,
+    tail_extrapolated_p as _tail_extrapolated_p,
+)
 from orthoglmm.calibrate_results import (
     calibration_result_provenance_fields as _calibration_result_provenance_fields,
     calibration_status_series as _calibration_status_series,
@@ -1362,57 +1372,6 @@ def _calibrate_mode_from_pooled_null(
     }
 
 
-PVAL_ADD_COLUMNS = [
-    "pval_adds_version",
-    "score_beta",
-    "score_se",
-    "score_z",
-    "score_p_asymptotic",
-    "score_status",
-    "score_p_empirical",
-    "score_q_empirical",
-    "score_null_pool_size",
-    "score_empirical_status",
-    "score_p_spa",
-    "score_spa_status",
-    "score_spa_iterations",
-    "p_tail_extrapolated",
-    "tail_fit_status",
-    "tail_fit_n_exceedances",
-    "tail_fit_threshold_abs_z",
-    "rank_abs_z",
-    "rank_score_p_asymptotic",
-    "rank_score_p_spa",
-    "rank_score_p_empirical",
-    "rank_tail_extrapolated",
-    "rank_empirical_then_abs_z",
-]
-
-
-def _empty_pval_add_columns(out: pd.DataFrame) -> pd.DataFrame:
-    out["pval_adds_version"] = "v1"
-    for col in [
-        "score_beta",
-        "score_se",
-        "score_z",
-        "score_p_asymptotic",
-        "score_p_empirical",
-        "score_q_empirical",
-        "score_null_pool_size",
-        "score_p_spa",
-        "score_spa_iterations",
-        "p_tail_extrapolated",
-        "tail_fit_n_exceedances",
-        "tail_fit_threshold_abs_z",
-    ]:
-        out[col] = np.nan
-    out["score_status"] = "not_computed"
-    out["score_empirical_status"] = "not_computed"
-    out["score_spa_status"] = "not_computed"
-    out["tail_fit_status"] = "not_computed"
-    return out
-
-
 def _add_observed_score_fields(
     out: pd.DataFrame,
     *,
@@ -1517,215 +1476,6 @@ def _add_observed_score_fields(
     out["score_spa_status"] = [
         observed.get(key, {}).get("score_spa_status", "feature_missing") for key in keys
     ]
-    return out
-
-
-def _load_solver_null_pools_for_column(
-    paths: list[Path],
-    expected_hash: str | set[str] | list[str],
-    *,
-    column: str,
-    expected_compatibility_hash: str | set[str] | list[str] | None = None,
-) -> dict[str, dict[str, list[float]]] | None:
-    pools: dict[str, dict[str, list[float]]] = {
-        "presence_absence": {},
-        "copy_number": {},
-    }
-    found = False
-    for path in paths:
-        sub = _read_solver_null_shard(path)
-        _validate_solver_null_shard(
-            sub, path, expected_hash, expected_compatibility_hash
-        )
-        if column not in sub.columns:
-            continue
-        found = True
-        for row in sub.itertuples(index=False):
-            mode = str(getattr(row, "mode"))
-            bin_id = str(getattr(row, "bin_id"))
-            value = float(getattr(row, column))
-            if np.isfinite(value):
-                pools.setdefault(mode, {}).setdefault(bin_id, []).append(value)
-    return pools if found else None
-
-
-def _pool_for_calibration_row(
-    pools: dict[str, dict[str, list[float]]] | None,
-    mode_name: str,
-    calibration_bin: object,
-) -> np.ndarray:
-    if pools is None:
-        return np.asarray([], dtype=float)
-    mode_pools = pools.get(str(mode_name), {})
-    label = "" if pd.isna(calibration_bin) else str(calibration_bin)
-    if label == "global":
-        return np.asarray(mode_pools.get("global", []), dtype=float)
-    if "global_fallback" in label or label.endswith(":global"):
-        return _flatten_mode_null_pool(pools, str(mode_name))
-    prefix = f"{mode_name}:"
-    if label.startswith(prefix):
-        bin_id = label[len(prefix) :].split(":", 1)[0]
-        return np.asarray(mode_pools.get(bin_id, []), dtype=float)
-    if label in mode_pools:
-        return np.asarray(mode_pools.get(label, []), dtype=float)
-    return _flatten_mode_null_pool(pools, str(mode_name))
-
-
-def _apply_score_empirical_fields(
-    out: pd.DataFrame,
-    *,
-    score_pools: dict[str, dict[str, list[float]]] | None,
-) -> pd.DataFrame:
-    if score_pools is None:
-        out["score_empirical_status"] = "null_score_missing"
-        return out
-    p_emp = np.full(len(out), np.nan, dtype=float)
-    pool_sizes = np.zeros(len(out), dtype=float)
-    statuses = np.full(len(out), "null_score_missing", dtype=object)
-    for pos, row in enumerate(out.itertuples(index=False)):
-        obs = float(getattr(row, "score_z", np.nan))
-        mode_name = str(getattr(row, "test_mode"))
-        cal_bin = getattr(row, "calibration_bin", "")
-        pool = _pool_for_calibration_row(score_pools, mode_name, cal_bin)
-        pool = pool[np.isfinite(pool)]
-        pool_sizes[pos] = float(pool.size)
-        if not np.isfinite(obs):
-            statuses[pos] = "score_missing"
-        elif pool.size == 0:
-            statuses[pos] = "null_score_missing"
-        else:
-            p_emp[pos] = _mid_p_from_abs(obs, pool)
-            statuses[pos] = "ok"
-    out["score_p_empirical"] = p_emp
-    out["score_null_pool_size"] = pool_sizes
-    out["score_empirical_status"] = statuses
-    q_emp = np.full(len(out), np.nan, dtype=float)
-    ok = statuses == "ok"
-    if np.any(ok):
-        q_emp[ok] = bh_fdr(p_emp[ok])
-    out["score_q_empirical"] = q_emp
-    return out
-
-
-def _tail_extrapolated_p(
-    abs_obs: float, null_pool: np.ndarray
-) -> tuple[float, str, int, float]:
-    pool = np.abs(np.asarray(null_pool, dtype=float))
-    pool = pool[np.isfinite(pool)]
-    if pool.size < 1000:
-        return np.nan, "insufficient_null_pool", 0, np.nan
-    threshold = float(np.quantile(pool, 0.95))
-    exceed = pool[pool > threshold] - threshold
-    if exceed.size < 100:
-        return np.nan, "insufficient_tail_exceedances", int(exceed.size), threshold
-    if not np.isfinite(abs_obs):
-        return np.nan, "observed_stat_missing", int(exceed.size), threshold
-    if abs_obs <= threshold:
-        return np.nan, "below_tail_threshold", int(exceed.size), threshold
-    try:
-        from scipy.stats import genpareto
-
-        shape, loc, scale = genpareto.fit(exceed, floc=0.0)
-        if not np.isfinite(scale) or scale <= 0:
-            return np.nan, "tail_fit_failed", int(exceed.size), threshold
-        tail_fraction = exceed.size / pool.size
-        tail_p = tail_fraction * genpareto.sf(
-            abs_obs - threshold, shape, loc=loc, scale=scale
-        )
-        tail_p = float(min(max(tail_p, np.nextafter(0.0, 1.0)), 1.0))
-        return tail_p, "ok_gpd_95pct", int(exceed.size), threshold
-    except Exception:
-        return np.nan, "tail_fit_failed", int(exceed.size), threshold
-
-
-def _apply_tail_fields(
-    out: pd.DataFrame,
-    *,
-    z_pools: dict[str, dict[str, list[float]]] | None,
-) -> pd.DataFrame:
-    p_tail = np.full(len(out), np.nan, dtype=float)
-    statuses = np.full(len(out), "null_pool_missing", dtype=object)
-    n_exceed = np.full(len(out), np.nan, dtype=float)
-    thresholds = np.full(len(out), np.nan, dtype=float)
-    model_cache: dict[
-        tuple[str, str],
-        tuple[str, int, float, tuple[float, float, float] | None, float],
-    ] = {}
-    for pos, row in enumerate(out.itertuples(index=False)):
-        mode_name = str(getattr(row, "test_mode"))
-        cal_bin = getattr(row, "calibration_bin", "")
-        obs = abs(float(getattr(row, "z_score", np.nan)))
-        label = "" if pd.isna(cal_bin) else str(cal_bin)
-        key = (mode_name, label)
-        if key not in model_cache:
-            pool = _pool_for_calibration_row(z_pools, mode_name, cal_bin)
-            abs_pool = np.abs(np.asarray(pool, dtype=float))
-            abs_pool = abs_pool[np.isfinite(abs_pool)]
-            if abs_pool.size < 1000:
-                model_cache[key] = ("insufficient_null_pool", 0, np.nan, None, np.nan)
-            else:
-                threshold = float(np.quantile(abs_pool, 0.95))
-                exceed = abs_pool[abs_pool > threshold] - threshold
-                if exceed.size < 100:
-                    model_cache[key] = (
-                        "insufficient_tail_exceedances",
-                        int(exceed.size),
-                        threshold,
-                        None,
-                        np.nan,
-                    )
-                else:
-                    try:
-                        from scipy.stats import genpareto
-
-                        shape, loc, scale = genpareto.fit(exceed, floc=0.0)
-                        if not np.isfinite(scale) or scale <= 0:
-                            model_cache[key] = (
-                                "tail_fit_failed",
-                                int(exceed.size),
-                                threshold,
-                                None,
-                                np.nan,
-                            )
-                        else:
-                            model_cache[key] = (
-                                "ok_gpd_95pct",
-                                int(exceed.size),
-                                threshold,
-                                (float(shape), float(loc), float(scale)),
-                                float(exceed.size / abs_pool.size),
-                            )
-                    except Exception:
-                        model_cache[key] = (
-                            "tail_fit_failed",
-                            int(exceed.size),
-                            threshold,
-                            None,
-                            np.nan,
-                        )
-        status, n_tail, threshold, params, tail_fraction = model_cache[key]
-        p_val = np.nan
-        if status == "ok_gpd_95pct":
-            if not np.isfinite(obs):
-                status = "observed_stat_missing"
-            elif obs <= threshold:
-                status = "below_tail_threshold"
-            else:
-                from scipy.stats import genpareto
-
-                shape, loc, scale = params or (np.nan, np.nan, np.nan)
-                p_val = tail_fraction * genpareto.sf(
-                    obs - threshold, shape, loc=loc, scale=scale
-                )
-                p_val = float(min(max(p_val, np.nextafter(0.0, 1.0)), 1.0))
-        p_tail[pos] = p_val
-        statuses[pos] = status
-        n_exceed[pos] = float(n_tail) if n_tail else np.nan
-        thresholds[pos] = threshold
-    out["p_tail_extrapolated"] = p_tail
-    out["tail_fit_status"] = statuses
-    out["tail_fit_n_exceedances"] = n_exceed
-    out["tail_fit_threshold_abs_z"] = thresholds
     return out
 
 
@@ -2126,15 +1876,6 @@ def _selected_solver_og_count_for_mode(state: dict, mode_name: str) -> int:
             len(v)
             for v in state.get("selected_by_mode", {}).get(str(mode_name), {}).values()
         )
-    )
-
-
-def _flatten_mode_null_pool(
-    bin_pools: dict[str, dict[str, list[float]]], mode_name: str
-) -> np.ndarray:
-    return np.asarray(
-        [z for vals in bin_pools.get(mode_name, {}).values() for z in vals],
-        dtype=float,
     )
 
 

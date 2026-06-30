@@ -36,6 +36,15 @@ from orthoglmm.calibrate_config import (
 from orthoglmm.calibrate_diagnostics import (
     add_calibration_diagnostics as package_add_calibration_diagnostics,
 )
+from orthoglmm.calibrate_pvals import (
+    apply_score_empirical_fields as package_apply_score_empirical_fields,
+    apply_tail_fields as package_apply_tail_fields,
+    empty_pval_add_columns as package_empty_pval_add_columns,
+    flatten_mode_null_pool as package_flatten_mode_null_pool,
+    load_solver_null_pools_for_column as package_load_solver_null_pools_for_column,
+    pool_for_calibration_row as package_pool_for_calibration_row,
+    tail_extrapolated_p as package_tail_extrapolated_p,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
     expand_paths as package_expand_paths,
@@ -1845,6 +1854,17 @@ def test_solver_permutation_fit_apply_matches_full_run(tmp_path: Path):
 
 
 def test_solver_permutation_add_pval_fields_fit_apply(tmp_path: Path):
+    assert _MODULE._empty_pval_add_columns is package_empty_pval_add_columns
+    assert _MODULE._apply_score_empirical_fields is package_apply_score_empirical_fields
+    assert _MODULE._apply_tail_fields is package_apply_tail_fields
+    assert (
+        _MODULE._load_solver_null_pools_for_column
+        is package_load_solver_null_pools_for_column
+    )
+    assert _MODULE._flatten_mode_null_pool is package_flatten_mode_null_pool
+    assert _MODULE._pool_for_calibration_row is package_pool_for_calibration_row
+    assert _MODULE._tail_extrapolated_p is package_tail_extrapolated_p
+
     prep_path, gw_path, count_path = _write_tiny_solver_calibration_inputs(tmp_path)
     common = [
         *_tiny_solver_calibration_common_args(prep_path, gw_path, count_path),
