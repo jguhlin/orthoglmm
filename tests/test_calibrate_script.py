@@ -15,6 +15,21 @@ from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
 from orthoglmm.calibrate_cli import build_parser as package_build_parser
+from orthoglmm.calibrate_io import (
+    SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
+    expand_paths as package_expand_paths,
+    file_sha256 as package_file_sha256,
+    parse_solver_null_chunk_indices as package_parse_solver_null_chunk_indices,
+    resolve_solver_null_chunk_indices as package_resolve_solver_null_chunk_indices,
+    solver_null_chunk_task_count as package_solver_null_chunk_task_count,
+    solver_null_output_path as package_solver_null_output_path,
+    task_belongs_to_solver_null_chunk as package_task_belongs_to_solver_null_chunk,
+    validate_completed_solver_null_chunk as package_validate_completed_solver_null_chunk,
+    validate_solver_null_chunk as package_validate_solver_null_chunk,
+    write_json_atomic as package_write_json_atomic,
+    write_solver_null_fit_metadata as package_write_solver_null_fit_metadata,
+    write_solver_null_rows as package_write_solver_null_rows,
+)
 from orthoglmm.nulls import (
     simulate_liability_threshold_nulls,
     simulate_rank_matched_nulls,
@@ -733,6 +748,14 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
 
 
 def test_path_expansion_and_solver_null_chunk_helpers(tmp_path: Path):
+    assert _MODULE._expand_paths is package_expand_paths
+    assert _MODULE._solver_null_chunk_task_count is package_solver_null_chunk_task_count
+    assert (
+        _MODULE._task_belongs_to_solver_null_chunk
+        is package_task_belongs_to_solver_null_chunk
+    )
+    assert _MODULE._validate_solver_null_chunk is package_validate_solver_null_chunk
+
     first = tmp_path / "a.csv"
     second = tmp_path / "b.csv"
     first.write_text("x\n1\n")
@@ -2018,6 +2041,16 @@ def test_solver_null_chunk_helpers_partition_tasks():
 
 
 def test_solver_null_chunk_index_parser_and_packed_output_paths(tmp_path: Path):
+    assert (
+        _MODULE._parse_solver_null_chunk_indices
+        is package_parse_solver_null_chunk_indices
+    )
+    assert (
+        _MODULE._resolve_solver_null_chunk_indices
+        is package_resolve_solver_null_chunk_indices
+    )
+    assert _MODULE._solver_null_output_path is package_solver_null_output_path
+
     assert _MODULE._parse_solver_null_chunk_indices("0,1,5-7,1") == [
         0,
         1,
@@ -2053,6 +2086,13 @@ def test_solver_null_chunk_index_parser_and_packed_output_paths(tmp_path: Path):
 
 
 def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
+    assert _MODULE._SOLVER_NULL_COLUMNS is PACKAGE_SOLVER_NULL_COLUMNS
+    assert _MODULE._write_solver_null_rows is package_write_solver_null_rows
+    assert (
+        _MODULE._write_solver_null_fit_metadata
+        is package_write_solver_null_fit_metadata
+    )
+
     args = Namespace(solver_null_output=None, out_prefix=str(tmp_path / "cal"))
     assert (
         _MODULE._solver_null_output_path(args, 2)
@@ -2123,6 +2163,13 @@ def test_solver_null_atomic_write_does_not_publish_failed_partial(
 
 
 def test_solver_null_resume_validates_metadata_and_settings_hash(tmp_path: Path):
+    assert _MODULE._file_sha256 is package_file_sha256
+    assert _MODULE._write_json_atomic is package_write_json_atomic
+    assert (
+        _MODULE._validate_completed_solver_null_chunk
+        is package_validate_completed_solver_null_chunk
+    )
+
     output = tmp_path / "chunk0.csv"
     state = {"settings_hash": "hash1", "settings_payload": {"x": 1}}
     rows = [
