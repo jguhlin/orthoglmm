@@ -119,53 +119,60 @@ def summarize_main_tests_deterministic(
         if not og or not model:
             continue
         if model in ("presence", "copynumber"):
-            test = (
-                "gene_presence_enrichment"
-                if model == "presence"
-                else "gene_copynumber_enrichment"
-            )
-            family = "bernoulli" if model == "presence" else "poisson"
-            beta = r.get("beta")
-            z = r.get("z_beta")
-            p = r.get("p_value", r.get("wald_p"))
-            row = {
-                "orthogroup_id": og,
-                "test": test,
-                "family": family,
-                "effect": beta,
-                "ci_low": np.nan,
-                "ci_high": np.nan,
-                "z": z,
-                "wald_p": p,
-                "p_value": p,
-                "sigma_phylo": r.get("sigma_phylo"),
-                "n_eff": r.get("n_eff"),
-                "method": r.get("method"),
-                "rho_blend": r.get("rho_blend"),
-                "rho_used": r.get("rho_used"),
-                "ridge_lambda": r.get("ridge_lambda"),
-            }
-            main_rows.append(row)
+            main_rows.append(_deterministic_main_row(r, og, model))
         elif model == "node":
-            z = r.get("z_beta")
-            p = r.get("p_value", r.get("wald_p"))
-            node_rows.append(
-                {
-                    "orthogroup_id": og,
-                    "node_id": r.get("node_id"),
-                    "clade_effect": r.get("beta"),
-                    "clade_z_beta": z,
-                    "clade_wald_p": p,
-                    "n_in_clade": r.get("n_in_clade"),
-                    "n_total_subset": r.get("n_total_subset"),
-                    "score_diff_prop": r.get("score_diff_prop"),
-                    "method": r.get("method"),
-                }
-            )
+            node_rows.append(_deterministic_node_row(r, og))
         else:
             # error / other rows are ignored here
             continue
     return main_rows, node_rows
+
+
+def _deterministic_main_row(r: dict, og: str, model: str) -> dict:
+    test = _deterministic_main_test(model)
+    family = "bernoulli" if model == "presence" else "poisson"
+    beta = r.get("beta")
+    z = r.get("z_beta")
+    p = r.get("p_value", r.get("wald_p"))
+    return {
+        "orthogroup_id": og,
+        "test": test,
+        "family": family,
+        "effect": beta,
+        "ci_low": np.nan,
+        "ci_high": np.nan,
+        "z": z,
+        "wald_p": p,
+        "p_value": p,
+        "sigma_phylo": r.get("sigma_phylo"),
+        "n_eff": r.get("n_eff"),
+        "method": r.get("method"),
+        "rho_blend": r.get("rho_blend"),
+        "rho_used": r.get("rho_used"),
+        "ridge_lambda": r.get("ridge_lambda"),
+    }
+
+
+def _deterministic_main_test(model: str) -> str:
+    if model == "presence":
+        return "gene_presence_enrichment"
+    return "gene_copynumber_enrichment"
+
+
+def _deterministic_node_row(r: dict, og: str) -> dict:
+    z = r.get("z_beta")
+    p = r.get("p_value", r.get("wald_p"))
+    return {
+        "orthogroup_id": og,
+        "node_id": r.get("node_id"),
+        "clade_effect": r.get("beta"),
+        "clade_z_beta": z,
+        "clade_wald_p": p,
+        "n_in_clade": r.get("n_in_clade"),
+        "n_total_subset": r.get("n_total_subset"),
+        "score_diff_prop": r.get("score_diff_prop"),
+        "method": r.get("method"),
+    }
 
 
 def _pair_values(values) -> tuple[object, object]:
@@ -176,17 +183,21 @@ def _pair_values(values) -> tuple[object, object]:
 def _add_ranking_fields(row: dict, rec: dict, key: str) -> None:
     if not isinstance(rec.get("ranking"), dict):
         return
-    ranking_key = None
-    if key == "gene_presence_enrichment":
-        ranking_key = "presence"
-    elif key == "gene_copynumber_enrichment":
-        ranking_key = "copynumber"
+    ranking_key = _ranking_key_for_test(key)
     if ranking_key is None:
         return
     rank_block = rec["ranking"].get(ranking_key)
     if isinstance(rank_block, dict):
         row["rank_two_sided"] = rank_block.get("two_sided")
         row["rank_neglog10p"] = rank_block.get("neglog10_p")
+
+
+def _ranking_key_for_test(key: str) -> str | None:
+    if key == "gene_presence_enrichment":
+        return "presence"
+    if key == "gene_copynumber_enrichment":
+        return "copynumber"
+    return None
 
 
 def _structured_main_row(
@@ -225,15 +236,21 @@ def _structured_main_row(
     if row["family"] == "nb":
         row["overdisp_alpha_mean"] = d.get("overdisp_alpha_mean")
     if ratio_key:
-        ratio_ci_low, ratio_ci_high = _pair_values(d.get(ci_ratio_key))
-        row["ratio"] = d.get(ratio_key, np.nan)
-        row["ratio_ci_low"] = ratio_ci_low
-        row["ratio_ci_high"] = ratio_ci_high
-        row["ratio_point"] = d.get(f"{ratio_key}_point", np.nan)
+        _add_ratio_fields(row, d, ratio_key, ci_ratio_key)
     if var_key:
         row["phylo_var_mean"] = d.get(var_key)
     _add_ranking_fields(row, rec, key)
     return row
+
+
+def _add_ratio_fields(
+    row: dict, payload: dict, ratio_key: str, ci_ratio_key: str | None
+) -> None:
+    ratio_ci_low, ratio_ci_high = _pair_values(payload.get(ci_ratio_key))
+    row["ratio"] = payload.get(ratio_key, np.nan)
+    row["ratio_ci_low"] = ratio_ci_low
+    row["ratio_ci_high"] = ratio_ci_high
+    row["ratio_point"] = payload.get(f"{ratio_key}_point", np.nan)
 
 
 def _legacy_main_row(
@@ -286,25 +303,27 @@ def summarize_node_tests(rec: dict) -> list[dict]:
     for nd in rec.get("node_tests", []) or []:
         if "error" in nd:
             continue
-        rows.append(
-            {
-                "orthogroup_id": og,
-                "node_id": nd.get("node_id"),
-                "n_in_clade": nd.get("n_in_clade"),
-                "clade_effect": nd.get("clade_effect"),
-                "clade_ci_low": nd.get("clade_ci_low"),
-                "clade_ci_high": nd.get("clade_ci_high"),
-                "clade_odds_ratio": nd.get("clade_odds_ratio"),
-                "clade_or_ci_low": nd.get("clade_or_ci_low"),
-                "clade_or_ci_high": nd.get("clade_or_ci_high"),
-                "clade_post_pr_gt0": nd.get("clade_post_pr_gt0"),
-                "clade_post_pr_lt0": nd.get("clade_post_pr_lt0"),
-                "clade_bayes_p": nd.get("clade_bayes_two_sided"),
-                "stalled": (nd.get("convergence") or {}).get("stalled"),
-                "final_loss": nd.get("clade_final_elbo"),
-            }
-        )
+        rows.append(_node_test_row(nd, og))
     return rows
+
+
+def _node_test_row(nd: dict, og: str | None) -> dict:
+    return {
+        "orthogroup_id": og,
+        "node_id": nd.get("node_id"),
+        "n_in_clade": nd.get("n_in_clade"),
+        "clade_effect": nd.get("clade_effect"),
+        "clade_ci_low": nd.get("clade_ci_low"),
+        "clade_ci_high": nd.get("clade_ci_high"),
+        "clade_odds_ratio": nd.get("clade_odds_ratio"),
+        "clade_or_ci_low": nd.get("clade_or_ci_low"),
+        "clade_or_ci_high": nd.get("clade_or_ci_high"),
+        "clade_post_pr_gt0": nd.get("clade_post_pr_gt0"),
+        "clade_post_pr_lt0": nd.get("clade_post_pr_lt0"),
+        "clade_bayes_p": nd.get("clade_bayes_two_sided"),
+        "stalled": (nd.get("convergence") or {}).get("stalled"),
+        "final_loss": nd.get("clade_final_elbo"),
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -363,28 +382,32 @@ def _summarize_records(recs: list) -> tuple[list[dict], list[dict]]:
 
 def _write_overdispersion_summary(main_df: pd.DataFrame) -> None:
     try:
-        if "overdisp_alpha_mean" not in main_df.columns:
-            nb_df = pd.DataFrame()
-        else:
-            nb_df = main_df[
-                (main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()
-            ]
+        nb_df = _overdispersion_rows(main_df)
         if nb_df.empty:
             return
-        rows = []
-        for test, sub in nb_df.groupby("test"):
-            vals = sub["overdisp_alpha_mean"].astype(float)
-            rows.append(
-                {
-                    "test": test,
-                    "mean_overdisp_alpha": float(vals.mean()),
-                    "median_overdisp_alpha": float(vals.median()),
-                    "n": int(vals.shape[0]),
-                }
-            )
+        rows = [
+            _overdispersion_summary_row(test, sub)
+            for test, sub in nb_df.groupby("test")
+        ]
         pd.DataFrame(rows).to_csv("summary_overdisp.csv", index=False)
     except Exception as exc:
         warnings.warn(f"Could not write overdispersion summary: {exc}", RuntimeWarning)
+
+
+def _overdispersion_rows(main_df: pd.DataFrame) -> pd.DataFrame:
+    if "overdisp_alpha_mean" not in main_df.columns:
+        return pd.DataFrame()
+    return main_df[(main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()]
+
+
+def _overdispersion_summary_row(test: str, sub: pd.DataFrame) -> dict:
+    vals = sub["overdisp_alpha_mean"].astype(float)
+    return {
+        "test": test,
+        "mean_overdisp_alpha": float(vals.mean()),
+        "median_overdisp_alpha": float(vals.median()),
+        "n": int(vals.shape[0]),
+    }
 
 
 def _write_metrics(
