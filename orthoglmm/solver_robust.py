@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal, Optional
 
 import numpy as np
@@ -23,9 +24,34 @@ from orthoglmm.solver_utils import (
 )
 from orthoglmm.statistics import covariance_to_correlation, rank_inverse_normal
 
-Family = Literal["bernoulli", "poisson"]
+Family = Literal["bernoulli", "poisson", "gaussian"]
 
 _PHYLO_FACTOR_CACHE: dict[tuple, tuple[np.ndarray, float, np.ndarray | None]] = {}
+
+
+@dataclass
+class RobustInputs:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+    input_diag: dict
+    family_used: Family
+    response_transform: str | None
+
+
+@dataclass
+class PaddedPqlInputs:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray
+    covariates: np.ndarray | None
+    weights: np.ndarray
+    mask: np.ndarray
+    pql_dim: int
 
 
 def _failed_solver_result(
@@ -185,6 +211,227 @@ def _cached_cholesky_for_solver(P_pad: np.ndarray, blend_key: tuple) -> np.ndarr
     return L
 
 
+def _configure_solver_options(
+    *,
+    options: SolverOptions | None,
+    ridge_lambda: float,
+    max_iter: int | None,
+    solver_backend: str,
+) -> tuple[SolverOptions, str, float]:
+    opts = options or SolverOptions(ridge_lambda=ridge_lambda)
+    backend = str(solver_backend or getattr(opts, "solver_backend", "auto"))
+    if backend not in {"auto", "exact_pql", "pc_ridge", "ridge"}:
+        raise ValueError(f"Unsupported solver_backend: {backend}")
+    opts.solver_backend = backend
+    if max_iter is not None:
+        opts.maxiter = int(max_iter)
+    return opts, backend, float(opts.ridge_lambda)
+
+
+def _prepare_robust_inputs(
+    *,
+    x_pheno: np.ndarray,
+    y: np.ndarray,
+    P_cov: np.ndarray,
+    offset: np.ndarray | None,
+    covariates: np.ndarray | None,
+    weights: np.ndarray | None,
+    family: Family,
+    opts: SolverOptions,
+) -> RobustInputs:
+    x_vec = np.asarray(x_pheno, dtype=np.float64).reshape(-1)
+    y_vec = np.asarray(y, dtype=np.float64).reshape(-1)
+    x_vec, y_vec, P_cov, offset, covariates, weights, input_diag = (
+        _finite_solver_inputs(x_vec, y_vec, P_cov, offset, covariates, weights)
+    )
+
+    response_transform = None
+    family_used = family
+    if family == "poisson" and bool(getattr(opts, "use_rint_poisson", True)):
+        y_vec = rank_inverse_normal(y_vec)
+        response_transform = "rank_inverse_normal"
+        family_used = "gaussian"
+
+    return RobustInputs(
+        x=x_vec,
+        y=y_vec,
+        P_cov=P_cov,
+        offset=offset,
+        covariates=covariates,
+        weights=weights,
+        input_diag=input_diag,
+        family_used=family_used,
+        response_transform=response_transform,
+    )
+
+
+def _pql_dimension(
+    n_observations: int, covariates: np.ndarray | None, pad_to_n: int | None
+) -> int:
+    n_cov = (
+        0
+        if covariates is None
+        else np.asarray(covariates).reshape(n_observations, -1).shape[1]
+    )
+    pad_n = n_observations if pad_to_n is None else max(n_observations, int(pad_to_n))
+    return int(pad_n + 3 + n_cov)
+
+
+def _ridge_path_result(
+    robust: RobustInputs,
+    *,
+    ridge_lambda: float,
+    n_eff: float,
+    method: str,
+    note: str,
+    rho_blend: float,
+    solver_method: str,
+    solver_condition: str,
+    extra_fields: dict | None = None,
+) -> dict:
+    res = solve_ridge_fallback(
+        robust.x,
+        robust.y,
+        family=robust.family_used,
+        ridge_lambda=ridge_lambda,
+        covariates=robust.covariates,
+        sample_weight=robust.weights,
+    )
+    res.update(
+        {
+            "n_eff": n_eff,
+            "method": method,
+            "note": note,
+            "rho_blend": rho_blend,
+            "rho_used": rho_blend,
+            "solver_method": solver_method,
+            "solver_iterations": int(res.get("n_iter", 0)),
+            "solver_condition": solver_condition,
+            "family_fit": robust.family_used,
+        }
+    )
+    if extra_fields:
+        res.update(extra_fields)
+    if robust.response_transform:
+        res["transform"] = robust.response_transform
+    return _attach_input_diagnostics(res, robust.input_diag)
+
+
+def _prepare_padded_pql_inputs(
+    robust: RobustInputs,
+    P_blend: np.ndarray,
+    pad_to_n: int | None,
+) -> PaddedPqlInputs:
+    x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask_pad = (
+        _pad_inputs_for_solver(
+            robust.x,
+            robust.y,
+            P_blend,
+            robust.offset,
+            robust.covariates,
+            robust.weights,
+            pad_to_n,
+        )
+    )
+    pql_dim = int(
+        P_pad.shape[0] + 3 + (0 if cov_pad is None else np.asarray(cov_pad).shape[1])
+    )
+    return PaddedPqlInputs(
+        x=x_pad,
+        y=y_pad,
+        P_cov=P_pad,
+        offset=offset_pad,
+        covariates=cov_pad,
+        weights=weights_pad,
+        mask=mask_pad,
+        pql_dim=pql_dim,
+    )
+
+
+def _pql_success_result(
+    *,
+    robust: RobustInputs,
+    res_pql,
+    opts: SolverOptions,
+    n_eff: float,
+    rho_blend: float,
+) -> dict:
+    firth_used = "firth_refit" in (res_pql.message or "")
+    solver_method = (
+        "firth" if firth_used else ("pql_newton" if opts.use_newton else "pql_bfgs")
+    )
+    out = {
+        "beta": res_pql.beta,
+        "se_beta": res_pql.se_beta,
+        "z_beta": res_pql.z_beta,
+        "wald_p": res_pql.wald_p,
+        "p_value": res_pql.wald_p,
+        "sigma_phylo": res_pql.sigma_phylo,
+        "converged": True,
+        "success": True,
+        "max_grad": res_pql.max_grad,
+        "n_iter": res_pql.n_iter,
+        "fun": res_pql.fun,
+        "hessian_ok": res_pql.hessian_ok,
+        "method": "jax_newton" if opts.use_newton else "jax_bfgs",
+        "n_eff": n_eff,
+        "rho_blend": rho_blend,
+        "rho_used": rho_blend,
+        "note": None,
+        "solver_method": solver_method,
+        "solver_iterations": int(res_pql.n_iter),
+        "solver_condition": "converged",
+        "family_fit": robust.family_used,
+    }
+    if robust.response_transform:
+        out["transform"] = robust.response_transform
+    return _attach_input_diagnostics(out, robust.input_diag)
+
+
+def _fit_pql_path(
+    *,
+    robust: RobustInputs,
+    padded: PaddedPqlInputs,
+    blend_cache_key: tuple,
+    opts: SolverOptions,
+    n_eff: float,
+    rho_blend: float,
+) -> tuple[dict | None, str]:
+    try:
+        L = _cached_cholesky_for_solver(padded.P_cov, blend_cache_key)
+        res_pql = fit_glmm_laplace(
+            padded.x,
+            padded.y,
+            L,
+            offset=padded.offset,
+            covariates=padded.covariates,
+            weights=padded.weights,
+            mask=padded.mask,
+            family=robust.family_used,
+            options=opts,
+        )
+    except Exception as exc:
+        return None, f"JAX exception: {exc}"
+
+    if res_pql.converged and np.isfinite(res_pql.z_beta):
+        return (
+            _pql_success_result(
+                robust=robust,
+                res_pql=res_pql,
+                opts=opts,
+                n_eff=n_eff,
+                rho_blend=rho_blend,
+            ),
+            "",
+        )
+
+    return (
+        None,
+        f"PQL convergence failed: success={res_pql.converged}, "
+        f"max_grad={res_pql.max_grad:.4f}, hessian_ok={res_pql.hessian_ok}",
+    )
+
+
 def solve_glmm_robust(
     x_pheno: np.ndarray,
     y: np.ndarray,
@@ -204,113 +451,83 @@ def solve_glmm_robust(
 ) -> dict:
     """Tiered solver: try full phylogenetic PQL, fall back to ridge GLM."""
 
-    opts = options or SolverOptions(ridge_lambda=ridge_lambda)
-    solver_backend = str(solver_backend or getattr(opts, "solver_backend", "auto"))
-    if solver_backend not in {"auto", "exact_pql", "pc_ridge", "ridge"}:
-        raise ValueError(f"Unsupported solver_backend: {solver_backend}")
-    opts.solver_backend = solver_backend
-    ridge_lambda = opts.ridge_lambda
-    if max_iter is not None:
-        opts.maxiter = int(max_iter)
-
-    x_vec = np.asarray(x_pheno, dtype=np.float64).reshape(-1)
-    y_vec = np.asarray(y, dtype=np.float64).reshape(-1)
-    x_vec, y_vec, P_cov, offset, covariates, weights, input_diag = (
-        _finite_solver_inputs(x_vec, y_vec, P_cov, offset, covariates, weights)
+    opts, solver_backend, ridge_lambda = _configure_solver_options(
+        options=options,
+        ridge_lambda=ridge_lambda,
+        max_iter=max_iter,
+        solver_backend=solver_backend,
     )
-    if y_vec.size < 3:
+    robust = _prepare_robust_inputs(
+        x_pheno=x_pheno,
+        y=y,
+        P_cov=P_cov,
+        offset=offset,
+        covariates=covariates,
+        weights=weights,
+        family=family,
+        opts=opts,
+    )
+
+    if robust.y.size < 3:
         return _failed_solver_result(
             "fewer than three finite observations after filtering",
             family_fit=family,
-            **input_diag,
+            **robust.input_diag,
         )
-    response_transform = None
-    if family == "poisson" and bool(getattr(opts, "use_rint_poisson", True)):
-        y_vec = rank_inverse_normal(y_vec)
-        response_transform = "rank_inverse_normal"
-
-    family_used = family
-    if response_transform and family == "poisson":
-        family_used = "gaussian"
-    if family_used == "bernoulli" and np.unique(y_vec[np.isfinite(y_vec)]).size < 2:
+    if (
+        robust.family_used == "bernoulli"
+        and np.unique(robust.y[np.isfinite(robust.y)]).size < 2
+    ):
         return _failed_solver_result(
             "bernoulli response has fewer than two classes after filtering",
-            family_fit=family_used,
-            **input_diag,
+            family_fit=robust.family_used,
+            **robust.input_diag,
         )
 
     rho_blend = float(max(0.0, min(1.0, rho_blend)))
-    n_raw = int(y_vec.shape[0])
-    n_cov = (
-        0 if covariates is None else np.asarray(covariates).reshape(n_raw, -1).shape[1]
-    )
-    pad_n = n_raw if pad_to_n is None else max(n_raw, int(pad_to_n))
-    pql_dim_est = int(pad_n + 3 + n_cov)
+    pql_dim_est = _pql_dimension(robust.y.shape[0], robust.covariates, pad_to_n)
     max_pql_dim = int(getattr(opts, "max_pql_dim", 0) or 0)
 
     if solver_backend == "ridge":
-        res = solve_ridge_fallback(
-            x_vec,
-            y_vec,
-            family=family_used,
+        return _ridge_path_result(
+            robust,
             ridge_lambda=ridge_lambda,
-            covariates=covariates,
-            sample_weight=weights,
-        )
-        res.update(
-            {
-                "n_eff": float("nan"),
-                "method": "fallback_ridge_backend",
-                "note": "solver_backend=ridge; using non-phylogenetic ridge GLM.",
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "solver_method": "ridge",
-                "solver_iterations": int(res.get("n_iter", 0)),
-                "solver_condition": "backend_ridge",
-                "family_fit": family_used,
+            n_eff=float("nan"),
+            method="fallback_ridge_backend",
+            note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="backend_ridge",
+            extra_fields={
                 "pql_dim": pql_dim_est,
                 "max_pql_dim": max_pql_dim,
-            }
+            },
         )
-        if response_transform:
-            res["transform"] = response_transform
-        return _attach_input_diagnostics(res, input_diag)
 
     if solver_backend == "pc_ridge" or (
         solver_backend == "auto" and max_pql_dim > 0 and pql_dim_est > max_pql_dim
     ):
-        res = solve_ridge_fallback(
-            x_vec,
-            y_vec,
-            family=family_used,
-            ridge_lambda=ridge_lambda,
-            covariates=covariates,
-            sample_weight=weights,
-        )
         condition = (
             "backend_pc_ridge" if solver_backend == "pc_ridge" else "large_n_pc_ridge"
         )
-        res.update(
-            {
-                "n_eff": float("nan"),
-                "method": "fallback_pc_ridge_large_n",
-                "note": (
-                    f"PQL parameter dimension {pql_dim_est} exceeds max_pql_dim={max_pql_dim}; "
-                    "using calibrated scalable ridge/PC backend."
-                ),
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "solver_method": "pc_ridge",
-                "solver_iterations": int(res.get("n_iter", 0)),
-                "solver_condition": condition,
-                "family_fit": family_used,
+        return _ridge_path_result(
+            robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=float("nan"),
+            method="fallback_pc_ridge_large_n",
+            note=(
+                f"PQL parameter dimension {pql_dim_est} exceeds "
+                f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
+                "backend."
+            ),
+            rho_blend=rho_blend,
+            solver_method="pc_ridge",
+            solver_condition=condition,
+            extra_fields={
                 "pql_dim": pql_dim_est,
                 "max_pql_dim": max_pql_dim,
-            }
+            },
         )
-        if response_transform:
-            res["transform"] = response_transform
-        return _attach_input_diagnostics(res, input_diag)
 
     if solver_backend == "exact_pql" and max_pql_dim > 0 and pql_dim_est > max_pql_dim:
         raise ValueError(
@@ -320,182 +537,80 @@ def solve_glmm_robust(
         )
 
     P_blend, n_eff, blend_cache_key = _cached_blended_covariance(
-        P_cov, rho_blend, family_used
+        robust.P_cov, rho_blend, robust.family_used
     )
 
     if rho_blend >= 0.85:
-        res = solve_ridge_fallback(
-            x_vec,
-            y_vec,
-            family=family_used,
+        return _ridge_path_result(
+            robust,
             ridge_lambda=ridge_lambda,
-            covariates=covariates,
-            sample_weight=weights,
+            n_eff=float(len(robust.y)),
+            method="fallback_ridge_high_rho",
+            note=(
+                f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
+                "(no random effect)."
+            ),
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="high_rho",
         )
-        res.update(
-            {
-                "n_eff": float(len(y_vec)),
-                "method": "fallback_ridge_high_rho",
-                "note": f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM (no random effect).",
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "solver_method": "ridge",
-                "solver_iterations": int(res.get("n_iter", 0)),
-                "solver_condition": "high_rho",
-                "family_fit": family_used,
-            }
-        )
-        if response_transform:
-            res["transform"] = response_transform
-        return _attach_input_diagnostics(res, input_diag)
 
     if np.isfinite(n_eff) and n_eff < neff_threshold:
-        res = solve_ridge_fallback(
-            x_vec,
-            y_vec,
-            family=family_used,
+        return _ridge_path_result(
+            robust,
             ridge_lambda=ridge_lambda,
-            covariates=covariates,
-            sample_weight=weights,
+            n_eff=n_eff,
+            method="fallback_ridge_low_neff",
+            note=f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="low_neff",
         )
-        res.update(
-            {
-                "n_eff": n_eff,
-                "method": "fallback_ridge_low_neff",
-                "note": f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "solver_method": "ridge",
-                "solver_iterations": int(res.get("n_iter", 0)),
-                "solver_condition": "low_neff",
-                "family_fit": family_used,
-            }
-        )
-        if response_transform:
-            res["transform"] = response_transform
-        return _attach_input_diagnostics(res, input_diag)
 
-    failure_reason = "unknown"
-    x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask_pad = (
-        _pad_inputs_for_solver(
-            x_vec,
-            y_vec,
-            P_blend,
-            offset,
-            covariates,
-            weights,
-            pad_to_n,
-        )
-    )
-    pql_dim = int(
-        P_pad.shape[0] + 3 + (0 if cov_pad is None else np.asarray(cov_pad).shape[1])
-    )
+    padded = _prepare_padded_pql_inputs(robust, P_blend, pad_to_n)
+    pql_dim = padded.pql_dim
     if int(getattr(opts, "max_pql_dim", 0) or 0) > 0 and pql_dim > int(
         opts.max_pql_dim
     ):
-        res = solve_ridge_fallback(
-            x_vec,
-            y_vec,
-            family=family_used,
+        return _ridge_path_result(
+            robust,
             ridge_lambda=ridge_lambda,
-            covariates=covariates,
-            sample_weight=weights,
-        )
-        res.update(
-            {
-                "n_eff": n_eff,
-                "method": "fallback_ridge_pql_dim_guard",
-                "note": f"PQL parameter dimension {pql_dim} exceeds max_pql_dim={opts.max_pql_dim}; using ridge GLM.",
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "solver_method": "ridge",
-                "solver_iterations": int(res.get("n_iter", 0)),
-                "solver_condition": "pql_dim_guard",
-                "family_fit": family_used,
+            n_eff=n_eff,
+            method="fallback_ridge_pql_dim_guard",
+            note=(
+                f"PQL parameter dimension {pql_dim} exceeds "
+                f"max_pql_dim={opts.max_pql_dim}; using ridge GLM."
+            ),
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="pql_dim_guard",
+            extra_fields={
                 "pql_dim": pql_dim,
                 "max_pql_dim": int(opts.max_pql_dim),
-            }
-        )
-        if response_transform:
-            res["transform"] = response_transform
-        return _attach_input_diagnostics(res, input_diag)
-    try:
-        L = _cached_cholesky_for_solver(P_pad, blend_cache_key)
-        res_pql = fit_glmm_laplace(
-            x_pad,
-            y_pad,
-            L,
-            offset=offset_pad,
-            covariates=cov_pad,
-            weights=weights_pad,
-            mask=mask_pad,
-            family=family_used,
-            options=opts,
+            },
         )
 
-        if res_pql.converged and np.isfinite(res_pql.z_beta):
-            firth_used = "firth_refit" in (res_pql.message or "")
-            solver_method = (
-                "firth"
-                if firth_used
-                else ("pql_newton" if opts.use_newton else "pql_bfgs")
-            )
-            out = {
-                "beta": res_pql.beta,
-                "se_beta": res_pql.se_beta,
-                "z_beta": res_pql.z_beta,
-                "wald_p": res_pql.wald_p,
-                "p_value": res_pql.wald_p,
-                "sigma_phylo": res_pql.sigma_phylo,
-                "converged": True,
-                "success": True,
-                "max_grad": res_pql.max_grad,
-                "n_iter": res_pql.n_iter,
-                "fun": res_pql.fun,
-                "hessian_ok": res_pql.hessian_ok,
-                "method": "jax_newton" if opts.use_newton else "jax_bfgs",
-                "n_eff": n_eff,
-                "rho_blend": rho_blend,
-                "rho_used": rho_blend,
-                "note": None,
-                "solver_method": solver_method,
-                "solver_iterations": int(res_pql.n_iter),
-                "solver_condition": "converged",
-                "family_fit": family_used,
-            }
-            if response_transform:
-                out["transform"] = response_transform
-            return _attach_input_diagnostics(out, input_diag)
-        failure_reason = (
-            f"PQL convergence failed: success={res_pql.converged}, max_grad={res_pql.max_grad:.4f}, "
-            f"hessian_ok={res_pql.hessian_ok}"
-        )
-    except Exception as exc:
-        failure_reason = f"JAX exception: {exc}"
+    pql_result, failure_reason = _fit_pql_path(
+        robust=robust,
+        padded=padded,
+        blend_cache_key=blend_cache_key,
+        opts=opts,
+        n_eff=n_eff,
+        rho_blend=rho_blend,
+    )
+    if pql_result is not None:
+        return pql_result
 
-    res_fb = solve_ridge_fallback(
-        x_vec,
-        y_vec,
-        family=family_used,
+    return _ridge_path_result(
+        robust,
         ridge_lambda=ridge_lambda,
-        covariates=covariates,
-        sample_weight=weights,
+        n_eff=n_eff,
+        method="fallback_ridge",
+        note=f"PQL failed or did not converge; {failure_reason}",
+        rho_blend=rho_blend,
+        solver_method="ridge",
+        solver_condition="pql_failure",
     )
-    res_fb.update(
-        {
-            "n_eff": n_eff,
-            "note": f"PQL failed or did not converge; {failure_reason}",
-            "rho_blend": rho_blend,
-            "rho_used": rho_blend,
-            "solver_method": "ridge",
-            "solver_iterations": int(res_fb.get("n_iter", 0)),
-            "solver_condition": "pql_failure",
-            "family_fit": family_used,
-        }
-    )
-    if response_transform:
-        res_fb["transform"] = response_transform
-    return _attach_input_diagnostics(res_fb, input_diag)
 
 
 def run_null_permutations(
