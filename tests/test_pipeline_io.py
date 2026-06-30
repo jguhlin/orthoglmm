@@ -344,16 +344,20 @@ def test_prepare_trait_inputs_with_covariates_and_bridge_fallback(
         "get_bridge_weights",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
     )
-    np.testing.assert_allclose(compute_bridge_weights([1, 0], np.eye(2)), [1.0, 1.0])
+    with pytest.warns(UserWarning, match="Bridge-weight computation failed"):
+        np.testing.assert_allclose(
+            compute_bridge_weights([1, 0], np.eye(2)), [1.0, 1.0]
+        )
 
-    out = prepare_trait_inputs(
-        species_list_file=str(tmp_path / "species.txt"),
-        cov_matrix_file=str(tmp_path / "cov.txt"),
-        phenotype_file=str(tmp_path / "pheno.csv"),
-        phenotype_column="Pheno",
-        busco_column="BUSCO",
-        covariate_columns=["GC"],
-    )
+    with pytest.warns(UserWarning, match="Bridge-weight computation failed"):
+        out = prepare_trait_inputs(
+            species_list_file=str(tmp_path / "species.txt"),
+            cov_matrix_file=str(tmp_path / "cov.txt"),
+            phenotype_file=str(tmp_path / "pheno.csv"),
+            phenotype_column="Pheno",
+            busco_column="BUSCO",
+            covariate_columns=["GC"],
+        )
 
     assert out["species_list"] == ["A_a", "B_b", "C_c"]
     assert out["busco"].shape == (3,)
