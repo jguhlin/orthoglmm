@@ -79,6 +79,18 @@ from orthoglmm.calibrate_results import (
     safe_numeric_series as package_safe_numeric_series,
     standardize_v1_result_columns as package_standardize_v1_result_columns,
 )
+from orthoglmm.calibrate_solver_metadata import (
+    attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
+    build_solver_bin_metadata as package_build_solver_bin_metadata,
+    edge_bin as package_edge_bin,
+    feature_matrix_paths_for_args as package_feature_matrix_paths_for_args,
+    feature_metadata_for_args as package_feature_metadata_for_args,
+    mode_responses_for_predictor as package_mode_responses_for_predictor,
+    presence_bin_id as package_presence_bin_id,
+    quantile_edges as package_quantile_edges,
+    select_representatives_by_bin as package_select_representatives_by_bin,
+    select_solver_null_orthogroups_from_meta as package_select_solver_null_orthogroups_from_meta,
+)
 from orthoglmm.calibrate_solver_tasks import (
     collect_solver_null_pools as package_collect_solver_null_pools,
     iter_solver_null_tasks as package_iter_solver_null_tasks,
@@ -350,6 +362,19 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
 
 
 def test_solver_bin_metadata_and_tasks_support_dynamic_feature_modes(tmp_path: Path):
+    assert _MODULE._presence_bin_id is package_presence_bin_id
+    assert _MODULE._quantile_edges is package_quantile_edges
+    assert _MODULE._edge_bin is package_edge_bin
+    assert _MODULE._build_solver_bin_metadata is package_build_solver_bin_metadata
+    assert (
+        _MODULE._feature_matrix_paths_for_args
+        is package_feature_matrix_paths_for_args
+    )
+    assert _MODULE._feature_metadata_for_args is package_feature_metadata_for_args
+    assert (
+        _MODULE._mode_responses_for_predictor is package_mode_responses_for_predictor
+    )
+
     matrix = tmp_path / "features.tsv"
     matrix.write_text(
         "feature_id\tA\tB\tC\nDUP:OG1:1\t1\t0\t2\nXENOLOG_OG:OG2\t0\t1\t1\n"
@@ -773,6 +798,18 @@ def test_solver_null_helper_edges_and_metadata(tmp_path: Path):
     assert _MODULE._presence_bin_id(2.0, 4) == "p03"
     assert _MODULE._quantile_edges([np.nan, np.inf], 3) == [0.0, 1.0]
     assert _MODULE._edge_bin(np.nan, [0.0, 1.0]) == 0
+    assert (
+        _MODULE._select_solver_null_orthogroups_from_meta
+        is package_select_solver_null_orthogroups_from_meta
+    )
+    assert (
+        _MODULE._attach_solver_raw_p_metadata
+        is package_attach_solver_raw_p_metadata
+    )
+    assert (
+        _MODULE._select_representatives_by_bin
+        is package_select_representatives_by_bin
+    )
 
     mode_meta, _ = _MODULE._build_solver_bin_metadata(
         {
