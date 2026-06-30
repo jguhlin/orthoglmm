@@ -47,6 +47,7 @@ from orthoglmm.solver_io import (
     write_checkpoint as package_write_checkpoint,
     write_solver_outputs as package_write_solver_outputs,
 )
+from orthoglmm.solver_cli import build_parser as package_build_parser
 from orthoglmm.solver_output import solver_result_row
 
 
@@ -1367,6 +1368,8 @@ def assert_same(left, right):
 
 def test_build_parser_accepts_count_matrix_mode():
     import scripts.run_ridge_solver as rrs
+
+    assert rrs.build_parser is package_build_parser
 
     args = rrs.build_parser().parse_args(
         [
