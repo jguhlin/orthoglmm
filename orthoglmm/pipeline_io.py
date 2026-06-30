@@ -91,18 +91,24 @@ def load_busco_vector(
     if not busco_file:
         return None
     df = pd.read_csv(busco_file, sep=None, engine="python")
-    if species_col not in df.columns or value_col not in df.columns:
-        raise ValueError(
-            f"BUSCO file missing required columns: {species_col}, {value_col}"
-        )
+    _validate_busco_columns(df, species_col, value_col)
     mapping = dict(zip(df[species_col].astype(str), df[value_col].astype(float)))
-    values = []
-    for sp in species_list:
-        values.append(mapping.get(sp, np.nan))
-    arr = np.array(values, dtype=float)
+    arr = _aligned_busco_array(species_list, mapping)
     if normalize:
         arr = normalize_completeness_vector(arr)
     return arr
+
+
+def _validate_busco_columns(df: pd.DataFrame, species_col: str, value_col: str) -> None:
+    if species_col in df.columns and value_col in df.columns:
+        return
+    raise ValueError(f"BUSCO file missing required columns: {species_col}, {value_col}")
+
+
+def _aligned_busco_array(
+    species_list: list[str], mapping: dict[str, float]
+) -> np.ndarray:
+    return np.array([mapping.get(sp, np.nan) for sp in species_list], dtype=float)
 
 
 def _optional_empty_array_to_none(value):
@@ -288,23 +294,36 @@ def _standardize_busco_and_keep_mask(
         )
         return None, keep_mask
 
-    if busco_missing_mask.any():
-        missing_species = [
-            species_list[i]
-            for i, missing in enumerate(busco_missing_mask.tolist())
-            if missing
-        ]
-        preview = ", ".join(missing_species[:10])
-        suffix = "" if len(missing_species) <= 10 else ", ..."
-        warnings.warn(
-            f"BUSCO column has missing/non-finite values for "
-            f"{len(missing_species)} / {len(species_list)} aligned species; "
-            f"these species will be removed from the prepared analysis: "
-            f"{preview}{suffix}",
-            UserWarning,
-        )
+    _warn_if_busco_values_missing(busco_missing_mask, species_list)
     keep_mask &= finite_mask
     return busco_vec, keep_mask
+
+
+def _missing_busco_species(
+    busco_missing_mask: np.ndarray, species_list: list[str]
+) -> list[str]:
+    return [
+        species_list[i]
+        for i, missing in enumerate(busco_missing_mask.tolist())
+        if missing
+    ]
+
+
+def _warn_if_busco_values_missing(
+    busco_missing_mask: np.ndarray, species_list: list[str]
+) -> None:
+    if not busco_missing_mask.any():
+        return
+    missing_species = _missing_busco_species(busco_missing_mask, species_list)
+    preview = ", ".join(missing_species[:10])
+    suffix = "" if len(missing_species) <= 10 else ", ..."
+    warnings.warn(
+        f"BUSCO column has missing/non-finite values for "
+        f"{len(missing_species)} / {len(species_list)} aligned species; "
+        f"these species will be removed from the prepared analysis: "
+        f"{preview}{suffix}",
+        UserWarning,
+    )
 
 
 def _load_covariate_matrix(
