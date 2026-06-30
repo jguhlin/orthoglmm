@@ -29,6 +29,11 @@ RECOMMEND_INSUFFICIENT_RER = "INSUFFICIENT_RER_DATA"
 RECOMMEND_PRIME = "PRIME_SEQUENCE_TARGET"
 RECOMMEND_WEAK = "WEAK_SEQUENCE_TARGET"
 RECOMMEND_NO_SIGNAL = "NO_RATE_SIGNAL"
+SEQUENCE_SIGNAL_ASSAYS = [
+    ("terminal_rer", "rer_mannwhitney_p", "rer_fdr"),
+    ("path_rer", "path_rer_mannwhitney_p", "path_rer_fdr"),
+    ("stem_rer", "stem_scan_p", "stem_scan_fdr"),
+]
 
 
 def iter_gene_tree_paths(
@@ -187,26 +192,16 @@ def representative_lengths_by_species(
     """Return one representative protein length per present species."""
 
     seq_lengths = sequence_lengths or {}
-    by_species_gene: dict[str, dict[str, list[str]]] = {sp: {} for sp in species_list}
-    for leaf in gene_tree.leaf_node_iter():
-        label = _leaf_label(leaf)
-        species, gene = species_gene_from_leaf_for_species(label, species_list)
-        if species in by_species_gene:
-            by_species_gene[species].setdefault(gene, []).append(label)
+    by_species_gene = _labels_by_species_gene(gene_tree, species_list)
 
     out: dict[str, int] = {}
     single_copy_lengths: list[int] = []
     for sp, genes in by_species_gene.items():
         if len(genes) != 1:
             continue
-        labels = next(iter(genes.values()))
-        label = sorted(
-            labels,
-            key=lambda item: (
-                -(sequence_length_for_label(item, seq_lengths, species_list) or -1),
-                item,
-            ),
-        )[0]
+        label = _best_label_by_length(
+            next(iter(genes.values())), seq_lengths, species_list
+        )
         length = sequence_length_for_label(label, seq_lengths, species_list)
         if length is not None:
             out[sp] = int(length)
@@ -220,21 +215,11 @@ def representative_lengths_by_species(
             continue
         candidates: list[tuple[float, int, str]] = []
         for labels in genes.values():
-            label = sorted(
-                labels,
-                key=lambda item: (
-                    -(sequence_length_for_label(item, seq_lengths, species_list) or -1),
-                    item,
-                ),
-            )[0]
+            label = _best_label_by_length(labels, seq_lengths, species_list)
             length = sequence_length_for_label(label, seq_lengths, species_list)
             if length is None:
                 continue
-            distance = (
-                abs(float(length) - reference_length)
-                if np.isfinite(reference_length)
-                else -float(length)
-            )
+            distance = _representative_length_distance(length, reference_length)
             candidates.append((distance, -int(length), label))
         if candidates:
             _, _, label = sorted(candidates)[0]
@@ -242,6 +227,38 @@ def representative_lengths_by_species(
             if length is not None:
                 out[sp] = int(length)
     return out
+
+
+def _labels_by_species_gene(
+    gene_tree: dendropy.Tree, species_list: Sequence[str]
+) -> dict[str, dict[str, list[str]]]:
+    out: dict[str, dict[str, list[str]]] = {sp: {} for sp in species_list}
+    for leaf in gene_tree.leaf_node_iter():
+        label = _leaf_label(leaf)
+        species, gene = species_gene_from_leaf_for_species(label, species_list)
+        if species in out:
+            out[species].setdefault(gene, []).append(label)
+    return out
+
+
+def _best_label_by_length(
+    labels: Sequence[str],
+    sequence_lengths: dict[str, int],
+    species_list: Sequence[str],
+) -> str:
+    return sorted(
+        labels,
+        key=lambda item: (
+            -(sequence_length_for_label(item, sequence_lengths, species_list) or -1),
+            item,
+        ),
+    )[0]
+
+
+def _representative_length_distance(length: int, reference_length: float) -> float:
+    if np.isfinite(reference_length):
+        return abs(float(length) - reference_length)
+    return -float(length)
 
 
 def _representative_gene_leaf_map(
@@ -252,15 +269,7 @@ def _representative_gene_leaf_map(
     relaxed_max_copy: int = 2,
 ) -> dict[str, object] | None:
     seq_lengths = sequence_lengths or {}
-    by_species_gene: dict[str, dict[str, list[object]]] = {
-        sp: {} for sp in species_list
-    }
-    for leaf in gene_tree.leaf_node_iter():
-        label = _leaf_label(leaf)
-        species, gene = species_gene_from_leaf_for_species(label, species_list)
-        if species in by_species_gene:
-            by_species_gene[species].setdefault(gene, []).append(leaf)
-
+    by_species_gene = _leaves_by_species_gene(gene_tree, species_list)
     present = {sp: genes for sp, genes in by_species_gene.items() if genes}
     if not present or any(
         len(genes) > int(relaxed_max_copy) for genes in present.values()
@@ -273,18 +282,7 @@ def _representative_gene_leaf_map(
         if len(genes) != 1:
             continue
         leaves = next(iter(genes.values()))
-        leaf = sorted(
-            leaves,
-            key=lambda leaf: (
-                -(
-                    sequence_length_for_label(
-                        _leaf_label(leaf), seq_lengths, species_list
-                    )
-                    or -1
-                ),
-                _leaf_label(leaf),
-            ),
-        )[0]
+        leaf = _best_leaf_by_length(leaves, seq_lengths, species_list)
         out[sp] = leaf
         length = sequence_length_for_label(_leaf_label(leaf), seq_lengths, species_list)
         if length is not None:
@@ -298,18 +296,7 @@ def _representative_gene_leaf_map(
             continue
         candidates: list[tuple[float, int, str, object]] = []
         for leaves in genes.values():
-            leaf = sorted(
-                leaves,
-                key=lambda item: (
-                    -(
-                        sequence_length_for_label(
-                            _leaf_label(item), seq_lengths, species_list
-                        )
-                        or -1
-                    ),
-                    _leaf_label(item),
-                ),
-            )[0]
+            leaf = _best_leaf_by_length(leaves, seq_lengths, species_list)
             label = _leaf_label(leaf)
             length = sequence_length_for_label(label, seq_lengths, species_list)
             if length is None:
@@ -326,6 +313,37 @@ def _representative_gene_leaf_map(
         if candidates:
             out[sp] = sorted(candidates)[0][3]
     return out
+
+
+def _leaves_by_species_gene(
+    gene_tree: dendropy.Tree, species_list: Sequence[str]
+) -> dict[str, dict[str, list[object]]]:
+    out: dict[str, dict[str, list[object]]] = {sp: {} for sp in species_list}
+    for leaf in gene_tree.leaf_node_iter():
+        label = _leaf_label(leaf)
+        species, gene = species_gene_from_leaf_for_species(label, species_list)
+        if species in out:
+            out[species].setdefault(gene, []).append(leaf)
+    return out
+
+
+def _best_leaf_by_length(
+    leaves: Sequence[object],
+    sequence_lengths: dict[str, int],
+    species_list: Sequence[str],
+) -> object:
+    return sorted(
+        leaves,
+        key=lambda item: (
+            -(
+                sequence_length_for_label(
+                    _leaf_label(item), sequence_lengths, species_list
+                )
+                or -1
+            ),
+            _leaf_label(item),
+        ),
+    )[0]
 
 
 def _representative_single_gene_leaf_map(
@@ -1261,12 +1279,30 @@ def _apply_fdr_and_recommendations(
     df = pd.DataFrame(rows)
     if df.empty:
         return df
-    assay_specs = [
-        ("terminal_rer", "rer_mannwhitney_p", "rer_fdr"),
-        ("path_rer", "path_rer_mannwhitney_p", "path_rer_fdr"),
-        ("stem_rer", "stem_scan_p", "stem_scan_fdr"),
-    ]
-    for _assay, _p_col, fdr_col in assay_specs:
+    _ensure_sequence_signal_columns(df)
+
+    gate_valid = df["orthology_filter_pass"].astype(bool) & df["length_sd_pass"].astype(
+        bool
+    )
+    for _assay, p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
+        _assign_assay_fdr(df, gate_valid, p_col, fdr_col)
+
+    for idx, row in df.iterrows():
+        recommendation = _sequence_recommendation_for_row(
+            row,
+            prime_fdr_alpha=prime_fdr_alpha,
+            weak_fdr_alpha=weak_fdr_alpha,
+        )
+        if _sequence_signal_gates_pass(row):
+            best_fdr, assays = _row_signal_summary(row, weak_fdr_alpha)
+            df.at[idx, "best_sequence_signal_fdr"] = best_fdr
+            df.at[idx, "sequence_signal_assays"] = ";".join(assays)
+        _set_sequence_recommendation_flags(df, idx, recommendation)
+    return df
+
+
+def _ensure_sequence_signal_columns(df: pd.DataFrame) -> None:
+    for _assay, _p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
         if fdr_col not in df:
             df[fdr_col] = np.nan
     if "sequence_signal_assays" not in df:
@@ -1274,62 +1310,76 @@ def _apply_fdr_and_recommendations(
     if "best_sequence_signal_fdr" not in df:
         df["best_sequence_signal_fdr"] = np.nan
 
-    gate_valid = df["orthology_filter_pass"].astype(bool) & df["length_sd_pass"].astype(
-        bool
+
+def _assign_assay_fdr(
+    df: pd.DataFrame, gate_valid: pd.Series, p_col: str, fdr_col: str
+) -> None:
+    if p_col not in df:
+        return
+    p_numeric = pd.to_numeric(df[p_col], errors="coerce")
+    valid = gate_valid & np.isfinite(p_numeric)
+    if not bool(valid.any()):
+        return
+    p = pd.to_numeric(df.loc[valid, p_col], errors="coerce").to_numpy(dtype=float)
+    df.loc[valid, fdr_col] = bh_fdr(p)
+
+
+def _sequence_signal_gates_pass(row: pd.Series) -> bool:
+    return bool(row.get("orthology_filter_pass", False)) and bool(
+        row.get("length_sd_pass", False)
     )
-    for _assay, p_col, fdr_col in assay_specs:
-        if p_col not in df:
-            continue
-        valid = gate_valid & np.isfinite(pd.to_numeric(df[p_col], errors="coerce"))
-        if bool(valid.any()):
-            p = pd.to_numeric(df.loc[valid, p_col], errors="coerce").to_numpy(
-                dtype=float
-            )
-            df.loc[valid, fdr_col] = bh_fdr(p)
 
-    for idx, row in df.iterrows():
-        if not bool(row.get("orthology_filter_pass", False)):
-            recommendation = RECOMMEND_ORTHOLOGY_FAIL
-        elif not bool(row.get("length_sd_pass", False)):
-            recommendation = RECOMMEND_ALIGNMENT_RISK
-        else:
-            signal_fdrs: list[tuple[str, float]] = []
-            for assay, _p_col, fdr_col in assay_specs:
-                try:
-                    fdr = float(row.get(fdr_col, float("nan")))
-                except (TypeError, ValueError):
-                    fdr = float("nan")
-                if np.isfinite(fdr):
-                    signal_fdrs.append((assay, fdr))
-            if signal_fdrs:
-                best_fdr = min(fdr for _assay, fdr in signal_fdrs)
-                assays = [
-                    assay for assay, fdr in signal_fdrs if fdr <= float(weak_fdr_alpha)
-                ]
-            else:
-                best_fdr = float("nan")
-                assays = []
 
-            if not np.isfinite(best_fdr):
-                recommendation = RECOMMEND_INSUFFICIENT_RER
-            elif best_fdr <= float(prime_fdr_alpha):
-                recommendation = RECOMMEND_PRIME
-            elif best_fdr <= float(weak_fdr_alpha):
-                recommendation = RECOMMEND_WEAK
-            else:
-                recommendation = RECOMMEND_NO_SIGNAL
-            df.at[idx, "best_sequence_signal_fdr"] = best_fdr
-            df.at[idx, "sequence_signal_assays"] = ";".join(assays)
-        df.at[idx, "recommendation"] = recommendation
-        df.at[idx, "sequence_triage_flag"] = recommendation in {
-            RECOMMEND_PRIME,
-            RECOMMEND_WEAK,
-        }
-        df.at[idx, "accelerated_rate_flag"] = recommendation in {
-            RECOMMEND_PRIME,
-            RECOMMEND_WEAK,
-        }
-    return df
+def _row_signal_fdrs(row: pd.Series) -> list[tuple[str, float]]:
+    signal_fdrs: list[tuple[str, float]] = []
+    for assay, _p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
+        try:
+            fdr = float(row.get(fdr_col, float("nan")))
+        except (TypeError, ValueError):
+            fdr = float("nan")
+        if np.isfinite(fdr):
+            signal_fdrs.append((assay, fdr))
+    return signal_fdrs
+
+
+def _row_signal_summary(
+    row: pd.Series, weak_fdr_alpha: float
+) -> tuple[float, list[str]]:
+    signal_fdrs = _row_signal_fdrs(row)
+    if not signal_fdrs:
+        return float("nan"), []
+    best_fdr = min(fdr for _assay, fdr in signal_fdrs)
+    assays = [assay for assay, fdr in signal_fdrs if fdr <= float(weak_fdr_alpha)]
+    return best_fdr, assays
+
+
+def _sequence_recommendation_for_row(
+    row: pd.Series,
+    *,
+    prime_fdr_alpha: float,
+    weak_fdr_alpha: float,
+) -> str:
+    if not bool(row.get("orthology_filter_pass", False)):
+        return RECOMMEND_ORTHOLOGY_FAIL
+    if not bool(row.get("length_sd_pass", False)):
+        return RECOMMEND_ALIGNMENT_RISK
+    best_fdr, _assays = _row_signal_summary(row, weak_fdr_alpha)
+    if not np.isfinite(best_fdr):
+        return RECOMMEND_INSUFFICIENT_RER
+    if best_fdr <= float(prime_fdr_alpha):
+        return RECOMMEND_PRIME
+    if best_fdr <= float(weak_fdr_alpha):
+        return RECOMMEND_WEAK
+    return RECOMMEND_NO_SIGNAL
+
+
+def _set_sequence_recommendation_flags(
+    df: pd.DataFrame, idx: object, recommendation: str
+) -> None:
+    is_target = recommendation in {RECOMMEND_PRIME, RECOMMEND_WEAK}
+    df.at[idx, "recommendation"] = recommendation
+    df.at[idx, "sequence_triage_flag"] = is_target
+    df.at[idx, "accelerated_rate_flag"] = is_target
 
 
 def run_sequence_triage(
