@@ -84,6 +84,9 @@ from orthoglmm.calibrate_solver_fit_metadata import (
     solver_null_fit_metadata as package_solver_null_fit_metadata,
     solver_null_response_signature as package_solver_null_response_signature,
 )
+from orthoglmm.calibrate_solver_fit_chunk import (
+    write_solver_null_fit_chunk as package_write_solver_null_fit_chunk,
+)
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
     build_solver_bin_metadata as package_build_solver_bin_metadata,
@@ -2279,6 +2282,10 @@ def test_solver_null_chunk_index_parser_and_packed_output_paths(tmp_path: Path):
 
 def test_solver_null_shard_io_helpers_write_rows_and_metadata(tmp_path: Path):
     assert _MODULE._SOLVER_NULL_COLUMNS is PACKAGE_SOLVER_NULL_COLUMNS
+    assert (
+        _MODULE._package_write_solver_null_fit_chunk
+        is package_write_solver_null_fit_chunk
+    )
     assert _MODULE._write_solver_null_rows is package_write_solver_null_rows
     assert (
         _MODULE._write_solver_null_fit_metadata

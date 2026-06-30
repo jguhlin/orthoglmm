@@ -93,6 +93,9 @@ from orthoglmm.calibrate_solver_fit_metadata import (
     solver_null_fit_metadata as _solver_null_fit_metadata,
     solver_null_response_signature as _solver_null_response_signature,
 )
+from orthoglmm.calibrate_solver_fit_chunk import (
+    write_solver_null_fit_chunk as _package_write_solver_null_fit_chunk,
+)
 from orthoglmm.calibrate_solver_metadata import (
     attach_solver_raw_p_metadata as _attach_solver_raw_p_metadata,
     bin_payload_for_mode_metadata as _bin_payload_for_mode_metadata,
@@ -1131,228 +1134,23 @@ def _write_solver_null_fit_chunk(
             f"[calibrate] resume: skipping completed solver-null chunk {chunk_index}: {output}"
         )
         return output
-
-    rows = []
-    import time as _time
-    import queue as _queue
-    import threading as _threading
-
-    t0 = _time.time()
     selected_tasks = _selected_solver_null_chunk_tasks(
         state, n_chunks=n_chunks, chunk_index=chunk_index
     )
-    selected_task_count = len(selected_tasks)
-    finite_by_mode: Counter[str] = Counter()
-    nonfinite_by_mode: Counter[str] = Counter()
-    error_by_mode: Counter[str] = Counter()
-    selected_by_mode: Counter[str] = Counter()
-    selected_by_bin: Counter[str] = Counter()
-    dedup_enabled = bool(getattr(args, "solver_null_dedup", True))
-
-    signature_by_pos: list[str] = []
-    signature_counts: Counter[str] = Counter()
-    for _, task in selected_tasks:
-        mode_key = str(task["mode"])
-        bin_key = f"{mode_key}:{task['bin_id']}"
-        selected_by_mode[mode_key] += 1
-        selected_by_bin[bin_key] += 1
-        sig = (
-            _solver_null_response_signature(
-                prep=prep, args=args, state=state, task=task
-            )
-            if dedup_enabled
-            else ""
-        )
-        signature_by_pos.append(sig)
-        if dedup_enabled:
-            signature_counts[sig] += 1
-
-    _log_q: _queue.Queue = _queue.Queue(maxsize=512)
-
-    def _log_writer():
-        while True:
-            msg = _log_q.get()
-            if msg is None:
-                break
-            try:
-                print(msg, flush=True)
-            except Exception as exc:
-                warnings.warn(
-                    f"Could not write calibration progress log message: {exc}",
-                    RuntimeWarning,
-                )
-
-    _log_thread = _threading.Thread(target=_log_writer, daemon=True)
-    _log_thread.start()
-
-    def _emit(msg):
-        try:
-            _log_q.put_nowait(msg)
-        except _queue.Full:
-            pass
-
-    _emit(
-        f"[calibrate] solver_permutation fit chunk {chunk_index}/{n_chunks}: "
-        f"{selected_task_count} of {total_task_count} null-solver tasks"
+    return _package_write_solver_null_fit_chunk(
+        prep=prep,
+        args=args,
+        state=state,
+        total_task_count=total_task_count,
+        n_chunks=n_chunks,
+        chunk_index=chunk_index,
+        output=output,
+        selected_tasks=selected_tasks,
+        solve_z_for_fit=_solve_z_for_fit,
+        solver_result_for_mode=_solver_result_for_mode,
+        memory_status=_memory_status_mb,
+        worker_info=worker_info,
     )
-
-    z_by_signature: dict[str, float] = {}
-    score_by_signature: dict[str, tuple[float, float, float, str, int]] = {}
-    solves_done = 0
-    for pos, (task_index, task) in enumerate(selected_tasks):
-        mode_key = str(task["mode"])
-        sig = signature_by_pos[pos]
-        member_count = int(signature_counts[sig]) if dedup_enabled else 1
-        if dedup_enabled and sig in z_by_signature:
-            z_val = z_by_signature[sig]
-            (
-                score_z_val,
-                score_p_val,
-                score_spa_val,
-                score_spa_status,
-                score_spa_iterations,
-            ) = score_by_signature.get(
-                sig, (float("nan"), float("nan"), float("nan"), "not_computed", 0)
-            )
-        else:
-            score_z_val = float("nan")
-            score_p_val = float("nan")
-            score_spa_val = float("nan")
-            score_spa_status = "not_computed"
-            score_spa_iterations = 0
-            try:
-                z_val = _solve_z_for_fit(
-                    prep,
-                    args,
-                    state,
-                    task["response"],
-                    task["family"],
-                    task["null_pheno"],
-                )
-            except Exception as exc:
-                error_by_mode[mode_key] += 1
-                z_val = float("nan")
-                if error_by_mode[mode_key] <= 3:
-                    _emit(
-                        f"[calibrate] solve warning mode={mode_key} bin={task['bin_id']} "
-                        f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
-                    )
-            if dedup_enabled:
-                z_by_signature[sig] = float(z_val)
-            if bool(getattr(args, "add_pval_fields", False)):
-                try:
-                    score_res = _solver_result_for_mode(
-                        prep=prep,
-                        phenotype=task["null_pheno"],
-                        response=task["response"],
-                        family=task["family"],
-                        ridge_lambda=args.ridge_lambda,
-                        neff_threshold=args.neff_threshold,
-                        rho_blend=args.rho_blend,
-                        pad_length=int(state["pad_length"]),
-                        bridge_scale=args.bridge_scale,
-                        bridge_r2_disable=args.bridge_r2_disable,
-                        solver_backend="reverse_score",
-                        max_pql_dim=getattr(args, "max_pql_dim", 512),
-                        pql_iterations=getattr(args, "pql_iterations", 3),
-                        solver_maxiter=getattr(args, "solver_maxiter", 1000),
-                        firth_policy=getattr(args, "firth_policy", "always"),
-                        firth_max_iter=getattr(args, "firth_max_iter", 25),
-                        firth_tol=getattr(args, "firth_tol", 1e-5),
-                    )
-                    score_z_val = float(score_res.get("z_beta", float("nan")))
-                    score_p_val = float(score_res.get("p_value", float("nan")))
-                    score_spa_val = float(score_res.get("score_p_spa", float("nan")))
-                    score_spa_status = str(
-                        score_res.get("score_spa_status", "not_computed")
-                    )
-                    score_spa_iterations = int(
-                        score_res.get("score_spa_iterations", 0) or 0
-                    )
-                except Exception as exc:
-                    if error_by_mode[mode_key] <= 3:
-                        _emit(
-                            f"[calibrate] score warning mode={mode_key} bin={task['bin_id']} "
-                            f"og={task['og_id']} perm={task['perm_index']}: {type(exc).__name__}: {exc}"
-                        )
-                if dedup_enabled:
-                    score_by_signature[sig] = (
-                        score_z_val,
-                        score_p_val,
-                        score_spa_val,
-                        score_spa_status,
-                        score_spa_iterations,
-                    )
-            solves_done += 1
-        if np.isfinite(z_val):
-            finite_by_mode[mode_key] += 1
-            rows.append(
-                {
-                    "mode": task["mode"],
-                    "bin_id": task["bin_id"],
-                    "orthogroup_id": task["og_id"],
-                    "perm_index": int(task["perm_index"]),
-                    "task_index": int(task_index),
-                    "z": float(z_val),
-                    "score_z": float(score_z_val),
-                    "score_p_asymptotic": float(score_p_val),
-                    "score_p_spa": float(score_spa_val),
-                    "score_spa_status": score_spa_status,
-                    "score_spa_iterations": int(score_spa_iterations),
-                    "settings_hash": state["settings_hash"],
-                    "compatibility_hash": state.get("compatibility_hash"),
-                    "signature_id": sig if dedup_enabled else None,
-                    "signature_member_count": member_count,
-                }
-            )
-        else:
-            nonfinite_by_mode[mode_key] += 1
-        if solves_done > 0 and solves_done % 50 == 0:
-            elapsed = _time.time() - t0
-            rate = solves_done / max(elapsed, 1e-6)
-            eta = (max(selected_task_count - pos - 1, 0)) / max(rate, 1e-6)
-            _emit(
-                f"[calibrate] fit solves {solves_done}/{selected_task_count} "
-                f"({elapsed:.0f}s elapsed, {rate:.2f}/s, ETA {eta/60:.1f}min, {_memory_status_mb()})"
-            )
-    _log_q.put(None)
-    _log_thread.join(timeout=10)
-
-    _write_solver_null_rows(rows, output, atomic=True)
-    output_hash = _file_sha256(output)
-    unique_signatures = (
-        int(len(signature_counts)) if dedup_enabled else int(selected_task_count)
-    )
-    dedup_ratio = (
-        float(unique_signatures / selected_task_count)
-        if selected_task_count > 0
-        else float("nan")
-    )
-    _write_solver_null_fit_metadata(
-        output,
-        _solver_null_fit_metadata(
-            state=state,
-            total_task_count=total_task_count,
-            selected_task_count=selected_task_count,
-            finite_z=len(rows),
-            finite_by_mode=finite_by_mode,
-            nonfinite_by_mode=nonfinite_by_mode,
-            error_by_mode=error_by_mode,
-            selected_by_mode=selected_by_mode,
-            selected_by_bin=selected_by_bin,
-            chunk_index=chunk_index,
-            n_chunks=n_chunks,
-            worker_info=worker_info,
-            dedup_enabled=dedup_enabled,
-            unique_signatures=unique_signatures,
-            expanded_rows=len(rows),
-            dedup_ratio=dedup_ratio,
-            output_hash=output_hash,
-        ),
-        atomic=True,
-    )
-    print(f"Wrote {output} ({len(rows)} finite null z rows)")
-    return output
 
 
 def _write_solver_null_fit(
