@@ -41,6 +41,12 @@ from orthoglmm.feature_matrix import (
     load_feature_bundle,
 )
 from orthoglmm.matrix_store import MatrixStore, build_matrix_cache
+from orthoglmm.solver_io import (
+    AsyncProgressLogger as PackageAsyncProgressLogger,
+    StreamingResultWriter as PackageStreamingResultWriter,
+    write_checkpoint as package_write_checkpoint,
+    write_solver_outputs as package_write_solver_outputs,
+)
 from orthoglmm.solver_output import solver_result_row
 
 
@@ -120,6 +126,8 @@ def test_checkpoint_path_resolution_and_legacy_resume(tmp_path: Path, capsys):
 
 
 def test_write_checkpoint_replaces_atomically_and_cleans_temp(tmp_path: Path):
+    assert write_checkpoint is package_write_checkpoint
+
     checkpoint = tmp_path / "nested" / "solver.checkpoint.csv"
     write_checkpoint(
         [
@@ -141,6 +149,8 @@ def test_write_checkpoint_replaces_atomically_and_cleans_temp(tmp_path: Path):
 
 
 def test_async_progress_logger_records_write_errors():
+    assert AsyncProgressLogger is PackageAsyncProgressLogger
+
     def broken_printer(_msg):
         raise RuntimeError("print failed")
 
@@ -265,6 +275,8 @@ def test_tree_paths_from_args_reads_list_and_glob(tmp_path: Path):
 
 
 def test_write_solver_outputs_respects_format_and_creates_parent(tmp_path: Path):
+    assert write_solver_outputs is package_write_solver_outputs
+
     df = pd.DataFrame({"orthogroup_id": ["OG1"], "z_score": [1.2]})
     out_csv = tmp_path / "nested" / "stats.csv"
 
@@ -916,6 +928,8 @@ def test_matrix_store_sparse_cache_matches_dense_rows(tmp_path: Path):
 
 
 def test_streaming_result_writer_matches_dataframe_outputs(tmp_path: Path):
+    assert StreamingResultWriter is PackageStreamingResultWriter
+
     rows1 = [{"orthogroup_id": "OG1", "z_score": 1.0}]
     rows2 = [{"orthogroup_id": "OG2", "z_score": 2.0, "feature_type": "orthogroup"}]
     out_csv = tmp_path / "stats.csv"
