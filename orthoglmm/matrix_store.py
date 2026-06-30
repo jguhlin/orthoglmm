@@ -91,34 +91,26 @@ def iter_text_matrix_rows(
     for chunk in pd.read_csv(
         matrix_path, sep=sep, engine="python", chunksize=chunksize
     ):
-        chunk_len = int(len(chunk))
-        chunk_stop = chunk_start + chunk_len
+        chunk_stop = chunk_start + int(len(chunk))
         if row_end is not None and chunk_start >= int(row_end):
             break
         if chunk_stop <= row_start:
             chunk_start = chunk_stop
             continue
 
-        local_start = max(0, row_start - chunk_start)
-        local_end = (
-            chunk_len if row_end is None else min(chunk_len, int(row_end) - chunk_start)
+        sub = _slice_matrix_chunk(
+            chunk, chunk_start=chunk_start, row_start=row_start, row_end=row_end
         )
-        sub = chunk.iloc[local_start:local_end].copy()
         if sub.empty:
             chunk_start = chunk_stop
             continue
-        id_col = sub.columns[0]
-        if wanted_ids is not None:
-            sub = sub.loc[sub[id_col].astype(str).isin(wanted_ids)].copy()
-            if sub.empty:
-                chunk_start = chunk_stop
-                continue
+        sub = _filter_chunk_row_ids(sub, wanted_ids)
+        if sub.empty:
+            chunk_start = chunk_stop
+            continue
 
         ids, counts = align_count_matrix_dataframe(sub, species_list)
-        if not np.isfinite(counts).all():
-            raise ValueError("matrix contains NaN or infinite values")
-        if np.any(counts < 0):
-            raise ValueError("matrix contains negative values")
+        _validate_count_values(counts)
         metadata = _metadata_subset_by_id(
             metadata_path,
             ids,
@@ -135,6 +127,39 @@ def iter_text_matrix_rows(
                 row_index=chunk_start + int(absolute_index - chunk.index[0]),
             )
         chunk_start = chunk_stop
+
+
+def _slice_matrix_chunk(
+    chunk: pd.DataFrame,
+    *,
+    chunk_start: int,
+    row_start: int,
+    row_end: int | None,
+) -> pd.DataFrame:
+    chunk_len = int(len(chunk))
+    local_start = max(0, int(row_start) - int(chunk_start))
+    local_end = (
+        chunk_len
+        if row_end is None
+        else min(chunk_len, int(row_end) - int(chunk_start))
+    )
+    return chunk.iloc[local_start:local_end].copy()
+
+
+def _filter_chunk_row_ids(
+    chunk: pd.DataFrame, wanted_ids: set[str] | None
+) -> pd.DataFrame:
+    if wanted_ids is None:
+        return chunk
+    id_col = chunk.columns[0]
+    return chunk.loc[chunk[id_col].astype(str).isin(wanted_ids)].copy()
+
+
+def _validate_count_values(counts: np.ndarray) -> None:
+    if not np.isfinite(counts).all():
+        raise ValueError("matrix contains NaN or infinite values")
+    if np.any(counts < 0):
+        raise ValueError("matrix contains negative values")
 
 
 class MatrixStore:
@@ -325,6 +350,114 @@ class MatrixStore:
                 yield self._matrix_row_from_cache_record(rec)
 
 
+def _prepare_cache_dir(cache_path: str | Path) -> tuple[Path, Path]:
+    cache = Path(cache_path)
+    parts_dir = cache / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    for old in parts_dir.glob("part-*.parquet"):
+        old.unlink()
+    index_path = cache / "index.parquet"
+    if index_path.exists():
+        index_path.unlink()
+    return cache, parts_dir
+
+
+def _sparse_cache_frame(
+    ids: list[str], counts: np.ndarray, row_indices: np.ndarray
+) -> pd.DataFrame:
+    sparse_rows: list[dict[str, object]] = []
+    for row_index, row_id, row_counts in zip(row_indices, ids, counts):
+        nz = np.flatnonzero(row_counts)
+        sparse_rows.append(
+            {
+                "row_index": int(row_index),
+                "feature_id": str(row_id),
+                "species_indices": [int(i) for i in nz],
+                "values": [float(row_counts[i]) for i in nz],
+            }
+        )
+    return pd.DataFrame(sparse_rows)
+
+
+def _dense_cache_frame(
+    ids: list[str], counts: np.ndarray, row_indices: np.ndarray, species_list: list[str]
+) -> pd.DataFrame:
+    out = pd.DataFrame(counts, columns=species_list)
+    out.insert(0, "feature_id", [str(x) for x in ids])
+    out.insert(0, "row_index", row_indices)
+    return out
+
+
+def _cache_frame_for_layout(
+    *,
+    ids: list[str],
+    counts: np.ndarray,
+    row_indices: np.ndarray,
+    species_list: list[str],
+    layout: str,
+) -> pd.DataFrame:
+    if layout == "sparse":
+        return _sparse_cache_frame(ids, counts, row_indices)
+    return _dense_cache_frame(ids, counts, row_indices, species_list)
+
+
+def _attach_metadata_columns(
+    out: pd.DataFrame,
+    ids: list[str],
+    metadata: dict[str, dict],
+    metadata_columns: list[str],
+) -> None:
+    meta_df = pd.DataFrame([metadata.get(str(row_id), {}) for row_id in ids])
+    if meta_df.empty:
+        return
+    for col in meta_df.columns:
+        if col == "feature_id":
+            continue
+        out[col] = meta_df[col].to_numpy()
+        if col not in metadata_columns:
+            metadata_columns.append(str(col))
+
+
+def _index_rows_for_part(
+    ids: list[str], *, part_name: str, chunk_start: int
+) -> list[dict[str, object]]:
+    return [
+        {
+            "feature_id": str(row_id),
+            "part": part_name,
+            "part_row": int(part_row),
+            "row_index": int(chunk_start + part_row),
+        }
+        for part_row, row_id in enumerate(ids)
+    ]
+
+
+def _matrix_cache_manifest(
+    *,
+    matrix_path: str | Path,
+    metadata_path: str | Path | None,
+    species_list: list[str],
+    n_rows: int,
+    part_index: int,
+    metadata_columns: list[str],
+    default_feature_type: str,
+    matrix_kind: str,
+    layout: str,
+) -> dict:
+    return {
+        "format": "orthoglmm.matrix_cache.v1",
+        "matrix_kind": str(matrix_kind),
+        "source_matrix": str(matrix_path),
+        "source_metadata": str(metadata_path) if metadata_path else None,
+        "species": [str(x) for x in species_list],
+        "n_rows": int(n_rows),
+        "parts": int(part_index),
+        "metadata_columns": metadata_columns,
+        "default_feature_type": str(default_feature_type),
+        "layout": f"{layout}_parquet",
+    }
+
+
 def build_matrix_cache(
     matrix_path: str | Path,
     cache_path: str | Path,
@@ -342,14 +475,8 @@ def build_matrix_cache(
     layout = str(layout).lower()
     if layout not in {"dense", "sparse"}:
         raise ValueError("matrix cache layout must be 'dense' or 'sparse'")
-    cache = Path(cache_path)
-    parts_dir = cache / "parts"
-    parts_dir.mkdir(parents=True, exist_ok=True)
-    for old in parts_dir.glob("part-*.parquet"):
-        old.unlink()
+    cache, parts_dir = _prepare_cache_dir(cache_path)
     index_path = cache / "index.parquet"
-    if index_path.exists():
-        index_path.unlink()
 
     n_rows = 0
     metadata_columns: list[str] = []
@@ -360,10 +487,7 @@ def build_matrix_cache(
         matrix_path, sep=sep, engine="python", chunksize=max(1, int(chunksize))
     ):
         ids, counts = align_count_matrix_dataframe(chunk, species_list)
-        if not np.isfinite(counts).all():
-            raise ValueError("matrix contains NaN or infinite values")
-        if np.any(counts < 0):
-            raise ValueError("matrix contains negative values")
+        _validate_count_values(counts)
         metadata = _metadata_subset_by_id(
             metadata_path,
             ids,
@@ -371,42 +495,19 @@ def build_matrix_cache(
             default_feature_type=default_feature_type,
         )
         row_indices = np.arange(chunk_start, chunk_start + len(ids))
-        if layout == "sparse":
-            sparse_rows: list[dict[str, object]] = []
-            for row_index, row_id, row_counts in zip(row_indices, ids, counts):
-                nz = np.flatnonzero(row_counts)
-                sparse_rows.append(
-                    {
-                        "row_index": int(row_index),
-                        "feature_id": str(row_id),
-                        "species_indices": [int(i) for i in nz],
-                        "values": [float(row_counts[i]) for i in nz],
-                    }
-                )
-            out = pd.DataFrame(sparse_rows)
-        else:
-            out = pd.DataFrame(counts, columns=species_list)
-            out.insert(0, "feature_id", [str(x) for x in ids])
-            out.insert(0, "row_index", row_indices)
-        meta_df = pd.DataFrame([metadata.get(str(row_id), {}) for row_id in ids])
-        if not meta_df.empty:
-            for col in meta_df.columns:
-                if col == "feature_id":
-                    continue
-                out[col] = meta_df[col].to_numpy()
-                if col not in metadata_columns:
-                    metadata_columns.append(str(col))
+        out = _cache_frame_for_layout(
+            ids=ids,
+            counts=counts,
+            row_indices=row_indices,
+            species_list=species_list,
+            layout=layout,
+        )
+        _attach_metadata_columns(out, ids, metadata, metadata_columns)
         part_name = f"part-{part_index:05d}.parquet"
         out.to_parquet(parts_dir / part_name, index=False)
-        for part_row, row_id in enumerate(ids):
-            index_rows.append(
-                {
-                    "feature_id": str(row_id),
-                    "part": part_name,
-                    "part_row": int(part_row),
-                    "row_index": int(chunk_start + part_row),
-                }
-            )
+        index_rows.extend(
+            _index_rows_for_part(ids, part_name=part_name, chunk_start=chunk_start)
+        )
         part_index += 1
         n_rows += len(ids)
         chunk_start += len(ids)
@@ -415,17 +516,16 @@ def build_matrix_cache(
         index_rows, columns=["feature_id", "part", "part_row", "row_index"]
     ).to_parquet(index_path, index=False)
 
-    manifest = {
-        "format": "orthoglmm.matrix_cache.v1",
-        "matrix_kind": str(matrix_kind),
-        "source_matrix": str(matrix_path),
-        "source_metadata": str(metadata_path) if metadata_path else None,
-        "species": [str(x) for x in species_list],
-        "n_rows": int(n_rows),
-        "parts": int(part_index),
-        "metadata_columns": metadata_columns,
-        "default_feature_type": str(default_feature_type),
-        "layout": f"{layout}_parquet",
-    }
+    manifest = _matrix_cache_manifest(
+        matrix_path=matrix_path,
+        metadata_path=metadata_path,
+        species_list=species_list,
+        n_rows=n_rows,
+        part_index=part_index,
+        metadata_columns=metadata_columns,
+        default_feature_type=default_feature_type,
+        matrix_kind=matrix_kind,
+        layout=layout,
+    )
     (cache / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return manifest
