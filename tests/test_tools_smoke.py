@@ -11,8 +11,11 @@ import dendropy
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from orthoglmm import tools
+from orthoglmm.task_manifest import _adaptive_target_pool_size
 
 
 def _tree_sweep_args(**overrides):
@@ -296,7 +299,10 @@ def test_task_manifest_cli_wrappers_and_summary(tmp_path: Path, capsys) -> None:
     )
     applied = tmp_path / "applied_genome_wide_stats.csv"
     assert applied.exists()
-    assert "empirical_p" in pd.read_csv(applied).columns
+    applied_df = pd.read_csv(applied)
+    assert "empirical_p" in applied_df.columns
+    assert "empirical_p_floor" in applied_df.columns
+    assert "empirical_p_floor_censored" in applied_df.columns
 
     results = tmp_path / "results.csv"
     pd.DataFrame(
@@ -330,6 +336,151 @@ def test_task_manifest_cli_wrappers_and_summary(tmp_path: Path, capsys) -> None:
         ]
     )
     assert json.loads(summary_parquet_path.read_text())["row_count"] == 2
+
+
+def test_plan_adaptive_nulls_writes_pool_plan_and_extra_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prep_path, gw_path, count_path, tree_path = _write_tiny_manifest_inputs(tmp_path)
+    task_dir = tmp_path / "pilot_tasks"
+    tools.main(
+        [
+            "make-tasks",
+            "--task-output-dir",
+            str(task_dir),
+            "--",
+            *_tiny_manifest_calibrate_args(prep_path, gw_path, count_path, tree_path),
+        ]
+    )
+    manifest_path = task_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    tasks = pd.read_parquet(task_dir / "tasks.parquet")
+    assert "compatibility_hash" in tasks.columns
+    assert manifest["compatibility_hash"]
+
+    pilot = tmp_path / "pilot_calibrated.csv"
+    pd.DataFrame(
+        {
+            "orthogroup_id": ["OG1", "OG2", "OG1", "OG2"],
+            "test_mode": [
+                "presence_absence",
+                "presence_absence",
+                "copy_number",
+                "copy_number",
+            ],
+            "calibration_bin": [
+                "presence_absence:0.00_0.50",
+                "presence_absence:0.50_1.00",
+                "copy_number:global",
+                "copy_number:global",
+            ],
+            "calibration_null_pool_size": [2, 2, 4, 4],
+            "empirical_p": [1.0 / 3.0, 0.8, 0.2, 0.9],
+            "empirical_q": [0.5, 0.9, 0.4, 0.9],
+            "wald_p": [1e-8, 0.5, 1e-6, 0.7],
+            "z_score": [6.0, 0.2, 5.0, 0.1],
+            "testable": [True, True, True, True],
+        }
+    ).to_csv(pilot, index=False)
+    adaptive_dir = tmp_path / "adaptive"
+
+    tools.main(
+        [
+            "plan-adaptive-nulls",
+            "--results",
+            str(pilot),
+            "--task-manifest",
+            str(manifest_path),
+            "--task-output-dir",
+            str(adaptive_dir),
+            "--target-fdr",
+            "0.05",
+            "--target-resolved-hits",
+            "1",
+            "--max-null-pool-size",
+            "20",
+            "--safety-margin",
+            "0",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "Wrote adaptive pool plan" in out
+    adaptive_manifest = json.loads((adaptive_dir / "manifest.json").read_text())
+    pool_plan = json.loads((adaptive_dir / "pool_plan.json").read_text())
+    target_df = pd.read_csv(adaptive_dir / "adaptive_pool_targets.csv")
+    adaptive_tasks = pd.read_parquet(adaptive_dir / "tasks.parquet")
+
+    assert adaptive_manifest["compatibility_hash"] == manifest["compatibility_hash"]
+    assert (
+        adaptive_manifest["calibrate_args"]["seed"]
+        == manifest["calibrate_args"]["seed"]
+    )
+    assert pool_plan["rank_column"] == "wald_p"
+    assert pool_plan["null_seed_offset"] == 1_000_003
+    assert set(pool_plan["pools"]).issubset(set(adaptive_tasks["_pool_key"]))
+    assert target_df["additional_perms"].ge(1).all()
+    assert (
+        adaptive_tasks["perm_index"].max()
+        < adaptive_manifest["calibrate_args"]["solver_null_perms"]
+    )
+
+    tools.main(
+        [
+            "apply-null",
+            "--task-manifest",
+            str(adaptive_dir / "manifest.json"),
+            "--null-input",
+            str(task_dir / "chunks" / "*.parquet"),
+            "--null-input",
+            str(adaptive_dir / "chunks" / "*.parquet"),
+            "--dry-run",
+        ]
+    )
+    assert "inputs=" in capsys.readouterr().out
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    target_fdr=st.floats(min_value=1e-6, max_value=0.5, allow_nan=False),
+    n_testable=st.integers(min_value=1, max_value=1_000_000),
+    rank=st.integers(min_value=1, max_value=1_000_000),
+    cap=st.integers(min_value=1, max_value=100_000),
+    safety=st.floats(min_value=0.0, max_value=1.0, allow_nan=False),
+)
+def test_adaptive_target_pool_size_hypothesis_properties(
+    target_fdr: float,
+    n_testable: int,
+    rank: int,
+    cap: int,
+    safety: float,
+) -> None:
+    rank = min(rank, n_testable)
+    target = _adaptive_target_pool_size(
+        target_fdr=target_fdr,
+        rank=rank,
+        n_testable=n_testable,
+        max_null_pool_size=cap,
+        safety_margin=safety,
+    )
+    no_safety = _adaptive_target_pool_size(
+        target_fdr=target_fdr,
+        rank=rank,
+        n_testable=n_testable,
+        max_null_pool_size=cap,
+        safety_margin=0.0,
+    )
+    weaker_rank = _adaptive_target_pool_size(
+        target_fdr=target_fdr,
+        rank=min(rank + 1, n_testable),
+        n_testable=n_testable,
+        max_null_pool_size=cap,
+        safety_margin=safety,
+    )
+
+    assert 0 <= target <= cap
+    assert target >= no_safety
+    assert target >= weaker_rank
 
 
 def test_task_manifest_accepts_parquet_genome_wide(tmp_path: Path) -> None:

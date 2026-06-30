@@ -1507,6 +1507,7 @@ def _load_solver_null_pools_for_column(
     expected_hash: str | set[str] | list[str],
     *,
     column: str,
+    expected_compatibility_hash: str | set[str] | list[str] | None = None,
 ) -> dict[str, dict[str, list[float]]] | None:
     pools: dict[str, dict[str, list[float]]] = {
         "presence_absence": {},
@@ -1515,7 +1516,9 @@ def _load_solver_null_pools_for_column(
     found = False
     for path in paths:
         sub = _read_solver_null_shard(path)
-        _validate_solver_null_shard(sub, path, expected_hash)
+        _validate_solver_null_shard(
+            sub, path, expected_hash, expected_compatibility_hash
+        )
         if column not in sub.columns:
             continue
         found = True
@@ -1854,6 +1857,7 @@ def _solver_settings_payload(
         "requested_binning": args.solver_null_binning,
         "solver_null_ogs": args.solver_null_ogs,
         "solver_null_perms": args.solver_null_perms,
+        "solver_null_pool_plan_hash": state.get("solver_null_pool_plan_hash"),
         "solver_presence_bins": args.solver_presence_bins,
         "solver_copy_bins": args.solver_copy_bins,
         "solver_reps_per_bin": args.solver_reps_per_bin,
@@ -1881,6 +1885,70 @@ def _solver_settings_payload(
             predictor_map, selected_for_hash
         ),
     }
+
+
+def _solver_compatibility_payload(
+    settings_payload: dict[str, object],
+) -> dict[str, object]:
+    """Settings that must match for independent null shards to be pooled."""
+
+    payload = dict(settings_payload)
+    for key in [
+        "solver_null_perms",
+        "solver_null_pool_plan_hash",
+        "seed",
+        "add_pval_fields",
+    ]:
+        payload.pop(key, None)
+    payload["compatibility_version"] = 1
+    return payload
+
+
+def _load_solver_null_pool_plan_payload(path: str | Path | None) -> dict:
+    if not path:
+        return {}
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _load_solver_null_pool_plan(path: str | Path | None) -> dict[str, int]:
+    payload = _load_solver_null_pool_plan_payload(path)
+    if not payload:
+        return {}
+    raw_pools = payload.get("pools", payload)
+    if not isinstance(raw_pools, dict):
+        raise ValueError("--solver-null-pool-plan must contain a pools object")
+    plan: dict[str, int] = {}
+    for key, value in raw_pools.items():
+        if isinstance(value, dict):
+            n_perms = value.get("additional_perms", value.get("perms", 0))
+        else:
+            n_perms = value
+        try:
+            n_int = int(n_perms)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid null-pool permutation count for {key}") from exc
+        if n_int > 0:
+            plan[str(key)] = n_int
+    if not plan:
+        raise ValueError("--solver-null-pool-plan did not request any positive pools")
+    return plan
+
+
+def _pool_key_for_solver_task(state: dict, task: dict[str, object]) -> str:
+    mode_name = str(task["mode"])
+    bin_id = str(task["bin_id"])
+    if _mode_uses_global_solver_pool(str(state["resolved_binning"]), mode_name):
+        return f"{mode_name}:global"
+    return f"{mode_name}:{bin_id}"
+
+
+def _task_allowed_by_pool_plan(state: dict, task: dict[str, object]) -> bool:
+    pool_plan = state.get("solver_null_pool_plan") or {}
+    if not pool_plan:
+        return True
+    pool_key = _pool_key_for_solver_task(state, task)
+    n_perms = int(pool_plan.get(pool_key, 0))
+    return n_perms > 0 and int(task.get("perm_index", -1)) < n_perms
 
 
 def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[str]:
@@ -1939,6 +2007,31 @@ def _solver_apply_expected_hashes(args: argparse.Namespace, state: dict) -> set[
     return hashes
 
 
+def _solver_apply_expected_compatibility_hashes(
+    args: argparse.Namespace, state: dict
+) -> set[str]:
+    hashes = {str(state["compatibility_hash"])}
+    if state.get("resolved_binning") != "hybrid":
+        return hashes
+
+    import copy as _copy
+
+    matched_args = _copy.copy(args)
+    matched_args.solver_null_binning = "matched"
+    matched_state = dict(state)
+    matched_state["resolved_binning"] = "matched"
+    matched_payload = _solver_settings_payload(
+        args=matched_args,
+        state=matched_state,
+        predictor_map=state["predictor_map"],
+        clade_blocks=state.get("clade_blocks"),
+        resolved_scheme=str(state["resolved_scheme"]),
+        resolved_binning="matched",
+    )
+    hashes.add(str(hash_jsonable(_solver_compatibility_payload(matched_payload))))
+    return hashes
+
+
 def _ensure_test_mode_column(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if "test_mode" not in out.columns:
@@ -1981,6 +2074,8 @@ def _solver_fit_input_paths(args: argparse.Namespace) -> list[str | Path]:
         input_paths.append(args.gene_tree_list)
     else:
         input_paths.append(args.gene_tree_glob)
+    if getattr(args, "solver_null_pool_plan", None):
+        input_paths.append(args.solver_null_pool_plan)
     return input_paths
 
 
@@ -2244,6 +2339,18 @@ def _standardize_v1_result_columns(
             if args.calibration_backend == "parametric"
             else 0
         )
+    null_pool = _safe_numeric_series(out, "n_null_replicates")
+    out["empirical_p_floor"] = np.where(
+        np.isfinite(null_pool) & (null_pool >= 0.0),
+        1.0 / (np.floor(null_pool) + 1.0),
+        np.nan,
+    )
+    empirical_p = _safe_numeric_series(out, "empirical_p")
+    out["empirical_p_floor_censored"] = (
+        np.isfinite(empirical_p)
+        & np.isfinite(out["empirical_p_floor"])
+        & (empirical_p <= out["empirical_p_floor"] * (1.0 + 1e-12))
+    )
     out["calibration_mode"] = args.calibration_backend
     out["calibration_status"] = _calibration_status_series(args, out)
     if "convergence_status" not in out.columns:
@@ -2533,6 +2640,13 @@ def _validate_solver_permutation_args(args: argparse.Namespace) -> None:
         raise ValueError(
             "--solver-null-perms must be > 0 for solver-permutation calibration"
         )
+    if (
+        getattr(args, "solver_null_pool_plan", None)
+        and not Path(args.solver_null_pool_plan).exists()
+    ):
+        raise ValueError(
+            f"--solver-null-pool-plan not found: {args.solver_null_pool_plan}"
+        )
     if int(getattr(args, "solver_null_workers", 1)) <= 0:
         raise ValueError("--solver-null-workers must be > 0")
     if int(getattr(args, "solver_null_n_chunks", 1)) <= 0:
@@ -2687,10 +2801,15 @@ def _solver_state(
             args.species_tree, species_list, target_blocks=args.clade_blocks
         )
 
+    pool_plan_path = getattr(args, "solver_null_pool_plan", None)
+    pool_plan_payload = _load_solver_null_pool_plan_payload(pool_plan_path)
+    pool_plan = _load_solver_null_pool_plan(pool_plan_path) if pool_plan_path else {}
+    pool_plan_seed_offset = int(pool_plan_payload.get("null_seed_offset", 0) or 0)
+
     null_phenotypes = None
     null_response_permutation_indices = None
     if include_nulls:
-        rng = np.random.default_rng(args.seed)
+        rng = np.random.default_rng(int(args.seed) + pool_plan_seed_offset)
         if _is_response_null_scheme(resolved_scheme):
             null_phenotypes = np.repeat(
                 np.asarray(prep["phenotype"], float)[None, :],
@@ -2730,6 +2849,14 @@ def _solver_state(
         ),
         "args": args,
     }
+    if pool_plan_path:
+        state["solver_null_pool_plan"] = pool_plan
+        state["solver_null_pool_plan_hash"] = _file_sha256(Path(pool_plan_path))
+        state["solver_null_pool_plan_seed_offset"] = pool_plan_seed_offset
+    else:
+        state["solver_null_pool_plan"] = {}
+        state["solver_null_pool_plan_hash"] = None
+        state["solver_null_pool_plan_seed_offset"] = 0
 
     if resolved_binning == "global":
         if stream_feature_selection:
@@ -2840,6 +2967,8 @@ def _solver_state(
     )
     state["settings_payload"] = settings_payload
     state["settings_hash"] = hash_jsonable(settings_payload)
+    state["compatibility_payload"] = _solver_compatibility_payload(settings_payload)
+    state["compatibility_hash"] = hash_jsonable(state["compatibility_payload"])
     state["clade_blocks"] = clade_blocks
     return state
 
@@ -2895,7 +3024,7 @@ def _iter_solver_null_tasks(state: dict):
                     else null_response_permutation_indices[perm_index]
                 )
                 for mode_name, (response, family) in responses.items():
-                    yield {
+                    task = {
                         "mode": mode_name,
                         "bin_id": "global",
                         "og_id": og_id,
@@ -2906,6 +3035,8 @@ def _iter_solver_null_tasks(state: dict):
                         "family": family,
                         "null_pheno": null_pheno,
                     }
+                    if _task_allowed_by_pool_plan(state, task):
+                        yield task
         return
 
     for mode_name, by_bin in state["selected_by_mode"].items():
@@ -2928,7 +3059,7 @@ def _iter_solver_null_tasks(state: dict):
                     response, family = responses[mode_name]
                     if perm_idx is not None:
                         response = response[perm_idx]
-                    yield {
+                    task = {
                         "mode": mode_name,
                         "bin_id": str(bin_id),
                         "og_id": og_id,
@@ -2937,6 +3068,8 @@ def _iter_solver_null_tasks(state: dict):
                         "family": family,
                         "null_pheno": null_pheno,
                     }
+                    if _task_allowed_by_pool_plan(state, task):
+                        yield task
 
 
 def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
@@ -2944,6 +3077,8 @@ def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
 
 
 def _solver_null_task_count(state: dict) -> int:
+    if state.get("solver_null_pool_plan"):
+        return sum(1 for _task in _iter_solver_null_tasks(state))
     predictor_map = state["predictor_map"]
     null_phenotypes = state["null_phenotypes"]
     if null_phenotypes is None:
@@ -3068,6 +3203,7 @@ _SOLVER_NULL_COLUMNS = [
     "score_spa_status",
     "score_spa_iterations",
     "settings_hash",
+    "compatibility_hash",
     "signature_id",
     "signature_member_count",
 ]
@@ -3160,7 +3296,9 @@ def _solver_null_fit_metadata(
 ) -> dict[str, object]:
     return {
         "settings_hash": state["settings_hash"],
+        "compatibility_hash": state.get("compatibility_hash"),
         "settings": state["settings_payload"],
+        "compatibility_settings": state.get("compatibility_payload"),
         "chunk_index": chunk_index,
         "n_chunks": n_chunks,
         "task_count_total": total_task_count,
@@ -3553,6 +3691,7 @@ def _write_solver_null_fit_chunk(
                     "score_spa_status": score_spa_status,
                     "score_spa_iterations": int(score_spa_iterations),
                     "settings_hash": state["settings_hash"],
+                    "compatibility_hash": state.get("compatibility_hash"),
                     "signature_id": sig if dedup_enabled else None,
                     "signature_member_count": member_count,
                 }
@@ -3668,6 +3807,7 @@ def _write_solver_null_fit(
     if getattr(args, "solver_null_output_dir", None):
         manifest = {
             "settings_hash": state["settings_hash"],
+            "compatibility_hash": state.get("compatibility_hash"),
             "n_chunks": n_chunks,
             "chunk_indices": chunk_indices,
             "solver_null_workers": workers,
@@ -3687,7 +3827,10 @@ def _read_solver_null_shard(path: Path) -> pd.DataFrame:
 
 
 def _validate_solver_null_shard(
-    shard: pd.DataFrame, path: Path, expected_hash: str | set[str] | list[str]
+    shard: pd.DataFrame,
+    path: Path,
+    expected_hash: str | set[str] | list[str],
+    expected_compatibility_hash: str | set[str] | list[str] | None = None,
 ) -> None:
     required = {"settings_hash", "mode", "bin_id", "z"}
     missing = sorted(required.difference(shard.columns))
@@ -3699,14 +3842,29 @@ def _validate_solver_null_shard(
         else {str(x) for x in expected_hash}
     )
     hashes = {str(x) for x in shard["settings_hash"].dropna().unique()}
-    if hashes and not hashes.issubset(expected_hashes):
-        raise ValueError(
-            f"Null shard settings hash mismatch for {path}: {hashes} not in {expected_hashes}"
+    if hashes and hashes.issubset(expected_hashes):
+        return
+    if (
+        expected_compatibility_hash is not None
+        and "compatibility_hash" in shard.columns
+    ):
+        expected_compat = (
+            {str(expected_compatibility_hash)}
+            if isinstance(expected_compatibility_hash, str)
+            else {str(x) for x in expected_compatibility_hash}
         )
+        compat_hashes = {str(x) for x in shard["compatibility_hash"].dropna().unique()}
+        if compat_hashes and compat_hashes.issubset(expected_compat):
+            return
+    raise ValueError(
+        f"Null shard settings hash mismatch for {path}: {hashes} not in {expected_hashes}"
+    )
 
 
 def _load_solver_null_pools(
-    paths: list[Path], expected_hash: str | set[str] | list[str]
+    paths: list[Path],
+    expected_hash: str | set[str] | list[str],
+    expected_compatibility_hash: str | set[str] | list[str] | None = None,
 ) -> dict[str, dict[str, list[float]]]:
     pools: dict[str, dict[str, list[float]]] = {
         "presence_absence": {},
@@ -3718,7 +3876,9 @@ def _load_solver_null_pools(
         )
     for path in paths:
         sub = _read_solver_null_shard(path)
-        _validate_solver_null_shard(sub, path, expected_hash)
+        _validate_solver_null_shard(
+            sub, path, expected_hash, expected_compatibility_hash
+        )
         for row in sub.itertuples(index=False):
             mode = str(getattr(row, "mode"))
             bin_id = str(getattr(row, "bin_id"))
@@ -4605,13 +4765,21 @@ def main(args: argparse.Namespace) -> None:
             state = _solver_state(df, prep, args, include_nulls=False)
             inputs = _expand_paths(args.solver_null_input or [])
             expected_hashes = _solver_apply_expected_hashes(args, state)
-            bin_pools = _load_solver_null_pools(inputs, expected_hashes)
+            expected_compatibility_hashes = _solver_apply_expected_compatibility_hashes(
+                args, state
+            )
+            bin_pools = _load_solver_null_pools(
+                inputs, expected_hashes, expected_compatibility_hashes
+            )
             df, mode_payload, lambda_raw_map, lambda_cal_map, lam_hat = (
                 _apply_solver_pools_to_df(df, args, state, bin_pools)
             )
             if bool(getattr(args, "add_pval_fields", False)):
                 score_pools = _load_solver_null_pools_for_column(
-                    inputs, expected_hashes, column="score_z"
+                    inputs,
+                    expected_hashes,
+                    column="score_z",
+                    expected_compatibility_hash=expected_compatibility_hashes,
                 )
                 df = _add_pval_fields(
                     df,
@@ -4794,6 +4962,11 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable exact response-vector deduplication within solver-null fit chunks",
+    )
+    p.add_argument(
+        "--solver-null-pool-plan",
+        default=None,
+        help="Advanced JSON pool plan limiting fit tasks to requested mode:bin null depths",
     )
     p.add_argument(
         "--solver-null-input",

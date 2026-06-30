@@ -2353,6 +2353,21 @@ def test_load_solver_null_pools_validates_shards(tmp_path: Path):
     assert pools["presence_absence"]["global"] == [0.25]
     assert pools["copy_number"]["b1"] == [-0.25]
 
+    compatible = tmp_path / "compatible.csv"
+    pd.DataFrame(
+        {
+            "mode": ["presence_absence"],
+            "bin_id": ["global"],
+            "z": [1.5],
+            "settings_hash": ["adaptive-stage"],
+            "compatibility_hash": ["compat"],
+        }
+    ).to_csv(compatible, index=False)
+    pools = _MODULE._load_solver_null_pools(
+        [compatible], "pilot-stage", expected_compatibility_hash="compat"
+    )
+    assert pools["presence_absence"]["global"] == [1.5]
+
     mismatch = tmp_path / "mismatch.csv"
     pd.DataFrame(
         {

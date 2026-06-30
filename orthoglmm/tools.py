@@ -2157,7 +2157,7 @@ def cmd_apply_null(args: argparse.Namespace) -> None:
     cal_args = args_from_manifest(manifest)
     cal_args.solver_null_task = "apply"
     cal_args.solver_null_input = (
-        [args.null_input]
+        list(args.null_input)
         if args.null_input
         else [str(path) for path in manifest_chunk_paths(manifest)]
     )
@@ -2170,6 +2170,29 @@ def cmd_apply_null(args: argparse.Namespace) -> None:
         )
         return
     cal.main(cal_args)
+
+
+def cmd_plan_adaptive_nulls(args: argparse.Namespace) -> None:
+    from orthoglmm.task_manifest import plan_adaptive_nulls
+
+    outputs = plan_adaptive_nulls(
+        results=args.results,
+        task_manifest=args.task_manifest,
+        task_output_dir=args.task_output_dir,
+        target_fdr=args.target_fdr,
+        target_resolved_hits=args.target_resolved_hits,
+        max_null_pool_size=args.max_null_pool_size,
+        safety_margin=args.safety_margin,
+        raw_rank_col=args.raw_rank_col,
+        seed_offset=args.seed_offset,
+    )
+    print(f"Wrote adaptive pool plan: {outputs['pool_plan']}")
+    print(f"Wrote adaptive pool targets: {outputs['pool_targets']}")
+    if outputs["manifest"] is None:
+        print("No additional null tasks are required for the requested target.")
+    else:
+        print(f"Wrote adaptive task manifest: {outputs['manifest']}")
+        print(f"Wrote adaptive task table: {outputs['task_table']}")
 
 
 def _value_counts(series: pd.Series) -> dict[str, int]:
@@ -2662,9 +2685,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_apply.add_argument("--task-manifest", required=True)
     p_apply.add_argument("--out-prefix", default=None)
-    p_apply.add_argument("--null-input", default=None)
+    p_apply.add_argument("--null-input", action="append", default=None)
     p_apply.add_argument("--dry-run", action="store_true")
     p_apply.set_defaults(func=cmd_apply_null)
+
+    p_adapt = sub.add_parser(
+        "plan-adaptive-nulls",
+        help="Plan additional solver-null depth for under-resolved calibrated pools.",
+    )
+    p_adapt.add_argument("--results", required=True)
+    p_adapt.add_argument("--task-manifest", required=True)
+    p_adapt.add_argument("--task-output-dir", required=True)
+    p_adapt.add_argument("--target-fdr", type=float, default=0.05)
+    p_adapt.add_argument("--target-resolved-hits", type=int, default=1000)
+    p_adapt.add_argument("--max-null-pool-size", type=int, default=50000)
+    p_adapt.add_argument("--safety-margin", type=float, default=0.05)
+    p_adapt.add_argument("--raw-rank-col", default="auto")
+    p_adapt.add_argument("--seed-offset", type=int, default=1_000_003)
+    p_adapt.set_defaults(func=cmd_plan_adaptive_nulls)
 
     p_depth = sub.add_parser(
         "predict-null-depth",

@@ -13,7 +13,7 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | Flag | Purpose |
 | --- | --- |
 | `--species-list` | Text file of species IDs. |
-| `--cov-matrix` | Phylogenetic covariance matrix. |
+| `--cov-matrix` | Phylogenetic relatedness matrix (PRM); historical option name retained. |
 | `--phenotype-file` | Trait CSV/TSV. |
 | `--phenotype-columns` | One or more phenotype column names (space-separated). |
 | `--gene-tree-glob` / `--gene-tree-list` / `--count-matrix` | Gene data source (pick one). |
@@ -23,6 +23,10 @@ Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotyp
 | `--dry-run` | Print the exact step commands without executing them. |
 | `--outdir` | Output directory (default: `runs/`). |
 | `--out-format` | Solver output format: `csv`, `parquet`, or `both` (default `both`). |
+| `--matrix-cache`, `--build-matrix-cache` | Optional MatrixStore cache directory and one-time cache build flag for count/feature matrix scans. |
+| `--matrix-cache-layout` | Cache storage layout: `dense` or `sparse`. Use `sparse` for large mostly-zero 10k-genome matrices. |
+| `--matrix-read-batch-size`, `--feature-matrix-read-chunksize` | Bounded row batch sizes for TSV streaming and cache construction. |
+| `--solver-backend`, `--max-pql-dim` | Select scalable solver behavior; `auto` switches away from dense PQL above the dimension threshold. |
 | `--covariate-columns` | Extra covariates from phenotype file. |
 | `--busco-column` | BUSCO completeness column. |
 | `--species-tree` | Species tree (Newick) for clade-block calibration. |
@@ -47,7 +51,7 @@ Config files can be flat or grouped by section; leaf keys are normal CLI option 
 ```toml
 [inputs]
 species_list = "species.txt"
-cov_matrix = "cov.txt"
+cov_matrix = "phylo_relatedness_matrix.tsv"
 phenotype_file = "traits.tsv"
 phenotype_columns = ["TraitA", "TraitB"]
 species_tree = "species_tree.nwk"
@@ -56,6 +60,9 @@ species_tree = "species_tree.nwk"
 # Pick one:
 # count_matrix = "gene_counts.tsv"
 orthofinder_results = "Results_May11"
+matrix_cache = "runs/mammals/cache/features.sparse.cache"
+matrix_cache_layout = "sparse"
+matrix_read_batch_size = 20000
 
 [features]
 include_hogs = true
@@ -90,7 +97,7 @@ pixi run pipeline --config run.toml --dry-run
 | Flag | Purpose |
 | --- | --- |
 | `--species-list` | Text file of species IDs. |
-| `--cov-matrix` | Phylogenetic covariance matrix. |
+| `--cov-matrix` | Phylogenetic relatedness matrix (PRM); historical option name retained. |
 | `--phenotype-file` / `--phenotype-column` | Trait CSV + column name. |
 | `--covariate-columns` | Comma-separated covariates (standardized). |
 | `--busco-column` | BUSCO completeness in percent (0–100). |
@@ -104,6 +111,9 @@ Key options:
 - Tree mode: `--gene-tree-glob` or `--gene-tree-list`.
 - Matrix mode (no trees): `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`.
 - Feature-matrix mode: `--feature-matrix` plus optional `--feature-metadata`.
+- Matrix caching: add `--matrix-cache path --build-matrix-cache --matrix-cache-layout sparse` once to build a row cache, then reuse `--matrix-cache path` for scan chunks and solver-null calibration.
+- Large genome counts: prefer `--solver-backend auto --max-pql-dim 512`, `--matrix-read-batch-size 5000-20000`, and chunked SLURM arrays with low concurrency.
+- Exact-solver tuning: `--pql-iterations`, `--solver-maxiter`, `--firth-policy {always,auto,never}`, `--firth-max-iter`, and `--firth-tol`. Keep the same settings for observed scans and solver-permutation calibration.
 - OrthoFinder mode: `--orthofinder-results` discovers HOGs, duplication events,
   and putative xenologs; use `--no-include-hogs`,
   `--no-include-orthogroups`, `--no-include-duplications`, or
@@ -131,12 +141,31 @@ Key options:
 | `--solver-null-min-pool` | Minimum null z count required for bin-specific empirical calibration or legacy global isotonic fitting. |
 | `--auto-rho` | Auto-tune rho to match solver (reads from `--solver-meta` or recomputes from prep). |
 | `--solver-meta` | Path to `solver_meta.json` written by `run_ridge_solver.py` (default: `solver_meta.json`). |
+
+Estimate the next null depth from calibrated outputs before scheduling a deeper run:
+
+```bash
+pixi run python -m orthoglmm.tools predict-null-depth \
+  --results run/og/calibrated_genome_wide_stats.parquet \
+  --target-q 0.10 0.05 0.01 \
+  --reps-per-bin 10 \
+  --safety-margin 0.05 \
+  --out run/provenance/null_depth_projection.csv
+```
+
+This command reads `empirical_q` and `calibration_null_pool_size`, groups by
+`test_mode` and `calibration_bin`, and reports the null pool size and
+permutations needed to move the projected empirical q-floor below each target.
+It also reports whether the current pool already meets the target and how many
+additional null draws/permutations would need to be scheduled. The
+`recommended_*` columns apply a 5% safety margin by default; use
+`required_*` columns when you need the exact mathematical threshold.
 | `--out-prefix` | Prefix for genome-wide/top/calibrator outputs. |
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
 
 This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus `fixed_trait_clade` / `hybrid` null reruns for highly structured binary traits. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
 
-Calibrated genome-wide outputs keep legacy columns such as `wald_p`, `p_val_calibrated`, and `fdr`, and also add v1 aliases and diagnostics: `feature_id`, `feature_type`, `trait`, `model_family`, `effect`, `direction`, `empirical_p`, `empirical_q`, `n_null_replicates`, `calibration_mode`, `calibration_status`, `convergence_status`, `species_mask_id`, `settings_hash`, `tree_hash`, `trait_hash`, `covariate_hash`, `feature_matrix_hash`, `dedup_enabled`, and minimal QC flags such as `testable`, `too_rare`, `nearly_fixed`, `low_effective_sample`, `high_missingness`, `calibration_failed`, `solver_failed`, `convergence_warning`, and `dedup_signature`.
+Calibrated genome-wide outputs keep legacy columns such as `wald_p`, `p_val_calibrated`, and `fdr`, and also add v1 aliases and diagnostics: `feature_id`, `feature_type`, `trait`, `model_family`, `effect`, `direction`, `empirical_p`, `empirical_q`, `empirical_p_floor`, `empirical_p_floor_censored`, `n_null_replicates`, `calibration_mode`, `calibration_status`, `convergence_status`, `species_mask_id`, `settings_hash`, `tree_hash`, `trait_hash`, `covariate_hash`, `feature_matrix_hash`, `dedup_enabled`, and minimal QC flags such as `testable`, `too_rare`, `nearly_fixed`, `low_effective_sample`, `high_missingness`, `calibration_failed`, `solver_failed`, `convergence_warning`, and `dedup_signature`.
 
 For whole-genome transitions, target about 10,000 nulls per populated presence bin, for example `--solver-reps-per-bin 10 --solver-null-perms 1000`. This keeps the empirical p-value floor near \(10^{-4}\) and prevents `lambda90` from saturating at shallow null depth.
 
@@ -150,7 +179,8 @@ same trusted solver-null calibration path used by `scripts/calibrate.py`.
 | `orthoglmm make-tasks --task-output-dir DIR -- ...` | Build a solver-null task manifest and chunk table from normal `scripts/calibrate.py` flags. |
 | `orthoglmm run-tasks --task-manifest DIR/manifest.json` | Run packed solver-null fit chunks from the manifest. Supports `--chunk-indices`, `--workers`, `--resume`, and `--dry-run`. |
 | `orthoglmm merge-null --task-manifest DIR/manifest.json --out merged.parquet` | Validate and merge manifest chunk outputs into one null shard. |
-| `orthoglmm apply-null --task-manifest DIR/manifest.json --out-prefix PREFIX` | Apply manifest null chunks, or `--null-input merged.parquet`, to observed results. |
+| `orthoglmm apply-null --task-manifest DIR/manifest.json --out-prefix PREFIX` | Apply manifest null chunks, or one or more `--null-input` shards/globs, to observed results. |
+| `orthoglmm plan-adaptive-nulls --results calibrated.csv --task-manifest DIR/manifest.json --task-output-dir EXTRA_DIR` | Inspect a pilot calibration and write an additional task manifest for under-resolved null pools. |
 | `orthoglmm summarize --results calibrated_genome_wide_stats.csv --out summary.json` | Summarize modes, calibration status, empirical p/q completeness, null pool sizes, and provenance hashes. |
 | `orthoglmm version` / `orthoglmm --version` | Report package version and, for `version`, git state when available. |
 
@@ -182,6 +212,37 @@ orthoglmm apply-null \
   --task-manifest runs/test/tasks/manifest.json \
   --out-prefix runs/test/calibrated
 ```
+
+For large analyses where many calibrated rows hit the empirical p-value floor,
+use an adaptive second pass. The planner uses raw score/Wald evidence only to
+allocate more null depth; final inference still comes from combined calibrated
+`empirical_p` and `empirical_q` values.
+
+```bash
+orthoglmm plan-adaptive-nulls \
+  --results runs/test/calibrated_genome_wide_stats.parquet \
+  --task-manifest runs/test/tasks/manifest.json \
+  --task-output-dir runs/test/tasks_adaptive \
+  --target-fdr 0.05 \
+  --target-resolved-hits 1000 \
+  --max-null-pool-size 50000
+
+orthoglmm run-tasks \
+  --task-manifest runs/test/tasks_adaptive/manifest.json \
+  --resume
+
+orthoglmm apply-null \
+  --task-manifest runs/test/tasks_adaptive/manifest.json \
+  --null-input 'runs/test/tasks/chunks/*.parquet' \
+  --null-input 'runs/test/tasks_adaptive/chunks/*.parquet' \
+  --out-prefix runs/test/calibrated_adaptive
+```
+
+Adaptive null shards carry a compatibility hash so pilot and deeper shards can
+be pooled only when solver backend, feature bins, representatives, covariates,
+and calibration settings match. Calibrated outputs include
+`empirical_p_floor` and `empirical_p_floor_censored` for plotting plateaued
+points honestly.
 
 These commands do not introduce a new statistical method. They are manifest and
 execution wrappers over the existing solver-null fit/apply calibration logic.
