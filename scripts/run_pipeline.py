@@ -101,15 +101,9 @@ def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
     """Append the selected gene source arguments to a command."""
 
     if getattr(args, "count_matrix", None):
-        cmd += ["--count-matrix", args.count_matrix]
-        if getattr(args, "count_matrix_sep", None):
-            cmd += ["--count-matrix-sep", args.count_matrix_sep]
+        _append_count_matrix_source(cmd, args)
     elif getattr(args, "feature_matrix", None):
-        cmd += ["--feature-matrix", args.feature_matrix]
-        if getattr(args, "feature_metadata", None):
-            cmd += ["--feature-metadata", args.feature_metadata]
-        if getattr(args, "feature_matrix_sep", None):
-            cmd += ["--feature-matrix-sep", args.feature_matrix_sep]
+        _append_feature_matrix_source(cmd, args)
     elif getattr(args, "orthofinder_results", None):
         _append_hog_options(cmd, args)
     elif getattr(args, "gene_tree_list", None):
@@ -117,6 +111,20 @@ def _append_gene_source(cmd: list[str], args: argparse.Namespace) -> list[str]:
     else:
         cmd += ["--gene-tree-glob", args.gene_tree_glob]
     return cmd
+
+
+def _append_count_matrix_source(cmd: list[str], args: argparse.Namespace) -> None:
+    cmd += ["--count-matrix", args.count_matrix]
+    if getattr(args, "count_matrix_sep", None):
+        cmd += ["--count-matrix-sep", args.count_matrix_sep]
+
+
+def _append_feature_matrix_source(cmd: list[str], args: argparse.Namespace) -> None:
+    cmd += ["--feature-matrix", args.feature_matrix]
+    if getattr(args, "feature_metadata", None):
+        cmd += ["--feature-metadata", args.feature_metadata]
+    if getattr(args, "feature_matrix_sep", None):
+        cmd += ["--feature-matrix-sep", args.feature_matrix_sep]
 
 
 def _append_hog_options(cmd: list[str], args: argparse.Namespace) -> list[str]:
@@ -141,21 +149,32 @@ def _append_hog_options(cmd: list[str], args: argparse.Namespace) -> list[str]:
 def _append_solver_backend_options(
     cmd: list[str], args: argparse.Namespace
 ) -> list[str]:
-    if getattr(args, "solver_backend", None):
-        cmd += ["--solver-backend", args.solver_backend]
-    if getattr(args, "max_pql_dim", None) is not None:
-        cmd += ["--max-pql-dim", str(args.max_pql_dim)]
-    if getattr(args, "pql_iterations", None) is not None:
-        cmd += ["--pql-iterations", str(args.pql_iterations)]
-    if getattr(args, "solver_maxiter", None) is not None:
-        cmd += ["--solver-maxiter", str(args.solver_maxiter)]
-    if getattr(args, "firth_policy", None):
-        cmd += ["--firth-policy", args.firth_policy]
-    if getattr(args, "firth_max_iter", None) is not None:
-        cmd += ["--firth-max-iter", str(args.firth_max_iter)]
-    if getattr(args, "firth_tol", None) is not None:
-        cmd += ["--firth-tol", str(args.firth_tol)]
+    _append_optional_flag(
+        cmd, args, "solver_backend", "--solver-backend", require_truthy=True
+    )
+    _append_optional_flag(cmd, args, "max_pql_dim", "--max-pql-dim")
+    _append_optional_flag(cmd, args, "pql_iterations", "--pql-iterations")
+    _append_optional_flag(cmd, args, "solver_maxiter", "--solver-maxiter")
+    _append_optional_flag(
+        cmd, args, "firth_policy", "--firth-policy", require_truthy=True
+    )
+    _append_optional_flag(cmd, args, "firth_max_iter", "--firth-max-iter")
+    _append_optional_flag(cmd, args, "firth_tol", "--firth-tol")
     return cmd
+
+
+def _append_optional_flag(
+    cmd: list[str],
+    args: argparse.Namespace,
+    dest: str,
+    flag: str,
+    *,
+    require_truthy: bool = False,
+) -> None:
+    value = getattr(args, dest, None)
+    if value is None or (require_truthy and not value):
+        return
+    cmd += [flag, str(value)]
 
 
 def _append_calibration_gene_source(
@@ -171,17 +190,30 @@ def _append_calibration_gene_source(
 def _append_matrix_options(cmd: list[str], args: argparse.Namespace) -> list[str]:
     """Append matrix streaming/cache flags shared by solver and calibrator."""
 
-    if getattr(args, "matrix_cache", None):
-        cmd += ["--matrix-cache", args.matrix_cache]
-    if getattr(args, "matrix_read_batch_size", None):
-        cmd += ["--matrix-read-batch-size", str(args.matrix_read_batch_size)]
-    if getattr(args, "feature_matrix_read_chunksize", None):
-        cmd += [
-            "--feature-matrix-read-chunksize",
-            str(args.feature_matrix_read_chunksize),
-        ]
-    if getattr(args, "matrix_cache_layout", None):
-        cmd += ["--matrix-cache-layout", args.matrix_cache_layout]
+    _append_optional_flag(
+        cmd, args, "matrix_cache", "--matrix-cache", require_truthy=True
+    )
+    _append_optional_flag(
+        cmd,
+        args,
+        "matrix_read_batch_size",
+        "--matrix-read-batch-size",
+        require_truthy=True,
+    )
+    _append_optional_flag(
+        cmd,
+        args,
+        "feature_matrix_read_chunksize",
+        "--feature-matrix-read-chunksize",
+        require_truthy=True,
+    )
+    _append_optional_flag(
+        cmd,
+        args,
+        "matrix_cache_layout",
+        "--matrix-cache-layout",
+        require_truthy=True,
+    )
     return cmd
 
 
@@ -353,29 +385,35 @@ def load_pipeline_config(path: str | Path) -> dict[str, object]:
             f"Could not read pipeline config {config_path}: {exc}"
         ) from exc
 
-    suffix = config_path.suffix.lower()
-    if suffix == ".toml":
-        data = tomllib.loads(text)
-    elif suffix == ".json":
-        data = json.loads(text)
-    elif suffix in {".yaml", ".yml"}:
-        try:
-            import yaml
-        except ImportError as exc:
-            raise ValueError(
-                "YAML pipeline configs require PyYAML; use .toml/.json or install PyYAML"
-            ) from exc
-        data = yaml.safe_load(text)
-    else:
-        raise ValueError(
-            f"Unsupported pipeline config extension for {config_path}; use .toml, .json, .yaml, or .yml"
-        )
-
+    data = _parse_pipeline_config_text(text, config_path)
     if data is None:
         return {}
     if not isinstance(data, dict):
         raise ValueError("Pipeline config must be a mapping/object")
     return _flatten_config_mapping(data)
+
+
+def _parse_pipeline_config_text(text: str, config_path: Path):
+    suffix = config_path.suffix.lower()
+    if suffix == ".toml":
+        return tomllib.loads(text)
+    if suffix == ".json":
+        return json.loads(text)
+    if suffix in {".yaml", ".yml"}:
+        return _load_yaml_config(text)
+    raise ValueError(
+        f"Unsupported pipeline config extension for {config_path}; use .toml, .json, .yaml, or .yml"
+    )
+
+
+def _load_yaml_config(text: str):
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError(
+            "YAML pipeline configs require PyYAML; use .toml/.json or install PyYAML"
+        ) from exc
+    return yaml.safe_load(text)
 
 
 def _parser_destinations(parser: argparse.ArgumentParser) -> set[str]:
@@ -420,17 +458,17 @@ def _config_defaults_argv(
             raise ValueError(f"Unknown pipeline config key: {key}")
         if dest in explicit_dests or value is None:
             continue
-        flag = f"--{dest.replace('_', '-')}"
-        if isinstance(value, bool):
-            if value:
-                out.append(flag)
-            continue
-        if isinstance(value, (list, tuple)):
-            out.append(flag)
-            out.extend(str(item) for item in value)
-            continue
-        out.extend([flag, str(value)])
+        out.extend(_config_value_argv(dest, value))
     return out
+
+
+def _config_value_argv(dest: str, value: object) -> list[str]:
+    flag = f"--{dest.replace('_', '-')}"
+    if isinstance(value, bool):
+        return [flag] if value else []
+    if isinstance(value, (list, tuple)):
+        return [flag, *(str(item) for item in value)]
+    return [flag, str(value)]
 
 
 def apply_pipeline_defaults(args: argparse.Namespace) -> argparse.Namespace:
