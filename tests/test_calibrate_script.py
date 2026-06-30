@@ -14,6 +14,16 @@ from hypothesis import assume, given, settings, strategies as st
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
+from orthoglmm.calibrate_artifacts import (
+    build_calibrator_payload as package_build_calibrator_payload,
+    calibration_output_paths as package_calibration_output_paths,
+    calibration_provenance_outputs as package_calibration_provenance_outputs,
+    null_archive_payload as package_null_archive_payload,
+    read_result_table as package_read_result_table,
+    solver_fit_provenance_outputs as package_solver_fit_provenance_outputs,
+    solver_fit_provenance_path as package_solver_fit_provenance_path,
+    write_calibration_artifacts as package_write_calibration_artifacts,
+)
 from orthoglmm.calibrate_cli import build_parser as package_build_parser
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
@@ -293,6 +303,7 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
         parquet_df["p_val_calibrated"], csv_df["p_val_calibrated"]
     )
     np.testing.assert_allclose(parquet_df["fdr"], csv_df["fdr"])
+    assert _MODULE._calibration_provenance_outputs is package_calibration_provenance_outputs
     assert _MODULE._calibration_provenance_outputs(paths) == [
         paths["genome_wide"],
         paths["genome_wide_parquet"],
@@ -302,6 +313,8 @@ def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
         paths["null_archive"],
     ]
     out_null = tmp_path / "null_shard.parquet"
+    assert _MODULE._solver_fit_provenance_outputs is package_solver_fit_provenance_outputs
+    assert _MODULE._solver_fit_provenance_path is package_solver_fit_provenance_path
     assert _MODULE._solver_fit_provenance_outputs(out_null) == [
         out_null,
         str(out_null) + ".json",
@@ -1079,6 +1092,9 @@ def test_add_calibration_diagnostics_adds_qc_columns_and_payload_metrics():
 
 
 def test_build_calibrator_and_null_archive_payloads_for_backends():
+    assert _MODULE._build_calibrator_payload is package_build_calibrator_payload
+    assert _MODULE._null_archive_payload is package_null_archive_payload
+
     prep = {"phenotype": np.array([1.0, 0.0]), "n_eff": 2.0}
     param_args = Namespace(
         calibration_backend="parametric",
@@ -1146,6 +1162,10 @@ def test_build_calibrator_and_null_archive_payloads_for_backends():
 def test_auto_rho_validation_and_output_artifact_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ):
+    assert _MODULE._calibration_output_paths is package_calibration_output_paths
+    assert _MODULE._read_result_table is package_read_result_table
+    assert _MODULE._write_calibration_artifacts is package_write_calibration_artifacts
+
     args = Namespace(
         auto_rho=True,
         solver_meta=str(tmp_path / "solver_meta.json"),

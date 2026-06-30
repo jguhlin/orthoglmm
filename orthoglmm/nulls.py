@@ -212,7 +212,11 @@ def apply_isotonic_calibrator(z_scores: np.ndarray, calibrator: dict) -> np.ndar
     if z_grid.size == 0 or p_grid.size == 0:
         return np.full_like(np.asarray(z_scores, dtype=float), np.nan)
     z = np.asarray(z_scores, dtype=float)
-    return np.interp(z, z_grid, p_grid, left=p_grid[0], right=p_grid[-1])
+    out = np.interp(z, z_grid, p_grid, left=p_grid[0], right=p_grid[-1])
+    finite_p = p_grid[np.isfinite(p_grid)]
+    if finite_p.size:
+        out = np.clip(out, np.min(finite_p), np.max(finite_p))
+    return out
 
 
 def lambda_null_quantile(z_score: float, null_z: np.ndarray) -> float:

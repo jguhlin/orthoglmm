@@ -38,6 +38,18 @@ def test_isotonic_decreasing_fit_monotone_and_breakpoints():
     assert np.isclose(z_interp[-1], zy[-1])
 
 
+def test_apply_isotonic_calibrator_clips_degenerate_interpolation():
+    calibrator = {
+        "z": np.array([0.0, 0.0, 2.2250738585e-313], dtype=float),
+        "p": np.array([0.0, 1.0, 0.0], dtype=float),
+    }
+
+    out = apply_isotonic_calibrator(np.array([5e-324], dtype=float), calibrator)
+
+    assert np.all(np.isfinite(out))
+    assert np.all((out >= 0.0) & (out <= 1.0))
+
+
 def test_mid_p_upper_matches_manual_count():
     pool = [0.1, 0.2, 0.2, 0.5]
     obs = 0.2
