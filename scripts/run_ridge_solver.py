@@ -1731,33 +1731,44 @@ def run_feature_matrix(
     return rows, n_features, generated_paths
 
 
-def main(args: argparse.Namespace) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    prep = load_prep_bundle(args.prep_npz)
-    validate_prep_bundle(prep)
-
-    # Auto-rho: find minimum rho that achieves target n_eff, then add safety margin
+def _resolve_rho_blend(args: argparse.Namespace, prep: dict) -> float:
     rho = args.rho_blend
-    if args.auto_rho:
-        n = len(prep["phenotype"])
-        pql_dim = n + 3
-        solver_backend = getattr(args, "solver_backend", "auto")
-        max_pql_dim = int(getattr(args, "max_pql_dim", 512))
-        if solver_backend in {"pc_ridge", "ridge", "pc_score", "reverse_score"} or (
-            solver_backend == "auto" and max_pql_dim > 0 and pql_dim > max_pql_dim
-        ):
-            print(
-                "Auto-rho: skipped dense tuning because scalable solver backend is active"
-            )
-        else:
-            rho_opt = find_optimal_rho(
-                prep["phylo_cov"], target_neff=args.neff_threshold
-            )
-            rho = min(1.0, rho_opt + 0.05)
-            print(
-                f"Auto-rho: optimal={rho_opt:.4f}, using={rho:.4f} (with +0.05 margin)"
-            )
+    if not args.auto_rho:
+        return rho
 
+    n = len(prep["phenotype"])
+    pql_dim = n + 3
+    solver_backend = getattr(args, "solver_backend", "auto")
+    max_pql_dim = int(getattr(args, "max_pql_dim", 512))
+    scalable_backend = solver_backend in {
+        "pc_ridge",
+        "ridge",
+        "pc_score",
+        "reverse_score",
+    }
+    auto_uses_scalable_backend = (
+        solver_backend == "auto" and max_pql_dim > 0 and pql_dim > max_pql_dim
+    )
+    if scalable_backend or auto_uses_scalable_backend:
+        print(
+            "Auto-rho: skipped dense tuning because scalable solver backend is active"
+        )
+        return rho
+
+    rho_opt = find_optimal_rho(prep["phylo_cov"], target_neff=args.neff_threshold)
+    rho = min(1.0, rho_opt + 0.05)
+    print(f"Auto-rho: optimal={rho_opt:.4f}, using={rho:.4f} (with +0.05 margin)")
+    return rho
+
+
+def _run_solver_inputs(args: argparse.Namespace, prep: dict, rho: float) -> tuple[
+    list[dict],
+    list[Path],
+    int,
+    dict[str, str],
+    StreamingResultWriter | None,
+    bool,
+]:
     all_rows: list[dict] = []
     tree_paths: list[Path] = []
     n_families = 0
@@ -1809,7 +1820,27 @@ def main(args: argparse.Namespace) -> None:
                     getattr(args, "firth_tol", 1e-5),
                 )
             )
+    return (
+        all_rows,
+        tree_paths,
+        n_families,
+        feature_paths,
+        output_writer,
+        streamed_output,
+    )
 
+
+def _write_solver_results(
+    *,
+    args: argparse.Namespace,
+    rho: float,
+    all_rows: list[dict],
+    tree_paths: list[Path],
+    n_families: int,
+    feature_paths: dict[str, str],
+    output_writer: StreamingResultWriter | None,
+    streamed_output: bool,
+) -> tuple[list[str], int, dict]:
     out_csv = Path(args.out_csv)
     if output_writer is not None:
         if output_writer.rows_written == 0 and all_rows:
@@ -1825,6 +1856,17 @@ def main(args: argparse.Namespace) -> None:
     if feature_paths:
         meta.update(feature_paths)
     Path(args.out_meta).write_text(json.dumps(meta, indent=2))
+    return written, n_output_rows, meta
+
+
+def _write_solver_provenance(
+    *,
+    args: argparse.Namespace,
+    repo_root: Path,
+    written: list[str],
+    feature_paths: dict[str, str],
+    meta: dict,
+) -> None:
     input_paths = solver_input_paths(args)
     output_paths = written + [args.out_meta] + list(feature_paths.values())
     if args.checkpoint_every > 0:
@@ -1839,6 +1881,40 @@ def main(args: argparse.Namespace) -> None:
         outputs=output_paths,
         extra={"stage": "run_ridge_solver", "meta": meta},
     )
+
+
+def main(args: argparse.Namespace) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    prep = load_prep_bundle(args.prep_npz)
+    validate_prep_bundle(prep)
+
+    rho = _resolve_rho_blend(args, prep)
+    (
+        all_rows,
+        tree_paths,
+        n_families,
+        feature_paths,
+        output_writer,
+        streamed_output,
+    ) = _run_solver_inputs(args, prep, rho)
+    written, n_output_rows, meta = _write_solver_results(
+        args=args,
+        rho=rho,
+        all_rows=all_rows,
+        tree_paths=tree_paths,
+        n_families=n_families,
+        feature_paths=feature_paths,
+        output_writer=output_writer,
+        streamed_output=streamed_output,
+    )
+    _write_solver_provenance(
+        args=args,
+        repo_root=repo_root,
+        written=written,
+        feature_paths=feature_paths,
+        meta=meta,
+    )
+    out_csv = Path(args.out_csv)
     target_desc = ", ".join(written) if written else str(out_csv)
     print(f"Wrote {target_desc} ({n_output_rows} rows)")
 

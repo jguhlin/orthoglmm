@@ -2286,6 +2286,29 @@ def _standardize_v1_result_columns(
     df: pd.DataFrame, *, args: argparse.Namespace, prep: dict
 ) -> pd.DataFrame:
     out = df.copy()
+    beta = _safe_numeric_series(out, "beta")
+    z_score = _safe_numeric_series(out, "z_score")
+    _ensure_v1_identity_columns(out, args=args, beta=beta, z_score=z_score)
+    _ensure_v1_trait_and_null_counts(out, args=args, prep=prep)
+    _ensure_v1_calibration_columns(out, args=args)
+    _ensure_v1_solver_status_columns(out, args=args, z_score=z_score)
+    _ensure_v1_firth_columns(out, beta=beta)
+    _ensure_v1_score_columns(out)
+    _ensure_v1_rank_columns(out)
+    provenance_fields = _calibration_result_provenance_fields(args, prep)
+    for key, value in provenance_fields.items():
+        out[key] = value
+    out["species_mask_id"] = out["species_mask_hash"]
+    return out
+
+
+def _ensure_v1_identity_columns(
+    out: pd.DataFrame,
+    *,
+    args: argparse.Namespace,
+    beta: pd.Series,
+    z_score: pd.Series,
+) -> None:
     if "feature_id" not in out.columns:
         out["feature_id"] = out.get("orthogroup_id", pd.Series("", index=out.index))
     if "feature_type" not in out.columns:
@@ -2308,8 +2331,6 @@ def _standardize_v1_result_columns(
             ["bernoulli", "poisson"],
             default="unknown",
         )
-    beta = _safe_numeric_series(out, "beta")
-    z_score = _safe_numeric_series(out, "z_score")
     if "effect" not in out.columns:
         out["effect"] = beta
     if "direction" not in out.columns:
@@ -2320,6 +2341,11 @@ def _standardize_v1_result_columns(
         out["wald_p"] = _safe_numeric_series(out, "p_value")
     out["empirical_p"] = out["p_val_calibrated"]
     out["empirical_q"] = out["fdr"]
+
+
+def _ensure_v1_trait_and_null_counts(
+    out: pd.DataFrame, *, args: argparse.Namespace, prep: dict
+) -> None:
     if "n_species" not in out.columns:
         out["n_species"] = int(len(np.asarray(prep.get("phenotype", []))))
     phenotype = np.asarray(prep.get("phenotype", []), dtype=float)
@@ -2351,6 +2377,11 @@ def _standardize_v1_result_columns(
         & np.isfinite(out["empirical_p_floor"])
         & (empirical_p <= out["empirical_p_floor"] * (1.0 + 1e-12))
     )
+
+
+def _ensure_v1_calibration_columns(
+    out: pd.DataFrame, *, args: argparse.Namespace
+) -> None:
     out["calibration_mode"] = args.calibration_backend
     out["calibration_status"] = _calibration_status_series(args, out)
     if "convergence_status" not in out.columns:
@@ -2368,6 +2399,14 @@ def _standardize_v1_result_columns(
     if "signature_member_count" not in out.columns:
         out["signature_member_count"] = 1
     out["dedup_signature"] = out["signature_id"].notna()
+
+
+def _ensure_v1_solver_status_columns(
+    out: pd.DataFrame,
+    *,
+    args: argparse.Namespace,
+    z_score: pd.Series,
+) -> None:
     testable_default = np.isfinite(_safe_numeric_series(out, "wald_p")) & np.isfinite(
         z_score
     )
@@ -2391,6 +2430,9 @@ def _standardize_v1_result_columns(
         out["solver_failed"] = ~testable_default
     if "convergence_warning" not in out.columns:
         out["convergence_warning"] = out["convergence_status"].eq("warning")
+
+
+def _ensure_v1_firth_columns(out: pd.DataFrame, *, beta: pd.Series) -> None:
     solver_method = (
         out["solver_method"].astype(str)
         if "solver_method" in out.columns
@@ -2410,47 +2452,38 @@ def _standardize_v1_result_columns(
         out["firth_beta"] = np.where(
             out["firth_status"].eq("firth_refit"), beta, np.nan
         )
+
+
+def _ensure_v1_score_columns(out: pd.DataFrame) -> None:
     if "score_p_spa" not in out.columns:
         out["score_p_spa"] = np.nan
     if "score_spa_status" not in out.columns:
         out["score_spa_status"] = "not_computed"
     if "score_spa_iterations" not in out.columns:
         out["score_spa_iterations"] = np.nan
-    if "rank_abs_z" not in out.columns:
-        abs_z_for_rank = _safe_numeric_series(out, "z_score").abs()
-        out["rank_abs_z"] = (
-            abs_z_for_rank.groupby(out["test_mode"])
-            .rank(method="first", ascending=False, na_option="bottom")
-            .astype("Int64")
-        )
-    if "rank_score_p_asymptotic" not in out.columns:
-        score_p = _safe_numeric_series(out, "score_p_asymptotic")
-        out["rank_score_p_asymptotic"] = (
-            score_p.groupby(out["test_mode"])
-            .rank(method="first", ascending=True, na_option="bottom")
-            .astype("Int64")
-        )
-    if "rank_score_p_spa" not in out.columns:
-        score_spa = _safe_numeric_series(out, "score_p_spa")
-        out["rank_score_p_spa"] = (
-            score_spa.groupby(out["test_mode"])
-            .rank(method="first", ascending=True, na_option="bottom")
-            .astype("Int64")
-        )
-    if "rank_score_p_empirical" not in out.columns:
-        score_emp = _safe_numeric_series(out, "score_p_empirical")
-        out["rank_score_p_empirical"] = (
-            score_emp.groupby(out["test_mode"])
-            .rank(method="first", ascending=True, na_option="bottom")
-            .astype("Int64")
-        )
-    if "rank_tail_extrapolated" not in out.columns:
-        tail_p = _safe_numeric_series(out, "p_tail_extrapolated")
-        out["rank_tail_extrapolated"] = (
-            tail_p.groupby(out["test_mode"])
-            .rank(method="first", ascending=True, na_option="bottom")
-            .astype("Int64")
-        )
+
+
+def _rank_by_mode(
+    out: pd.DataFrame, source_col: str, output_col: str, *, ascending: bool
+) -> None:
+    if output_col in out.columns:
+        return
+    values = _safe_numeric_series(out, source_col)
+    if not ascending:
+        values = values.abs()
+    out[output_col] = (
+        values.groupby(out["test_mode"])
+        .rank(method="first", ascending=ascending, na_option="bottom")
+        .astype("Int64")
+    )
+
+
+def _ensure_v1_rank_columns(out: pd.DataFrame) -> None:
+    _rank_by_mode(out, "z_score", "rank_abs_z", ascending=False)
+    _rank_by_mode(out, "score_p_asymptotic", "rank_score_p_asymptotic", ascending=True)
+    _rank_by_mode(out, "score_p_spa", "rank_score_p_spa", ascending=True)
+    _rank_by_mode(out, "score_p_empirical", "rank_score_p_empirical", ascending=True)
+    _rank_by_mode(out, "p_tail_extrapolated", "rank_tail_extrapolated", ascending=True)
     if "rank_empirical_then_abs_z" not in out.columns:
         rank_series = pd.Series(pd.NA, index=out.index, dtype="Int64")
         q_rank = _safe_numeric_series(out, "empirical_q")
@@ -2477,11 +2510,6 @@ def _standardize_v1_result_columns(
                 1, len(ordered) + 1
             )
         out["rank_empirical_then_abs_z"] = rank_series
-    provenance_fields = _calibration_result_provenance_fields(args, prep)
-    for key, value in provenance_fields.items():
-        out[key] = value
-    out["species_mask_id"] = out["species_mask_hash"]
-    return out
 
 
 def _build_calibrator_payload(

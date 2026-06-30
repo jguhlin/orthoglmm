@@ -580,13 +580,9 @@ def _ensure_unique_tree_labels(labels: list[str], message: str) -> None:
         raise SystemExit(message)
 
 
-def cmd_prep_tree(args: argparse.Namespace) -> None:
-    import dendropy
-
-    species_input = _read_species_list(Path(args.species_list))
-    if not species_input:
-        raise SystemExit("Species list is empty.")
-
+def _load_alias_map(
+    args: argparse.Namespace,
+) -> tuple[dict[str, str], tuple[str, str] | None]:
     alias_map: dict[str, str] = {}
     alias_cols_used: tuple[str, str] | None = None
     if args.alias_map:
@@ -597,23 +593,32 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
             left_candidates=("alias", "from", "old", "source", "input"),
             right_candidates=("canonical", "to", "new", "target", "output"),
         )
+    return alias_map, alias_cols_used
 
+
+def _canonical_species_list(
+    species_input: list[str], alias_map: dict[str, str], *, casefold: bool
+) -> list[str]:
     species_canonical = [
-        _apply_name_map(s, alias_map, casefold=args.alias_casefold)
-        for s in species_input
+        _apply_name_map(s, alias_map, casefold=casefold) for s in species_input
     ]
-    seen = set()
+    seen: set[str] = set()
     dupes: list[str] = []
-    for s in species_canonical:
-        if s in seen:
-            if s not in dupes:
-                dupes.append(s)
-        else:
-            seen.add(s)
+    for species in species_canonical:
+        if species in seen and species not in dupes:
+            dupes.append(species)
+        seen.add(species)
     if dupes:
         raise SystemExit(
             f"Species list contains duplicates after aliasing: {sorted(dupes)[:5]}"
         )
+    return species_canonical
+
+
+def _load_aliased_tree(
+    args: argparse.Namespace, alias_map: dict[str, str]
+) -> tuple[object, dict[str, str], list[str]]:
+    import dendropy
 
     tree = dendropy.Tree.get(
         path=str(args.tree), schema="newick", preserve_underscores=True
@@ -636,26 +641,26 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
         tree_labels,
         "Tree tips contain duplicates after aliasing; fix alias map or tree labels.",
     )
+    return tree, tree_tip_original, tree_labels
 
-    target_set = set(species_canonical)
-    tree_labels_before = set(tree_labels)
 
+def _prune_extra_tree_tips(tree, target_set: set[str], *, enabled: bool) -> list[str]:
     pruned_labels: list[str] = []
-    if args.prune_extras:
-        to_prune = []
-        for leaf in tree.leaf_node_iter():
-            label = leaf.taxon.label if leaf.taxon is not None else None
-            if label and label not in target_set:
-                pruned_labels.append(label)
-                if leaf.taxon is not None:
-                    to_prune.append(leaf.taxon)
-        if to_prune:
-            tree.prune_taxa(to_prune)
+    if not enabled:
+        return pruned_labels
+    to_prune = []
+    for leaf in tree.leaf_node_iter():
+        label = leaf.taxon.label if leaf.taxon is not None else None
+        if label and label not in target_set:
+            pruned_labels.append(label)
+            if leaf.taxon is not None:
+                to_prune.append(leaf.taxon)
+    if to_prune:
+        tree.prune_taxa(to_prune)
+    return pruned_labels
 
-    # Recompute labels after pruning
-    tree_labels = _tree_leaf_labels(tree)
-    tree_label_set = set(tree_labels)
 
+def _load_genus_options(args: argparse.Namespace) -> tuple[dict[str, str], list[str]]:
     genus_map: dict[str, str] = {}
     if args.genus_map:
         genus_map, _ = _load_genus_map(
@@ -667,78 +672,81 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
     genus_seps = [s for s in (args.genus_sep or "_").split(",") if s.strip()]
     if " " not in genus_seps:
         genus_seps.append(" ")
+    return genus_map, genus_seps
 
-    missing = [s for s in species_canonical if s not in tree_label_set]
+
+def _graft_missing_species(
+    tree,
+    missing: list[str],
+    *,
+    args: argparse.Namespace,
+    genus_map: dict[str, str],
+    genus_seps: list[str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    import dendropy
+
     grafted: dict[str, str] = {}
     dropped: dict[str, str] = {}
+    if not args.graft_missing or not missing:
+        return grafted, dropped
 
-    if args.graft_missing and missing:
-        genus_to_nodes: dict[str, list[dendropy.Node]] = {}
-        for leaf in tree.leaf_node_iter():
-            label = leaf.taxon.label if leaf.taxon is not None else None
-            if not label:
-                continue
-            genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
-            genus_to_nodes.setdefault(genus, []).append(leaf)
-        for genus, nodes in genus_to_nodes.items():
-            nodes.sort(key=lambda n: (n.taxon.label if n.taxon else ""))
+    genus_to_nodes: dict[str, list] = {}
+    for leaf in tree.leaf_node_iter():
+        label = leaf.taxon.label if leaf.taxon is not None else None
+        if not label:
+            continue
+        genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
+        genus_to_nodes.setdefault(genus, []).append(leaf)
+    for _genus, nodes in genus_to_nodes.items():
+        nodes.sort(key=lambda n: (n.taxon.label if n.taxon else ""))
 
-        donor_idx: dict[str, int] = {}
+    donor_idx: dict[str, int] = {}
+    for species in missing:
+        genus = _infer_genus(species, genus_map, genus_seps, args.genus_casefold)
+        donors = genus_to_nodes.get(genus) or []
+        if not donors:
+            dropped[species] = "no_genus_match"
+            continue
+        if args.donor_policy == "cycle":
+            idx = donor_idx.get(genus, 0)
+            donor = donors[idx % len(donors)]
+            donor_idx[genus] = idx + 1
+        else:
+            donor = donors[0]
+        parent = donor.parent_node
+        branch_len = args.graft_branch_length
+        if branch_len is None:
+            branch_len = donor.edge_length if donor.edge_length is not None else 1.0
+        taxon = tree.taxon_namespace.require_taxon(label=species)
+        new_node = dendropy.Node(taxon=taxon, edge_length=float(branch_len))
+        if parent is None:
+            new_root = dendropy.Node()
+            tree.seed_node = new_root
+            new_root.add_child(donor)
+            new_root.add_child(new_node)
+        else:
+            parent.add_child(new_node)
+        grafted[species] = donor.taxon.label if donor.taxon else ""
+    return grafted, dropped
 
-        for sp in missing:
-            genus = _infer_genus(sp, genus_map, genus_seps, args.genus_casefold)
-            donors = genus_to_nodes.get(genus) or []
-            if not donors:
-                dropped[sp] = "no_genus_match"
-                continue
-            if args.donor_policy == "cycle":
-                idx = donor_idx.get(genus, 0)
-                donor = donors[idx % len(donors)]
-                donor_idx[genus] = idx + 1
-            else:
-                donor = donors[0]
-            parent = donor.parent_node
-            branch_len = args.graft_branch_length
-            if branch_len is None:
-                branch_len = donor.edge_length if donor.edge_length is not None else 1.0
-            taxon = tree.taxon_namespace.require_taxon(label=sp)
-            new_node = dendropy.Node(taxon=taxon, edge_length=float(branch_len))
-            if parent is None:
-                new_root = dendropy.Node()
-                tree.seed_node = new_root
-                new_root.add_child(donor)
-                new_root.add_child(new_node)
-            else:
-                parent.add_child(new_node)
-            grafted[sp] = donor.taxon.label if donor.taxon else ""
 
-    # Final labels
-    final_labels = _tree_leaf_labels(tree)
-    final_set = set(final_labels)
-
-    if args.require_complete:
-        missing_after = [s for s in species_canonical if s not in final_set]
-        if missing_after:
-            raise SystemExit(f"Missing species after graft/prune: {missing_after[:5]}")
-
-    if args.species_order == "tree":
-        species_out = final_labels
-    else:
-        species_out = [s for s in species_canonical if s in final_set]
-
-    Path(args.out_species_list).write_text(
-        "\n".join(species_out) + "\n", encoding="utf-8"
-    )
-    tree.write(path=str(args.out_tree), schema="newick", suppress_rooting=True)
-
-    report_path = (
-        Path(args.report)
-        if args.report
-        else Path(args.out_tree).with_suffix(".report.csv")
-    )
+def _prep_tree_report_rows(
+    *,
+    species_input: list[str],
+    species_canonical: list[str],
+    tree_labels_before: set[str],
+    final_set: set[str],
+    grafted: dict[str, str],
+    dropped: dict[str, str],
+    pruned_labels: list[str],
+    tree_tip_original: dict[str, str],
+    genus_map: dict[str, str],
+    genus_seps: list[str],
+    genus_casefold: bool,
+) -> list[dict]:
     rows: list[dict] = []
     for orig, canon in zip(species_input, species_canonical):
-        genus = _infer_genus(canon, genus_map, genus_seps, args.genus_casefold)
+        genus = _infer_genus(canon, genus_map, genus_seps, genus_casefold)
         if canon in grafted:
             action = "grafted"
             donor = grafted[canon]
@@ -766,7 +774,7 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
         )
 
     for label in pruned_labels:
-        genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
+        genus = _infer_genus(label, genus_map, genus_seps, genus_casefold)
         rows.append(
             {
                 "record_type": "tree_tip",
@@ -779,26 +787,114 @@ def cmd_prep_tree(args: argparse.Namespace) -> None:
                 "donor": "",
             }
         )
+    return rows
 
-    if report_path.suffix.lower() == ".json":
-        payload = {
-            "species": [r for r in rows if r.get("record_type") == "species_list"],
-            "pruned_tips": [r for r in rows if r.get("record_type") == "tree_tip"],
-            "alias_map": {"path": args.alias_map, "cols": alias_cols_used},
-            "genus_map": {"path": args.genus_map, "cols": _parse_cols(args.genus_cols)},
-            "summary": {
-                "n_species_input": len(species_input),
-                "n_species_output": len(species_out),
-                "n_pruned": len(pruned_labels),
-                "n_grafted": len(grafted),
-                "n_dropped": len(
-                    [r for r in rows if r.get("action", "").startswith("dropped")]
-                ),
-            },
-        }
-        report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    else:
+
+def _write_prep_tree_report(
+    report_path: Path,
+    *,
+    rows: list[dict],
+    args: argparse.Namespace,
+    alias_cols_used: tuple[str, str] | None,
+    species_input: list[str],
+    species_out: list[str],
+    pruned_labels: list[str],
+    grafted: dict[str, str],
+) -> None:
+    if report_path.suffix.lower() != ".json":
         pd.DataFrame(rows).to_csv(report_path, index=False)
+        return
+
+    payload = {
+        "species": [r for r in rows if r.get("record_type") == "species_list"],
+        "pruned_tips": [r for r in rows if r.get("record_type") == "tree_tip"],
+        "alias_map": {"path": args.alias_map, "cols": alias_cols_used},
+        "genus_map": {"path": args.genus_map, "cols": _parse_cols(args.genus_cols)},
+        "summary": {
+            "n_species_input": len(species_input),
+            "n_species_output": len(species_out),
+            "n_pruned": len(pruned_labels),
+            "n_grafted": len(grafted),
+            "n_dropped": len(
+                [r for r in rows if r.get("action", "").startswith("dropped")]
+            ),
+        },
+    }
+    report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def cmd_prep_tree(args: argparse.Namespace) -> None:
+    species_input = _read_species_list(Path(args.species_list))
+    if not species_input:
+        raise SystemExit("Species list is empty.")
+
+    alias_map, alias_cols_used = _load_alias_map(args)
+    species_canonical = _canonical_species_list(
+        species_input, alias_map, casefold=args.alias_casefold
+    )
+    tree, tree_tip_original, tree_labels = _load_aliased_tree(args, alias_map)
+
+    target_set = set(species_canonical)
+    tree_labels_before = set(tree_labels)
+    pruned_labels = _prune_extra_tree_tips(tree, target_set, enabled=args.prune_extras)
+
+    # Recompute labels after pruning
+    tree_labels = _tree_leaf_labels(tree)
+    tree_label_set = set(tree_labels)
+
+    genus_map, genus_seps = _load_genus_options(args)
+    missing = [s for s in species_canonical if s not in tree_label_set]
+    grafted, dropped = _graft_missing_species(
+        tree, missing, args=args, genus_map=genus_map, genus_seps=genus_seps
+    )
+
+    # Final labels
+    final_labels = _tree_leaf_labels(tree)
+    final_set = set(final_labels)
+
+    if args.require_complete:
+        missing_after = [s for s in species_canonical if s not in final_set]
+        if missing_after:
+            raise SystemExit(f"Missing species after graft/prune: {missing_after[:5]}")
+
+    if args.species_order == "tree":
+        species_out = final_labels
+    else:
+        species_out = [s for s in species_canonical if s in final_set]
+
+    Path(args.out_species_list).write_text(
+        "\n".join(species_out) + "\n", encoding="utf-8"
+    )
+    tree.write(path=str(args.out_tree), schema="newick", suppress_rooting=True)
+
+    report_path = (
+        Path(args.report)
+        if args.report
+        else Path(args.out_tree).with_suffix(".report.csv")
+    )
+    rows = _prep_tree_report_rows(
+        species_input=species_input,
+        species_canonical=species_canonical,
+        tree_labels_before=tree_labels_before,
+        final_set=final_set,
+        grafted=grafted,
+        dropped=dropped,
+        pruned_labels=pruned_labels,
+        tree_tip_original=tree_tip_original,
+        genus_map=genus_map,
+        genus_seps=genus_seps,
+        genus_casefold=args.genus_casefold,
+    )
+    _write_prep_tree_report(
+        report_path,
+        rows=rows,
+        args=args,
+        alias_cols_used=alias_cols_used,
+        species_input=species_input,
+        species_out=species_out,
+        pruned_labels=pruned_labels,
+        grafted=grafted,
+    )
 
     print(f"Wrote tree: {args.out_tree}")
     print(f"Wrote species list: {args.out_species_list}")

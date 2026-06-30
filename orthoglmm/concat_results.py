@@ -378,7 +378,7 @@ def _iso_eval(
     return float(p[0])
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Concatenate orthoglmm JSON results into tidy CSVs",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -411,393 +411,417 @@ def main():
         default=None,
         help="Optional calibrator_zbeta.json to map main-test z to calibrated p (presence/copynumber)",
     )
-    args = p.parse_args()
+    return p
 
+
+def _summarize_records(recs: list) -> tuple[list[dict], list[dict]]:
+    main_rows: list[dict] = []
+    node_rows: list[dict] = []
+    is_det = isinstance(recs[0], list)
+    if is_det:
+        for rows in recs:
+            if isinstance(rows, list):
+                mr, nr = summarize_main_tests_deterministic(rows)
+                main_rows.extend(mr)
+                node_rows.extend(nr)
+        return main_rows, node_rows
+
+    for rec in recs:
+        main_rows.extend(summarize_main_tests(rec))
+        node_rows.extend(summarize_node_tests(rec))
+    return main_rows, node_rows
+
+
+def _canary_pvalue_map(recs: list) -> dict[str, dict[str, np.ndarray]]:
+    canary_map = {}
+    for rec in recs:
+        og = rec.get("orthogroup_id")
+        cn = rec.get("canary_null") or {}
+        if not og or not cn:
+            continue
+        pres = pd.to_numeric(
+            pd.Series(
+                [
+                    d.get("bayes_two_sided")
+                    for d in (cn.get("presence") or [])
+                    if isinstance(d, dict)
+                ]
+            ),
+            errors="coerce",
+        ).to_numpy(dtype=float)
+        copy = pd.to_numeric(
+            pd.Series(
+                [
+                    d.get("bayes_two_sided")
+                    for d in (cn.get("copynumber") or [])
+                    if isinstance(d, dict)
+                ]
+            ),
+            errors="coerce",
+        ).to_numpy(dtype=float)
+        canary_map[og] = {
+            "presence": pres[valid_p_mask(pres)],
+            "copynumber": copy[valid_p_mask(copy)],
+        }
+    return canary_map
+
+
+def _add_main_empirical_pvalues(main_df: pd.DataFrame, recs: list) -> None:
+    try:
+        canary_map = _canary_pvalue_map(recs)
+
+        def emp_p(row):
+            og = row.get("orthogroup_id")
+            key = row.get("test")
+            pobs = row.get("bayes_p")
+            if og not in canary_map or not bool(valid_p_mask([pobs])[0]):
+                return np.nan
+            if key == "gene_presence_enrichment":
+                perms = canary_map[og]["presence"]
+            elif key == "gene_copynumber_enrichment":
+                perms = canary_map[og]["copynumber"]
+            else:
+                return np.nan
+            if np.asarray(perms).size == 0:
+                return np.nan
+            return mid_p_lower(float(pobs), perms)
+
+        main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
+    except Exception as exc:
+        warnings.warn(
+            f"Could not compute canary empirical p-values: {exc}", RuntimeWarning
+        )
+
+
+def _iso_eval_main(z, xs: list[float], ys: list[float]) -> float:
+    try:
+        z = float(z)
+    except (TypeError, ValueError):
+        return math.nan
+    if not xs or not math.isfinite(z):
+        return math.nan
+    from orthoglmm.nulls import apply_isotonic_calibrator
+
+    p = apply_isotonic_calibrator(np.array([z]), {"z": np.array(xs), "p": np.array(ys)})
+    return float(p[0])
+
+
+def _apply_main_isotonic_calibrator(
+    main_df: pd.DataFrame, calibrator: str | None
+) -> None:
+    try:
+        if not calibrator or not os.path.exists(calibrator):
+            return
+        with open(calibrator, "r") as fh:
+            cal = json.load(fh)
+        pres = cal.get("presence") or {}
+        copy = cal.get("copynumber") or {}
+        px = list(map(float, pres.get("z", []) or []))
+        py = list(map(float, pres.get("p", []) or []))
+        cx = list(map(float, copy.get("z", []) or []))
+        cy = list(map(float, copy.get("p", []) or []))
+
+        if "p_calibrated_iso" not in main_df.columns:
+            main_df["p_calibrated_iso"] = math.nan
+        zcol = (
+            "z_beta"
+            if "z_beta" in main_df.columns
+            else ("z" if "z" in main_df.columns else None)
+        )
+        if zcol is not None:
+            for test_name, xs, ys in [
+                ("gene_presence_enrichment", px, py),
+                ("gene_copynumber_enrichment", cx, cy),
+            ]:
+                mask = main_df["test"] == test_name
+                zvals = main_df.loc[mask, zcol].abs().astype(float)
+                filled = [_iso_eval_main(z, xs, ys) for z in zvals]
+                cur = main_df.loc[mask, "p_calibrated_iso"]
+                main_df.loc[mask, "p_calibrated_iso"] = [
+                    c if (isinstance(c, float) and math.isfinite(c)) else f
+                    for c, f in zip(cur, filled)
+                ]
+        if "p_calibrated_iso" in main_df.columns:
+            for _test_name, sub in main_df.groupby("test"):
+                idx = sub.index
+                pvals = pd.to_numeric(sub["p_calibrated_iso"], errors="coerce").values
+                if not np.all(np.isnan(pvals)):
+                    main_df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
+    except Exception as exc:
+        warnings.warn(
+            f"Could not apply main-test isotonic calibration: {exc}", RuntimeWarning
+        )
+
+
+def _add_main_gate_and_priority(main_df: pd.DataFrame) -> None:
+    try:
+        bayes_ok = main_df.get("bayes_p").astype(float) < 0.05
+    except (AttributeError, TypeError, ValueError):
+        bayes_ok = pd.Series(False, index=main_df.index)
+    try:
+        emp_ok = main_df.get("p_empirical").astype(float) < 0.1
+    except (AttributeError, TypeError, ValueError):
+        emp_ok = pd.Series(False, index=main_df.index)
+    main_df["call_gate_strict"] = bayes_ok & emp_ok
+
+    try:
+        neglog_emp = -np.log10(
+            np.clip(
+                main_df.get(
+                    "p_empirical", pd.Series(np.nan, index=main_df.index)
+                ).astype(float),
+                1e-300,
+                1,
+            )
+        )
+        neglog_bayes = -np.log10(
+            np.clip(
+                main_df.get("bayes_p", pd.Series(np.nan, index=main_df.index)).astype(
+                    float
+                ),
+                1e-300,
+                1,
+            )
+        )
+        neglog = neglog_emp.where(neglog_emp.notna(), neglog_bayes)
+        abf = main_df.get(
+            "abf_log10", pd.Series(np.zeros(len(main_df)), index=main_df.index)
+        )
+        eff_abs = np.abs(main_df["effect"].astype(float))
+        main_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
+    except Exception as exc:
+        warnings.warn(
+            f"Could not compute main-test priority scores: {exc}", RuntimeWarning
+        )
+
+
+def _process_main_df(
+    main_rows: list[dict], recs: list, *, args: argparse.Namespace
+) -> pd.DataFrame:
+    main_df = pd.DataFrame(main_rows)
+    if main_df.empty:
+        print("No main tests found.")
+        return main_df
+    _add_main_empirical_pvalues(main_df, recs)
+    main_df = add_inference_stats(main_df)
+    _apply_main_isotonic_calibrator(main_df, args.calibrator)
+    _add_main_gate_and_priority(main_df)
+    main_df.to_csv(args.summary_csv, index=False)
+    return main_df
+
+
+def _add_node_bayes_and_abf(nodes_df: pd.DataFrame) -> None:
+    if "clade_bayes_p" in nodes_df.columns:
+        p = pd.to_numeric(nodes_df["clade_bayes_p"], errors="coerce").to_numpy(
+            dtype=float
+        )
+        nodes_df["fdr_bh"] = bh_fdr(p)
+        nodes_df["q_storey"] = storey_qvalues(p)
+
+    try:
+        se_node = (nodes_df["clade_ci_high"] - nodes_df["clade_ci_low"]) / (2 * 1.96)
+        z_node = nodes_df["clade_effect"] / se_node.replace(0, np.nan)
+        nodes_df["z_wald"] = z_node
+        W = 2.0**2
+        V = se_node**2
+        r = V / (V + W)
+        nodes_df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (
+            np.log(np.e) / np.log(10)
+        ) * (z_node**2 * (1 - r))
+    except Exception as exc:
+        warnings.warn(f"Could not compute node ABF diagnostics: {exc}", RuntimeWarning)
+
+
+def _node_iso_row_p(row, mapping: tuple[list[float], list[float]] | None) -> float:
+    z = row.get("clade_z_beta")
+    if z is None or not np.isfinite(z):
+        try:
+            z = abs(float(row.get("clade_effect"))) / max(
+                float(
+                    (row.get("clade_ci_high") - row.get("clade_ci_low")) / (2 * 1.96)
+                ),
+                1e-8,
+            )
+        except (TypeError, ValueError, ZeroDivisionError):
+            z = None
+    if z is None or not np.isfinite(z):
+        return np.nan
+    val = _iso_eval(float(z), mapping)
+    return val if val is not None else np.nan
+
+
+def _apply_node_isotonic_calibrator(
+    nodes_df: pd.DataFrame, node_calibrator: str | None
+) -> None:
+    try:
+        if not node_calibrator or not os.path.exists(node_calibrator):
+            return
+        with open(node_calibrator, "r") as fh:
+            cal = json.load(fh)
+        node_map = cal.get("node") or {}
+        xs = list(map(float, node_map.get("z", []) or []))
+        ys = list(map(float, node_map.get("p", []) or []))
+        mapping = (xs, ys) if xs and ys and len(xs) == len(ys) else None
+        if mapping is None:
+            return
+        nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(
+            lambda row: _node_iso_row_p(row, mapping), axis=1
+        )
+        p_emp = pd.to_numeric(
+            nodes_df["clade_p_calibrated_iso"], errors="coerce"
+        ).to_numpy(dtype=float)
+        nodes_df["iso_fdr_bh"] = bh_fdr(p_emp)
+    except Exception as exc:
+        warnings.warn(
+            f"Could not apply node isotonic calibration: {exc}", RuntimeWarning
+        )
+
+
+def _pooled_node_null_pvalues(recs: list) -> np.ndarray:
+    pooled_null: list[float] = []
+    for rec in recs:
+        nc = rec.get("node_canary_null") or {}
+        for value in nc.get("pvals") or []:
+            try:
+                pooled_null.append(float(value))
+            except (TypeError, ValueError):
+                continue
+    pooled_null_arr = pd.to_numeric(pd.Series(pooled_null), errors="coerce").to_numpy(
+        dtype=float
+    )
+    return pooled_null_arr[valid_p_mask(pooled_null_arr)]
+
+
+def _add_node_empirical_outputs(nodes_df: pd.DataFrame, recs: list) -> None:
+    try:
+        pooled_null = _pooled_node_null_pvalues(recs)
+        if len(pooled_null) == 0 or "clade_bayes_p" not in nodes_df.columns:
+            return
+        pobs = pd.to_numeric(nodes_df["clade_bayes_p"], errors="coerce").to_numpy(
+            dtype=float
+        )
+        emp = mid_p_lower_array(pobs, pooled_null)
+        emp[~valid_p_mask(pobs)] = np.nan
+        nodes_df["clade_p_empirical"] = emp
+        p_emp = pd.to_numeric(nodes_df["clade_p_empirical"], errors="coerce").to_numpy(
+            dtype=float
+        )
+        nodes_df["emp_fdr_bh"] = bh_fdr(p_emp)
+        nodes_df["emp_q_storey"] = storey_qvalues(p_emp)
+        neglog_emp = -np.log10(
+            np.clip(nodes_df["clade_p_empirical"].astype(float), 1e-300, 1)
+        )
+        neglog_bayes = -np.log10(
+            np.clip(nodes_df["clade_bayes_p"].astype(float), 1e-300, 1)
+        )
+        neglog = np.where(np.isfinite(neglog_emp), neglog_emp, neglog_bayes)
+        abf = nodes_df.get("abf_log10", pd.Series(np.zeros(len(nodes_df))))
+        eff_abs = np.abs(nodes_df["clade_effect"].astype(float))
+        nodes_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
+    except Exception as exc:
+        warnings.warn(
+            f"Could not compute empirical node p-values: {exc}", RuntimeWarning
+        )
+
+
+def _process_nodes_df(
+    node_rows: list[dict], recs: list, *, args: argparse.Namespace
+) -> pd.DataFrame:
+    if not node_rows:
+        return pd.DataFrame()
+    nodes_df = pd.DataFrame(node_rows)
+    try:
+        _add_node_bayes_and_abf(nodes_df)
+        _apply_node_isotonic_calibrator(nodes_df, args.node_calibrator)
+        _add_node_empirical_outputs(nodes_df, recs)
+    except Exception as exc:
+        warnings.warn(
+            f"Could not compute node statistical outputs: {exc}", RuntimeWarning
+        )
+    nodes_df.to_csv(args.nodes_csv, index=False)
+    return nodes_df
+
+
+def _append_node_lambda(
+    lambda_df: pd.DataFrame, nodes_df: pd.DataFrame, metrics_csv: str
+) -> None:
+    try:
+        z = None
+        if "z_wald" in nodes_df.columns:
+            z = _finite_numeric_array(nodes_df["z_wald"])
+        if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
+            z = _finite_numeric_array(nodes_df["clade_z_beta"])
+        if z is not None and z.size > 0:
+            extra = pd.DataFrame(
+                [
+                    {
+                        "test": "node_tests",
+                        "lambda_gc": lambda_gc_from_z(z),
+                        "n": int(len(z)),
+                    }
+                ]
+            )
+            pd.concat([lambda_df, extra], ignore_index=True).to_csv(
+                metrics_csv, index=False
+            )
+    except Exception as exc:
+        warnings.warn(f"Could not append node lambda metric: {exc}", RuntimeWarning)
+
+
+def _write_overdispersion_summary(main_df: pd.DataFrame) -> None:
+    try:
+        if "overdisp_alpha_mean" not in main_df.columns:
+            nb_df = pd.DataFrame()
+        else:
+            nb_df = main_df[
+                (main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()
+            ]
+        if nb_df.empty:
+            return
+        rows = []
+        for test, sub in nb_df.groupby("test"):
+            vals = sub["overdisp_alpha_mean"].astype(float)
+            rows.append(
+                {
+                    "test": test,
+                    "mean_overdisp_alpha": float(vals.mean()),
+                    "median_overdisp_alpha": float(vals.median()),
+                    "n": int(vals.shape[0]),
+                }
+            )
+        pd.DataFrame(rows).to_csv("summary_overdisp.csv", index=False)
+    except Exception as exc:
+        warnings.warn(f"Could not write overdispersion summary: {exc}", RuntimeWarning)
+
+
+def _write_metrics(
+    main_df: pd.DataFrame, nodes_df: pd.DataFrame, metrics_csv: str
+) -> None:
+    if main_df.empty:
+        return
+    lambda_df = lambda_gc(main_df)
+    lambda_df.to_csv(metrics_csv, index=False)
+    if not nodes_df.empty:
+        _append_node_lambda(lambda_df, nodes_df, metrics_csv)
+    _write_overdispersion_summary(main_df)
+
+
+def main():
+    args = build_parser().parse_args()
     files = [Path(x) for x in glob.glob(args.results_glob)]
     if not files:
         print("No result files found for glob:", args.results_glob)
         return
 
     recs = [load_json(f) for f in files]
-
-    # Detect deterministic vs SVI JSON schema.
-    # - SVI: each rec is a dict with keys like "gene_presence_enrichment".
-    # - Deterministic: each rec is a list[dict] with "model" field.
-    is_det = isinstance(recs[0], list)
-
-    main_rows: list[dict] = []
-    node_rows: list[dict] = []
-    if is_det:
-        # Deterministic ridge/GC schema
-        for rows in recs:
-            if isinstance(rows, list):
-                mr, nr = summarize_main_tests_deterministic(rows)
-                main_rows.extend(mr)
-                node_rows.extend(nr)
-    else:
-        # Legacy SVI schema
-        for r in recs:
-            main_rows.extend(summarize_main_tests(r))
-            node_rows.extend(summarize_node_tests(r))
-
-    main_df = pd.DataFrame(main_rows)
-    if not main_df.empty:
-        # Add empirical p-values from per-OG canary permutations when available
-        try:
-            canary_map = {}
-            for r in recs:
-                og = r.get("orthogroup_id")
-                cn = r.get("canary_null") or {}
-                if not og or not cn:
-                    continue
-                # Build lists of two-sided p from permutations for presence/copy
-                pres = pd.to_numeric(
-                    pd.Series(
-                        [
-                            d.get("bayes_two_sided")
-                            for d in (cn.get("presence") or [])
-                            if isinstance(d, dict)
-                        ]
-                    ),
-                    errors="coerce",
-                ).to_numpy(dtype=float)
-                copy = pd.to_numeric(
-                    pd.Series(
-                        [
-                            d.get("bayes_two_sided")
-                            for d in (cn.get("copynumber") or [])
-                            if isinstance(d, dict)
-                        ]
-                    ),
-                    errors="coerce",
-                ).to_numpy(dtype=float)
-                canary_map[og] = {
-                    "presence": pres[valid_p_mask(pres)],
-                    "copynumber": copy[valid_p_mask(copy)],
-                }
-
-            def emp_p(row):
-                og = row.get("orthogroup_id")
-                key = row.get("test")
-                pobs = row.get("bayes_p")
-                if og not in canary_map or not bool(valid_p_mask([pobs])[0]):
-                    return np.nan
-                if key == "gene_presence_enrichment":
-                    perms = canary_map[og]["presence"]
-                elif key == "gene_copynumber_enrichment":
-                    perms = canary_map[og]["copynumber"]
-                else:
-                    return np.nan
-                if np.asarray(perms).size == 0:
-                    return np.nan
-                return mid_p_lower(float(pobs), perms)
-
-            main_df["p_empirical"] = main_df.apply(emp_p, axis=1)
-        except Exception as exc:
-            warnings.warn(
-                f"Could not compute canary empirical p-values: {exc}", RuntimeWarning
-            )
-
-        main_df = add_inference_stats(main_df)
-
-        # Apply isotonic calibrator to main tests if provided (presence/copynumber)
-        try:
-            if args.calibrator and os.path.exists(args.calibrator):
-                with open(args.calibrator, "r") as fh:
-                    cal = json.load(fh)
-                pres = cal.get("presence") or {}
-                copy = cal.get("copynumber") or {}
-                px = list(map(float, pres.get("z", []) or []))
-                py = list(map(float, pres.get("p", []) or []))
-                cx = list(map(float, copy.get("z", []) or []))
-                cy = list(map(float, copy.get("p", []) or []))
-
-                def _iso_eval_inner(z, xs, ys):
-                    try:
-                        z = float(z)
-                    except (TypeError, ValueError):
-                        return math.nan
-                    if not xs or not math.isfinite(z):
-                        return math.nan
-                    from orthoglmm.nulls import apply_isotonic_calibrator
-
-                    p = apply_isotonic_calibrator(
-                        np.array([z]), {"z": np.array(xs), "p": np.array(ys)}
-                    )
-                    return float(p[0])
-
-                # If p_calibrated_iso missing or has NaN, fill from mapping
-                if "p_calibrated_iso" not in main_df.columns:
-                    main_df["p_calibrated_iso"] = math.nan
-                # Prefer z_beta if present, else use |z| from Wald
-                zcol = (
-                    "z_beta"
-                    if "z_beta" in main_df.columns
-                    else ("z" if "z" in main_df.columns else None)
-                )
-                if zcol is not None:
-                    for test_name, xs, ys in [
-                        ("gene_presence_enrichment", px, py),
-                        ("gene_copynumber_enrichment", cx, cy),
-                    ]:
-                        mask = main_df["test"] == test_name
-                        zvals = main_df.loc[mask, zcol].abs().astype(float)
-                        filled = [_iso_eval_inner(z, xs, ys) for z in zvals]
-                        # only overwrite where missing
-                        cur = main_df.loc[mask, "p_calibrated_iso"]
-                        main_df.loc[mask, "p_calibrated_iso"] = [
-                            c if (isinstance(c, float) and math.isfinite(c)) else f
-                            for c, f in zip(cur, filled)
-                        ]
-                # FDR on calibrated p per test
-                if "p_calibrated_iso" in main_df.columns:
-                    for test_name, sub in main_df.groupby("test"):
-                        idx = sub.index
-                        pvals = pd.to_numeric(
-                            sub["p_calibrated_iso"], errors="coerce"
-                        ).values
-                        if np.all(np.isnan(pvals)):
-                            continue
-                        main_df.loc[idx, "iso_fdr_bh"] = bh_fdr(pvals)
-        except Exception as exc:
-            warnings.warn(
-                f"Could not apply main-test isotonic calibration: {exc}", RuntimeWarning
-            )
-        # Gate calling: require Bayesian two-sided < 0.05 and empirical perm p < 0.1
-        try:
-            bayes_ok = main_df.get("bayes_p").astype(float) < 0.05
-        except (AttributeError, TypeError, ValueError):
-            bayes_ok = pd.Series(False, index=main_df.index)
-        try:
-            emp_ok = main_df.get("p_empirical").astype(float) < 0.1
-        except (AttributeError, TypeError, ValueError):
-            emp_ok = pd.Series(False, index=main_df.index)
-        main_df["call_gate_strict"] = bayes_ok & emp_ok
-        # Main-test priority score: neglog10(p_empirical or bayes_p) + 0.5*abf + 0.1*|effect|
-        try:
-            neglog_emp = -np.log10(
-                np.clip(
-                    main_df.get(
-                        "p_empirical", pd.Series(np.nan, index=main_df.index)
-                    ).astype(float),
-                    1e-300,
-                    1,
-                )
-            )
-            neglog_bayes = -np.log10(
-                np.clip(
-                    main_df.get(
-                        "bayes_p", pd.Series(np.nan, index=main_df.index)
-                    ).astype(float),
-                    1e-300,
-                    1,
-                )
-            )
-            neglog = neglog_emp.where(neglog_emp.notna(), neglog_bayes)
-            abf = main_df.get(
-                "abf_log10", pd.Series(np.zeros(len(main_df)), index=main_df.index)
-            )
-            eff_abs = np.abs(main_df["effect"].astype(float))
-            main_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
-        except Exception as exc:
-            warnings.warn(
-                f"Could not compute main-test priority scores: {exc}", RuntimeWarning
-            )
-        main_df.to_csv(args.summary_csv, index=False)
-    else:
-        print("No main tests found.")
-
-    if node_rows:
-        nodes_df = pd.DataFrame(node_rows)
-        # Add BH and Storey FDR on clade_bayes_p across all node tests
-        try:
-            if "clade_bayes_p" in nodes_df.columns:
-                p = pd.to_numeric(nodes_df["clade_bayes_p"], errors="coerce").to_numpy(
-                    dtype=float
-                )
-                nodes_df["fdr_bh"] = bh_fdr(p)
-                nodes_df["q_storey"] = storey_qvalues(p)
-
-            # Approximate SE/z for nodes from CIs (fallback when clade_z_beta missing); ABF via Wakefield formula
-            try:
-                se_node = (nodes_df["clade_ci_high"] - nodes_df["clade_ci_low"]) / (
-                    2 * 1.96
-                )
-                z_node = nodes_df["clade_effect"] / se_node.replace(0, np.nan)
-                nodes_df["z_wald"] = z_node
-                # Wakefield ABF with prior sd = 2.0 (matches pipeline prior on slopes)
-                W = 2.0**2
-                V = se_node**2
-                r = V / (V + W)
-                # log10 ABF = 0.5*log10(r) + 0.5*log10(e) * (z^2 * (1-r))
-                nodes_df["abf_log10"] = 0.5 * np.log10(r) + 0.5 * (
-                    np.log(np.e) / np.log(10)
-                ) * (z_node**2 * (1 - r))
-            except Exception as exc:
-                warnings.warn(
-                    f"Could not compute node ABF diagnostics: {exc}", RuntimeWarning
-                )
-
-            # Apply isotonic node calibrator if provided
-            try:
-                if args.node_calibrator and os.path.exists(args.node_calibrator):
-                    with open(args.node_calibrator, "r") as fh:
-                        cal = json.load(fh)
-                    node_map = cal.get("node") or {}
-                    xs = list(map(float, node_map.get("z", []) or []))
-                    ys = list(map(float, node_map.get("p", []) or []))
-                    mapping = (xs, ys) if xs and ys and len(xs) == len(ys) else None
-
-                    # Prefer pipeline-provided clade_z_beta; fallback to |effect|/SE
-                    def _row_p(row):
-                        z = row.get("clade_z_beta")
-                        if z is None or not np.isfinite(z):
-                            try:
-                                z = abs(float(row.get("clade_effect"))) / max(
-                                    float(
-                                        (
-                                            row.get("clade_ci_high")
-                                            - row.get("clade_ci_low")
-                                        )
-                                        / (2 * 1.96)
-                                    ),
-                                    1e-8,
-                                )
-                            except (TypeError, ValueError, ZeroDivisionError):
-                                z = None
-                        if z is None or not np.isfinite(z):
-                            return np.nan
-                        val = _iso_eval(float(z), mapping)
-                        return val if val is not None else np.nan
-
-                    if mapping is not None:
-                        nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(
-                            _row_p, axis=1
-                        )
-                        # FDR on calibrated p
-                        p_emp = pd.to_numeric(
-                            nodes_df["clade_p_calibrated_iso"], errors="coerce"
-                        ).to_numpy(dtype=float)
-                        nodes_df["iso_fdr_bh"] = bh_fdr(p_emp)
-            except Exception as exc:
-                warnings.warn(
-                    f"Could not apply node isotonic calibration: {exc}", RuntimeWarning
-                )
-
-            # Empirical node p-values using pooled node_canary_null pvals
-            try:
-                pooled_null: list[float] = []
-                for r in recs:
-                    nc = r.get("node_canary_null") or {}
-                    pv = nc.get("pvals") or []
-                    for v in pv:
-                        try:
-                            pooled_null.append(float(v))
-                        except (TypeError, ValueError):
-                            continue
-                if pooled_null:
-                    pooled_null_arr = pd.to_numeric(
-                        pd.Series(pooled_null), errors="coerce"
-                    ).to_numpy(dtype=float)
-                    pooled_null = pooled_null_arr[valid_p_mask(pooled_null_arr)]
-                    if len(pooled_null) > 0 and "clade_bayes_p" in nodes_df.columns:
-                        pobs = pd.to_numeric(
-                            nodes_df["clade_bayes_p"], errors="coerce"
-                        ).to_numpy(dtype=float)
-                        emp = mid_p_lower_array(pobs, pooled_null)
-                        emp[~valid_p_mask(pobs)] = np.nan
-                        nodes_df["clade_p_empirical"] = emp
-                        # BH and Storey on empirical p
-                        p_emp = pd.to_numeric(
-                            nodes_df["clade_p_empirical"], errors="coerce"
-                        ).to_numpy(dtype=float)
-                        nodes_df["emp_fdr_bh"] = bh_fdr(p_emp)
-                        nodes_df["emp_q_storey"] = storey_qvalues(p_emp)
-                        # Priority score for nodes: neglog10(p_empirical or bayes), + 0.5*abf, + 0.1*|effect|
-                        neglog_emp = -np.log10(
-                            np.clip(
-                                nodes_df["clade_p_empirical"].astype(float), 1e-300, 1
-                            )
-                        )
-                        neglog_bayes = -np.log10(
-                            np.clip(nodes_df["clade_bayes_p"].astype(float), 1e-300, 1)
-                        )
-                        neglog = np.where(
-                            np.isfinite(neglog_emp), neglog_emp, neglog_bayes
-                        )
-                        abf = nodes_df.get(
-                            "abf_log10", pd.Series(np.zeros(len(nodes_df)))
-                        )
-                        eff_abs = np.abs(nodes_df["clade_effect"].astype(float))
-                        nodes_df["priority"] = neglog + 0.5 * abf + 0.1 * eff_abs
-            except Exception as exc:
-                warnings.warn(
-                    f"Could not compute empirical node p-values: {exc}", RuntimeWarning
-                )
-        except Exception as exc:
-            warnings.warn(
-                f"Could not compute node statistical outputs: {exc}", RuntimeWarning
-            )
-        nodes_df.to_csv(args.nodes_csv, index=False)
-
-    if not main_df.empty:
-        lambda_df = lambda_gc(main_df)
-        lambda_df.to_csv(args.metrics_csv, index=False)
-        # Also compute a nodes lambda if available
-        try:
-            if node_rows:
-                # Use z_wald if available, else approximate from clade_z_beta
-                z = None
-                if "z_wald" in nodes_df.columns:
-                    z = _finite_numeric_array(nodes_df["z_wald"])
-                if (z is None or z.size == 0) and "clade_z_beta" in nodes_df.columns:
-                    z = _finite_numeric_array(nodes_df["clade_z_beta"])
-                if z is not None and z.size > 0:
-                    lam_nodes = lambda_gc_from_z(z)
-                    extra = pd.DataFrame(
-                        [
-                            {
-                                "test": "node_tests",
-                                "lambda_gc": lam_nodes,
-                                "n": int(len(z)),
-                            }
-                        ]
-                    )
-                    pd.concat([lambda_df, extra], ignore_index=True).to_csv(
-                        args.metrics_csv, index=False
-                    )
-        except Exception as exc:
-            warnings.warn(f"Could not append node lambda metric: {exc}", RuntimeWarning)
-
-        # Overdispersion summary (NB fits only) by test
-        try:
-            if "overdisp_alpha_mean" not in main_df.columns:
-                nb_df = pd.DataFrame()
-            else:
-                nb_df = main_df[
-                    (main_df["family"] == "nb") & main_df["overdisp_alpha_mean"].notna()
-                ]
-            if not nb_df.empty:
-                rows = []
-                for test, sub in nb_df.groupby("test"):
-                    vals = sub["overdisp_alpha_mean"].astype(float)
-                    rows.append(
-                        {
-                            "test": test,
-                            "mean_overdisp_alpha": float(vals.mean()),
-                            "median_overdisp_alpha": float(vals.median()),
-                            "n": int(vals.shape[0]),
-                        }
-                    )
-                pd.DataFrame(rows).to_csv("summary_overdisp.csv", index=False)
-        except Exception as exc:
-            warnings.warn(
-                f"Could not write overdispersion summary: {exc}", RuntimeWarning
-            )
+    main_rows, node_rows = _summarize_records(recs)
+    main_df = _process_main_df(main_rows, recs, args=args)
+    nodes_df = _process_nodes_df(node_rows, recs, args=args)
+    _write_metrics(main_df, nodes_df, args.metrics_csv)
 
     print("Wrote:")
     print("  ", args.summary_csv)
-    if node_rows:
+    if not nodes_df.empty:
         print("  ", args.nodes_csv)
     if not main_df.empty:
         print("  ", args.metrics_csv)
