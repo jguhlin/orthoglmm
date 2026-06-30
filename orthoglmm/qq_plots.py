@@ -129,56 +129,78 @@ def _summary_mode_groups(test_map: dict[str, str]) -> list[tuple[str, list[str]]
     return [(label, sorted(grouped[label])) for label in labels]
 
 
+def _first_existing_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
+    for column in candidates:
+        if column in df.columns:
+            return column
+    return None
+
+
+def _plot_pvalue_column(
+    df: pd.DataFrame,
+    *,
+    columns: list[str],
+    title: str,
+    outfile: Path,
+    require_non_null: bool = True,
+) -> None:
+    column = _first_existing_column(df, columns)
+    if column is None:
+        return
+    if require_non_null and not df[column].notna().any():
+        return
+    p = df[column].astype(float).values
+    x, y = _qq_data(p)
+    _save_plot(x, y, title + _qc_suffix_from_p(p), outfile)
+
+
 def _plot_summary_qq(df: pd.DataFrame, outdir: Path) -> None:
     test_col, test_map = _summary_test_mapping(df)
     for label, test_key in _summary_mode_groups(test_map):
         sub = df[df[test_col].isin(test_key)].copy()
-        # Bayesian p
-        if "bayes_p" in sub.columns and sub["bayes_p"].notna().any():
-            p = sub["bayes_p"].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (Bayesian two-sided)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_bayes.png")
-        # Empirical p
-        p_emp_cols = [c for c in ["p_empirical", "p_val_empirical"] if c in sub.columns]
-        if p_emp_cols:
-            p = sub[p_emp_cols[0]].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (empirical perm)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_emp.png")
-        # Calibrated isotonic p (if provided by pipeline/concat)
-        p_iso_cols = [
-            c for c in ["p_calibrated_iso", "p_val_calibrated"] if c in sub.columns
-        ]
-        if p_iso_cols and sub[p_iso_cols[0]].notna().any():
-            p = sub[p_iso_cols[0]].astype(float).values
-            x, y = _qq_data(p)
-            ttl = f"QQ – {label} (calibrated iso)" + _qc_suffix_from_p(p)
-            _save_plot(x, y, ttl, outdir / f"qq_{label}_iso.png")
+        _plot_pvalue_column(
+            sub,
+            columns=["bayes_p"],
+            title=f"QQ – {label} (Bayesian two-sided)",
+            outfile=outdir / f"qq_{label}_bayes.png",
+        )
+        _plot_pvalue_column(
+            sub,
+            columns=["p_empirical", "p_val_empirical"],
+            title=f"QQ – {label} (empirical perm)",
+            outfile=outdir / f"qq_{label}_emp.png",
+            require_non_null=False,
+        )
+        _plot_pvalue_column(
+            sub,
+            columns=["p_calibrated_iso", "p_val_calibrated"],
+            title=f"QQ – {label} (calibrated iso)",
+            outfile=outdir / f"qq_{label}_iso.png",
+        )
 
 
 def _plot_node_qq(nodes_csv: str | None, outdir: Path) -> None:
     if not nodes_csv or not os.path.exists(nodes_csv):
         return
     nd = pd.read_csv(nodes_csv)
-    if "clade_bayes_p" in nd.columns and nd["clade_bayes_p"].notna().any():
-        p = nd["clade_bayes_p"].astype(float).values
-        x, y = _qq_data(p)
-        ttl = "QQ – nodes (Bayesian two-sided)" + _qc_suffix_from_p(p)
-        _save_plot(x, y, ttl, outdir / "qq_nodes_bayes.png")
-    if "clade_p_empirical" in nd.columns and nd["clade_p_empirical"].notna().any():
-        p = nd["clade_p_empirical"].astype(float).values
-        x, y = _qq_data(p)
-        ttl = "QQ – nodes (empirical perm)" + _qc_suffix_from_p(p)
-        _save_plot(x, y, ttl, outdir / "qq_nodes_emp.png")
-    if (
-        "clade_p_calibrated_iso" in nd.columns
-        and nd["clade_p_calibrated_iso"].notna().any()
-    ):
-        p = nd["clade_p_calibrated_iso"].astype(float).values
-        x, y = _qq_data(p)
-        ttl = "QQ – nodes (calibrated iso)" + _qc_suffix_from_p(p)
-        _save_plot(x, y, ttl, outdir / "qq_nodes_iso.png")
+    _plot_pvalue_column(
+        nd,
+        columns=["clade_bayes_p"],
+        title="QQ – nodes (Bayesian two-sided)",
+        outfile=outdir / "qq_nodes_bayes.png",
+    )
+    _plot_pvalue_column(
+        nd,
+        columns=["clade_p_empirical"],
+        title="QQ – nodes (empirical perm)",
+        outfile=outdir / "qq_nodes_emp.png",
+    )
+    _plot_pvalue_column(
+        nd,
+        columns=["clade_p_calibrated_iso"],
+        title="QQ – nodes (calibrated iso)",
+        outfile=outdir / "qq_nodes_iso.png",
+    )
 
 
 def _load_null_z_scores(null_dir: str | Path) -> list[float]:
