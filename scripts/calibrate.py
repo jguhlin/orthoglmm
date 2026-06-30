@@ -86,6 +86,14 @@ from orthoglmm.calibrate_results import (
     safe_numeric_series as _safe_numeric_series,
     standardize_v1_result_columns as _standardize_v1_result_columns,
 )
+from orthoglmm.calibrate_solver_tasks import (
+    collect_solver_null_pools as _package_collect_solver_null_pools,
+    iter_solver_null_tasks as _package_iter_solver_null_tasks,
+    selected_solver_og_count_for_mode as _selected_solver_og_count_for_mode,
+    solver_null_pool_container as _solver_null_pool_container,
+    solver_null_task_count as _package_solver_null_task_count,
+    solver_null_tasks as _package_solver_null_tasks,
+)
 from orthoglmm.calibrate_state import (
     clade_blocks_payload as _clade_blocks_payload,
     load_solver_null_pool_plan as _load_solver_null_pool_plan,
@@ -1766,116 +1774,26 @@ def _solve_z_for_fit(
 
 
 def _iter_solver_null_tasks(state: dict):
-    predictor_map = state["predictor_map"]
-    null_phenotypes = state["null_phenotypes"]
-    if null_phenotypes is None:
-        raise ValueError("Null phenotypes were not generated")
-    null_response_permutation_indices = state.get("null_response_permutation_indices")
-    if state["resolved_binning"] == "global":
-        for og_id in state["selected_ogs"]:
-            predictor = predictor_map.get(og_id)
-            if predictor is None:
-                continue
-            responses = _mode_responses_for_predictor(
-                og_id, predictor, state.get("args")
-            )
-            for perm_index, null_pheno in enumerate(null_phenotypes):
-                perm_idx = (
-                    None
-                    if null_response_permutation_indices is None
-                    else null_response_permutation_indices[perm_index]
-                )
-                for mode_name, (response, family) in responses.items():
-                    task = {
-                        "mode": mode_name,
-                        "bin_id": "global",
-                        "og_id": og_id,
-                        "perm_index": perm_index,
-                        "response": (
-                            response if perm_idx is None else response[perm_idx]
-                        ),
-                        "family": family,
-                        "null_pheno": null_pheno,
-                    }
-                    if _task_allowed_by_pool_plan(state, task):
-                        yield task
-        return
-
-    for mode_name, by_bin in state["selected_by_mode"].items():
-        for bin_id, og_ids in by_bin.items():
-            for og_id in og_ids:
-                predictor = predictor_map.get(og_id)
-                if predictor is None:
-                    continue
-                responses = _mode_responses_for_predictor(
-                    og_id, predictor, state.get("args")
-                )
-                if mode_name not in responses:
-                    continue
-                for perm_index, null_pheno in enumerate(null_phenotypes):
-                    perm_idx = (
-                        None
-                        if null_response_permutation_indices is None
-                        else null_response_permutation_indices[perm_index]
-                    )
-                    response, family = responses[mode_name]
-                    if perm_idx is not None:
-                        response = response[perm_idx]
-                    task = {
-                        "mode": mode_name,
-                        "bin_id": str(bin_id),
-                        "og_id": og_id,
-                        "perm_index": perm_index,
-                        "response": response,
-                        "family": family,
-                        "null_pheno": null_pheno,
-                    }
-                    if _task_allowed_by_pool_plan(state, task):
-                        yield task
-
-
-def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
-    return list(_iter_solver_null_tasks(state))
-
-
-def _solver_null_task_count(state: dict) -> int:
-    if state.get("solver_null_pool_plan"):
-        return sum(1 for _task in _iter_solver_null_tasks(state))
-    predictor_map = state["predictor_map"]
-    null_phenotypes = state["null_phenotypes"]
-    if null_phenotypes is None:
-        raise ValueError("Null phenotypes were not generated")
-    n_perms = int(np.asarray(null_phenotypes).shape[0])
-    if state["resolved_binning"] == "global":
-        total_modes = 0
-        for og_id in state["selected_ogs"]:
-            predictor = predictor_map.get(og_id)
-            if predictor is not None:
-                total_modes += len(
-                    _mode_responses_for_predictor(og_id, predictor, state.get("args"))
-                )
-        return total_modes * n_perms
-    return n_perms * sum(
-        1
-        for by_bin in state["selected_by_mode"].values()
-        for og_ids in by_bin.values()
-        for og_id in og_ids
-        if predictor_map.get(og_id) is not None
+    yield from _package_iter_solver_null_tasks(
+        state,
+        mode_responses_for_predictor=_mode_responses_for_predictor,
+        task_allowed_by_pool_plan=_task_allowed_by_pool_plan,
     )
 
 
-def _solver_null_pool_container(resolved_binning: str) -> dict:
-    return {}
+def _solver_null_tasks(state: dict) -> list[dict[str, object]]:
+    return _package_solver_null_tasks(
+        state,
+        mode_responses_for_predictor=_mode_responses_for_predictor,
+        task_allowed_by_pool_plan=_task_allowed_by_pool_plan,
+    )
 
 
-def _selected_solver_og_count_for_mode(state: dict, mode_name: str) -> int:
-    if state.get("resolved_binning") == "global":
-        return int(len(state.get("selected_ogs", [])))
-    return int(
-        sum(
-            len(v)
-            for v in state.get("selected_by_mode", {}).get(str(mode_name), {}).values()
-        )
+def _solver_null_task_count(state: dict) -> int:
+    return _package_solver_null_task_count(
+        state,
+        mode_responses_for_predictor=_mode_responses_for_predictor,
+        task_allowed_by_pool_plan=_task_allowed_by_pool_plan,
     )
 
 
@@ -1889,52 +1807,16 @@ def _collect_solver_null_pools(
     failure_message: str,
     progress_every: int = 50,
 ) -> tuple[dict, Counter]:
-    """Solve null tasks into global or matched-bin null pools."""
-
-    import time as _time
-
-    pools = _solver_null_pool_container(resolved_binning)
-    solve_errors = Counter()
-    solves_done = 0
-    for task in tasks:
-        mode_name = task["mode"]
-        try:
-            z_val = solve_task(task)
-            if np.isfinite(z_val):
-                if resolved_binning == "global":
-                    pools.setdefault(mode_name, []).append(float(z_val))
-                else:
-                    pool = pools.setdefault(mode_name, {}).setdefault(
-                        str(task["bin_id"]), []
-                    )
-                    pool.append(float(z_val))
-        except Exception as exc:
-            err_key = f"{mode_name}:{type(exc).__name__}"
-            solve_errors[err_key] += 1
-            if sum(solve_errors.values()) <= 3:
-                details = (
-                    f"og_id={task.get('og_id')}, "
-                    f"bin_id={task.get('bin_id')}, "
-                    f"perm_index={task.get('perm_index')}, "
-                    f"mode={mode_name}, "
-                    f"error={type(exc).__name__}: {exc}"
-                )
-                warnings.warn(
-                    f"{failure_message}; emitting NaN and continuing: {details}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-        solves_done += 1
-        if progress_every > 0 and solves_done % progress_every == 0:
-            elapsed = _time.time() - progress_started_at
-            rate = solves_done / max(elapsed, 1e-6)
-            eta = (total_tasks - solves_done) / max(rate, 1e-6)
-            print(
-                f"[calibrate] solves {solves_done}/{total_tasks} "
-                f"({elapsed:.0f}s elapsed, {rate:.2f}/s, ETA {eta/60:.1f}min, {_memory_status_mb()})",
-                flush=True,
-            )
-    return pools, solve_errors
+    return _package_collect_solver_null_pools(
+        tasks=tasks,
+        resolved_binning=resolved_binning,
+        solve_task=solve_task,
+        total_tasks=total_tasks,
+        progress_started_at=progress_started_at,
+        failure_message=failure_message,
+        memory_status=_memory_status_mb,
+        progress_every=progress_every,
+    )
 
 
 def _solver_null_fit_metadata(

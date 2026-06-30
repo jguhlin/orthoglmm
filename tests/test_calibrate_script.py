@@ -79,6 +79,14 @@ from orthoglmm.calibrate_results import (
     safe_numeric_series as package_safe_numeric_series,
     standardize_v1_result_columns as package_standardize_v1_result_columns,
 )
+from orthoglmm.calibrate_solver_tasks import (
+    collect_solver_null_pools as package_collect_solver_null_pools,
+    iter_solver_null_tasks as package_iter_solver_null_tasks,
+    selected_solver_og_count_for_mode as package_selected_solver_og_count_for_mode,
+    solver_null_pool_container as package_solver_null_pool_container,
+    solver_null_task_count as package_solver_null_task_count,
+    solver_null_tasks as package_solver_null_tasks,
+)
 from orthoglmm.calibrate_state import (
     clade_blocks_payload as package_clade_blocks_payload,
     load_solver_null_pool_plan as package_load_solver_null_pool_plan,
@@ -844,6 +852,19 @@ def test_path_expansion_and_solver_null_chunk_helpers(tmp_path: Path):
 
 
 def test_collect_solver_null_pools_global_records_errors_without_swallowing():
+    assert _MODULE._package_iter_solver_null_tasks is package_iter_solver_null_tasks
+    assert _MODULE._package_solver_null_tasks is package_solver_null_tasks
+    assert _MODULE._package_solver_null_task_count is package_solver_null_task_count
+    assert _MODULE._solver_null_pool_container is package_solver_null_pool_container
+    assert (
+        _MODULE._selected_solver_og_count_for_mode
+        is package_selected_solver_og_count_for_mode
+    )
+    assert (
+        _MODULE._package_collect_solver_null_pools
+        is package_collect_solver_null_pools
+    )
+
     tasks = [
         {
             "mode": "presence_absence",
