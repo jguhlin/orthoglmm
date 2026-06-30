@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import types
 from typing import Literal, Optional
 
 import numpy as np
@@ -14,19 +13,16 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 import jax.scipy as jsp
-from jax import jit
-from jax.scipy import optimize, stats as jstats
+from jax.scipy import stats as jstats
 
 from orthoglmm.solver_fallback import _warm_start
 from orthoglmm.solver_firth import _run_firth_refit
+from orthoglmm.solver_optim import run_pql_optimizer
 from orthoglmm.solver_pql import (
-    _pql_grad_hess_loss_dynamic,
     _linear_predictor,
     _pql_grad_hess_dynamic,
     _pql_loss,
     _pql_loss_dynamic,
-    _pql_newton_step_from_hess_dynamic,
-    _pql_newton_step_dynamic,
 )
 from orthoglmm.solver_types import SolverOptions, SolverResult, _ci_from_beta
 from orthoglmm.solver_utils import (
@@ -233,80 +229,6 @@ def fit_glmm_laplace(
             bool(opts.clamp_small_sigma),
         )
 
-    def _run_solver(init_params_local, loss_fn_local, dynamic_args_local):
-        use_newton = bool(opts.use_newton)
-        if use_newton:
-            params_local = init_params_local
-            damping = 1.0
-            nit = 0
-            success = False
-            for i in range(max(1, opts.maxiter)):
-                nit = i + 1
-                try:
-                    if bool(getattr(opts, "pql_reuse_newton_hessian", True)):
-                        loss_prev, grad_val, hess_val, max_g = (
-                            _pql_grad_hess_loss_dynamic(
-                                params_local, *dynamic_args_local
-                            )
-                        )
-                        accepted = False
-                        for _damp_try in range(8):
-                            new_params, loss_new = _pql_newton_step_from_hess_dynamic(
-                                params_local,
-                                grad_val,
-                                hess_val,
-                                damping,
-                                *dynamic_args_local,
-                            )
-                            if loss_new < loss_prev:
-                                params_local = new_params
-                                damping = jnp.maximum(1e-4, damping * 0.5)
-                                accepted = True
-                                break
-                            damping = damping * 5.0
-                        if not accepted:
-                            damping = damping * 10.0
-                        elif float(max_g) < opts.grad_tol:
-                            success = True
-                            break
-                    else:
-                        new_params, max_g, loss_prev, loss_new = (
-                            _pql_newton_step_dynamic(
-                                params_local,
-                                damping,
-                                *dynamic_args_local,
-                            )
-                        )
-                        if loss_new < loss_prev:
-                            params_local = new_params
-                            damping = jnp.maximum(1e-4, damping * 0.5)
-                            if float(max_g) < opts.grad_tol:
-                                success = True
-                                break
-                        else:
-                            damping = damping * 5.0
-                except Exception:
-                    damping = damping * 10.0
-                    continue
-            best_local = params_local
-            res_local = types.SimpleNamespace(
-                success=success,
-                nit=nit,
-                fun=float(_pql_loss_dynamic(best_local, *dynamic_args_local)),
-                message="newton",
-            )
-        else:
-            loss_fn_jit = jit(loss_fn_local)
-            res_local = optimize.minimize(
-                loss_fn_jit,
-                init_params_local,
-                method="BFGS",
-                tol=opts.tol,
-                options={"maxiter": opts.maxiter},
-            )
-            best_local = res_local.x
-        return best_local, res_local, loss_fn_local
-
     total_iters = max(1, int(opts.pql_iterations))
     current_family = family
     current_y = y_arr
@@ -318,7 +240,9 @@ def fit_glmm_laplace(
     for iter_idx in range(total_iters):
         loss_fn = _build_loss(current_y, current_weights, current_family)
         dynamic_args = _dynamic_loss_args(current_y, current_weights, current_family)
-        params, res, _loss_fn_final = _run_solver(params, loss_fn, dynamic_args)
+        params, res, _loss_fn_final = run_pql_optimizer(
+            opts, params, loss_fn, dynamic_args
+        )
         dynamic_args_final = dynamic_args
         if family == "bernoulli" and (iter_idx + 1) < total_iters:
             eta = _linear_predictor(
