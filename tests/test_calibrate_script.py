@@ -30,6 +30,25 @@ from orthoglmm.calibrate_io import (
     write_solver_null_fit_metadata as package_write_solver_null_fit_metadata,
     write_solver_null_rows as package_write_solver_null_rows,
 )
+from orthoglmm.calibrate_results import (
+    calibration_result_provenance_fields as package_calibration_result_provenance_fields,
+    calibration_status_series as package_calibration_status_series,
+    effect_direction_series as package_effect_direction_series,
+    ensure_v1_calibration_columns as package_ensure_v1_calibration_columns,
+    ensure_v1_firth_columns as package_ensure_v1_firth_columns,
+    ensure_v1_identity_columns as package_ensure_v1_identity_columns,
+    ensure_v1_rank_columns as package_ensure_v1_rank_columns,
+    ensure_v1_score_columns as package_ensure_v1_score_columns,
+    ensure_v1_solver_status_columns as package_ensure_v1_solver_status_columns,
+    ensure_v1_trait_and_null_counts as package_ensure_v1_trait_and_null_counts,
+    optional_numeric_array_hash as package_optional_numeric_array_hash,
+    orthoglmm_version as package_orthoglmm_version,
+    path_hash_payload as package_path_hash_payload,
+    rank_by_mode as package_rank_by_mode,
+    result_testable_mask as package_result_testable_mask,
+    safe_numeric_series as package_safe_numeric_series,
+    standardize_v1_result_columns as package_standardize_v1_result_columns,
+)
 from orthoglmm.calibrate_state import (
     clade_blocks_payload as package_clade_blocks_payload,
     load_solver_null_pool_plan as package_load_solver_null_pool_plan,
@@ -2627,6 +2646,36 @@ def test_apply_solver_pools_to_df_global_and_matched_paths():
 
 
 def test_apply_solver_pools_to_df_neutralizes_not_testable_rows():
+    assert _MODULE._result_testable_mask is package_result_testable_mask
+    assert _MODULE._standardize_v1_result_columns is package_standardize_v1_result_columns
+    assert _MODULE._safe_numeric_series is package_safe_numeric_series
+    assert _MODULE._effect_direction_series is package_effect_direction_series
+    assert (
+        _MODULE._calibration_result_provenance_fields
+        is package_calibration_result_provenance_fields
+    )
+    assert _MODULE._calibration_status_series is package_calibration_status_series
+    assert _MODULE._ensure_v1_identity_columns is package_ensure_v1_identity_columns
+    assert (
+        _MODULE._ensure_v1_trait_and_null_counts
+        is package_ensure_v1_trait_and_null_counts
+    )
+    assert (
+        _MODULE._ensure_v1_calibration_columns
+        is package_ensure_v1_calibration_columns
+    )
+    assert (
+        _MODULE._ensure_v1_solver_status_columns
+        is package_ensure_v1_solver_status_columns
+    )
+    assert _MODULE._ensure_v1_firth_columns is package_ensure_v1_firth_columns
+    assert _MODULE._ensure_v1_score_columns is package_ensure_v1_score_columns
+    assert _MODULE._rank_by_mode is package_rank_by_mode
+    assert _MODULE._ensure_v1_rank_columns is package_ensure_v1_rank_columns
+    assert _MODULE._optional_numeric_array_hash is package_optional_numeric_array_hash
+    assert _MODULE._path_hash_payload is package_path_hash_payload
+    assert _MODULE._orthoglmm_version is package_orthoglmm_version
+
     args = Namespace(
         solver_null_min_pool=1,
         solver_null_scheme="phylo_matched",
