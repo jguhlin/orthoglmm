@@ -10,7 +10,6 @@ import numpy as np
 
 from orthoglmm.node_scan_data import (
     build_node_candidates,
-    candidate_counts as _candidate_counts,
     iter_gene_tree_paths,
     load_gene_tree,
     load_gene_tree_scan_data as _load_gene_tree_scan_data,
@@ -18,7 +17,21 @@ from orthoglmm.node_scan_data import (
     species_counts as _species_counts,
     subset_covariates as _subset_covariates,
 )
+from orthoglmm.node_scan_fit import (
+    fit_node_membership,
+    scan_candidate_matrix as _scan_candidate_matrix,
+    solver_options as _solver_options,
+)
 from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
+from orthoglmm.node_scan_results import (
+    best_row_by_abs_z as _best_row_by_abs_z,
+    disjoint_candidates as _disjoint_candidates,
+    empty_scan_result as _empty_scan_result,
+    node_solver_strategy,
+    primary_null_rows as _primary_null_rows,
+    primary_summary as _primary_summary,
+    selected_candidate_matrix as _selected_candidate_matrix,
+)
 from orthoglmm.species_labels import normalize_species_label
 from orthoglmm.statistics import max_stat_empirical_p
 from orthoglmm.node_scan_screen import (
@@ -43,13 +56,6 @@ NODE_NULL_COLUMNS = [
     "node_null_shard_index",
     "node_null_n_shards",
 ]
-
-
-def node_solver_strategy(config: "NodeScanConfig") -> str:
-    backend = str(config.node_solver_backend)
-    firth = "firth" if bool(config.node_use_firth) else "no_firth"
-    return f"{backend}_pql_{firth}_guard"
-
 
 _CLADE_BLOCK_CACHE: dict[
     tuple[str, int | None, int, tuple[str, ...]], list[list[int]]
@@ -100,129 +106,6 @@ def _derive_clade_blocks_uncached(
     return derive_clade_blocks(
         species_tree_file, species_list, target_blocks=target_blocks
     )
-
-
-def _solver_options(config: NodeScanConfig) -> SolverOptions:
-    from orthoglmm.solver_types import SolverOptions
-
-    return SolverOptions(
-        ridge_lambda=float(config.ridge_lambda),
-        focal_ridge_lambda=float(config.focal_ridge_lambda),
-        firth_ridge_lambda=float(config.focal_ridge_lambda),
-        use_firth=bool(config.node_use_firth),
-        pql_iterations=int(config.node_pql_iterations),
-        maxiter=int(config.node_solver_maxiter),
-        max_pql_dim=int(config.node_max_pql_dim),
-        solver_backend=str(config.node_solver_backend),
-    )
-
-
-def fit_node_membership(
-    z: np.ndarray,
-    y_subset: np.ndarray,
-    phylo_subset: np.ndarray,
-    *,
-    covariates: np.ndarray | None,
-    weights: np.ndarray | None,
-    config: NodeScanConfig,
-) -> dict:
-    from orthoglmm.solver_robust import solve_glmm_robust
-
-    pad_target = (
-        config.pad_length
-        if config.pad_length and config.pad_length > 0
-        else len(y_subset)
-    )
-    return solve_glmm_robust(
-        np.asarray(z, dtype=float),
-        np.asarray(y_subset, dtype=float),
-        np.asarray(phylo_subset, dtype=float),
-        covariates=covariates,
-        weights=weights,
-        family="bernoulli",
-        ridge_lambda=float(config.ridge_lambda),
-        neff_threshold=float(config.neff_threshold),
-        options=_solver_options(config),
-        rho_blend=float(config.rho_blend),
-        pad_to_n=int(pad_target),
-        solver_backend=str(config.node_solver_backend),
-    )
-
-
-def _scan_candidate_matrix(
-    *,
-    candidates: list[NodeCandidate],
-    z_matrix: np.ndarray,
-    y_subset: np.ndarray,
-    phylo_subset: np.ndarray,
-    covariates: np.ndarray | None,
-    weights: np.ndarray | None,
-    config: NodeScanConfig,
-    locked_matrix: np.ndarray | None = None,
-    screen_meta: dict[int, dict] | None = None,
-) -> tuple[list[dict], float]:
-    rows: list[dict] = []
-    best = 0.0
-    for j, cand in enumerate(candidates):
-        focal = z_matrix[:, j]
-        cov = covariates
-        if locked_matrix is not None and locked_matrix.size:
-            cov = (
-                locked_matrix if cov is None else np.column_stack([cov, locked_matrix])
-            )
-        res = fit_node_membership(
-            focal,
-            y_subset,
-            phylo_subset,
-            covariates=cov,
-            weights=weights,
-            config=config,
-        )
-        z_beta = float(res.get("z_beta", np.nan))
-        stat = abs(z_beta) if np.isfinite(z_beta) else float("nan")
-        beta_val = res.get("beta")
-        try:
-            beta_float = float(beta_val)
-        except (TypeError, ValueError):
-            beta_float = float("nan")
-        odds_ratio = (
-            float(np.exp(beta_float)) if np.isfinite(beta_float) else float("nan")
-        )
-        if np.isfinite(stat):
-            best = max(best, stat)
-        p_in, p_out, q_in, q_out = _candidate_counts(y_subset, focal.astype(bool))
-        row = {
-            "node_id": cand.node_id,
-            "n_in": cand.n_in,
-            "n_out": cand.n_out,
-            "p_in": p_in,
-            "p_out": p_out,
-            "q_in": q_in,
-            "q_out": q_out,
-            "beta": beta_val,
-            "se": res.get("se_beta"),
-            "z_score": z_beta,
-            "wald_p": res.get("wald_p"),
-            "odds_ratio": odds_ratio,
-            "converged": res.get("converged"),
-            "solver_method": res.get("solver_method"),
-            "solver_condition": res.get("solver_condition"),
-            "n_eff": res.get("n_eff"),
-            "node_species": ";".join(cand.species),
-        }
-        if screen_meta is not None:
-            meta = screen_meta.get(cand.node_id, {})
-            row.update(
-                {
-                    "screen_beta": meta.get("screen_beta"),
-                    "screen_se": meta.get("screen_se"),
-                    "screen_z": meta.get("screen_z"),
-                    "screen_rank": meta.get("screen_rank"),
-                    "screen_selected": meta.get("screen_selected"),
-                }
-            )
-        rows.append(row)
-    return rows, best
 
 
 def _permute_candidate_matrix(
@@ -359,103 +242,6 @@ def scan_gene_tree_nulls_only(
         }
         for perm_index, t_null in zip(null_indices, null_stats)
     ]
-
-
-def _empty_scan_result(summary: dict, include_null_rows: bool):
-    if include_null_rows:
-        return summary, [], [], []
-    return summary, [], []
-
-
-def _disjoint_candidates(
-    candidates: list[NodeCandidate], locked_masks: list[np.ndarray]
-) -> list[NodeCandidate]:
-    if not locked_masks:
-        return candidates
-    out: list[NodeCandidate] = []
-    for cand in candidates:
-        mask = cand.mask.astype(bool)
-        if all(not np.any(mask & locked.astype(bool)) for locked in locked_masks):
-            out.append(cand)
-    return out
-
-
-def _selected_candidate_matrix(
-    eligible_candidates: list[NodeCandidate],
-    candidates: list[NodeCandidate],
-    z_eligible: np.ndarray,
-) -> np.ndarray:
-    selected_ids = {cand.node_id for cand in candidates}
-    selected_cols = [
-        i for i, cand in enumerate(eligible_candidates) if cand.node_id in selected_ids
-    ]
-    return z_eligible[:, selected_cols]
-
-
-def _best_row_by_abs_z(rows: list[dict]) -> dict:
-    return max(
-        rows,
-        key=lambda r: (
-            abs(float(r["z_score"])) if np.isfinite(float(r["z_score"])) else -1.0
-        ),
-    )
-
-
-def _primary_null_rows(
-    og_id: str,
-    t_obs: float,
-    null_indices: np.ndarray,
-    null_stats: np.ndarray,
-) -> list[dict]:
-    return [
-        {
-            "orthogroup_id": og_id,
-            "phase": "primary",
-            "step": 1,
-            "perm_index": int(perm_index),
-            "t_null": float(t_null),
-            "t_obs": float(t_obs),
-        }
-        for perm_index, t_null in zip(null_indices, null_stats)
-    ]
-
-
-def _primary_summary(
-    *,
-    data: GeneTreeScanData,
-    candidates: list[NodeCandidate],
-    n_nodes_screened: int,
-    t_obs: float,
-    p_scan: float,
-    best_row: dict,
-    config: NodeScanConfig,
-) -> dict:
-    return {
-        "orthogroup_id": data.og_id,
-        "status": "ok",
-        "n_carriers": int(data.carrier_indices.size),
-        "n_nodes_eligible": int(len(data.eligible_candidates)),
-        "n_nodes_screened": int(n_nodes_screened),
-        "n_nodes_tested": int(len(candidates)),
-        "t_obs": float(t_obs),
-        "p_scan": float(p_scan),
-        "best_node_id": best_row.get("node_id"),
-        "best_node_z": best_row.get("z_score"),
-        "best_node_beta": best_row.get("beta"),
-        "best_node_n_in": best_row.get("n_in"),
-        "best_node_p_in": best_row.get("p_in"),
-        "best_node_p_out": best_row.get("p_out"),
-        "null_perms": int(config.node_null_perms),
-        "min_p_resolution": float(1.0 / (1.0 + int(config.node_null_perms))),
-        "solver_strategy": node_solver_strategy(config),
-        "node_solver_backend": str(config.node_solver_backend),
-        "node_use_firth": bool(config.node_use_firth),
-        "node_pql_iterations": int(config.node_pql_iterations),
-        "node_solver_maxiter": int(config.node_solver_maxiter),
-        "node_max_pql_dim": int(config.node_max_pql_dim),
-        "node_screen_backend": str(config.node_screen_backend),
-        "node_screen_topk": int(config.node_screen_topk),
-    }
 
 
 def _run_stepwise_scan(
