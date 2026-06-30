@@ -35,16 +35,24 @@ def expand_paths(patterns: list[str]) -> list[Path]:
     out: list[Path] = []
     seen: set[Path] = set()
     for pattern in patterns:
-        matches = [Path(p) for p in glob.glob(pattern)]
-        if not matches:
-            matches = [Path(pattern)]
-        for path in matches:
-            if path.exists() and path.is_file():
-                key = path.resolve()
-                if key not in seen:
-                    seen.add(key)
-                    out.append(path)
+        for path in _candidate_paths_for_pattern(pattern):
+            _append_existing_unique_file(out, seen, path)
     return sorted(out)
+
+
+def _candidate_paths_for_pattern(pattern: str) -> list[Path]:
+    matches = [Path(p) for p in glob.glob(pattern)]
+    return matches or [Path(pattern)]
+
+
+def _append_existing_unique_file(out: list[Path], seen: set[Path], path: Path) -> None:
+    if not path.exists() or not path.is_file():
+        return
+    key = path.resolve()
+    if key in seen:
+        return
+    seen.add(key)
+    out.append(path)
 
 
 def validate_solver_null_chunk(chunk_index: int, n_chunks: int) -> None:
@@ -58,9 +66,7 @@ def _parse_solver_null_chunk_index(part: str) -> int:
     try:
         value = int(part)
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid --solver-null-chunk-indices item: {part!r}"
-        ) from exc
+        raise ValueError(f"Invalid --solver-null-chunk-indices item: {part!r}") from exc
     if value < 0:
         raise ValueError(f"Invalid --solver-null-chunk-indices item: {part!r}")
     return value
@@ -149,21 +155,9 @@ def write_solver_null_rows(
 ) -> pd.DataFrame:
     output.parent.mkdir(parents=True, exist_ok=True)
     out_df = pd.DataFrame(rows, columns=SOLVER_NULL_COLUMNS)
-    write_path = output
-    tmp_path: Path | None = None
-    if atomic:
-        suffix = output.suffix or ".parquet"
-        fd, raw_tmp = tempfile.mkstemp(
-            prefix=f".{output.name}.", suffix=f"{suffix}.tmp", dir=str(output.parent)
-        )
-        os.close(fd)
-        tmp_path = Path(raw_tmp)
-        write_path = tmp_path
+    tmp_path, write_path = _solver_null_write_paths(output, atomic=atomic)
     try:
-        if output.suffix.lower() == ".csv":
-            out_df.to_csv(write_path, index=False)
-        else:
-            out_df.to_parquet(write_path, index=False)
+        _write_solver_null_dataframe(out_df, output, write_path)
         if tmp_path is not None:
             os.replace(tmp_path, output)
             tmp_path = None
@@ -174,6 +168,27 @@ def write_solver_null_rows(
             except FileNotFoundError:
                 pass
     return out_df
+
+
+def _solver_null_write_paths(output: Path, *, atomic: bool) -> tuple[Path | None, Path]:
+    if not atomic:
+        return None, output
+    suffix = output.suffix or ".parquet"
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{output.name}.", suffix=f"{suffix}.tmp", dir=str(output.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(raw_tmp)
+    return tmp_path, tmp_path
+
+
+def _write_solver_null_dataframe(
+    out_df: pd.DataFrame, output: Path, write_path: Path
+) -> None:
+    if output.suffix.lower() == ".csv":
+        out_df.to_csv(write_path, index=False)
+        return
+    out_df.to_parquet(write_path, index=False)
 
 
 def file_sha256(path: Path) -> str:
@@ -200,10 +215,14 @@ def write_json_atomic(path: Path, payload: dict[str, object]) -> Path:
     return path
 
 
+def _solver_null_metadata_path(output: Path) -> Path:
+    return output.with_suffix(output.suffix + ".json")
+
+
 def write_solver_null_fit_metadata(
     output: Path, metadata: dict[str, object], *, atomic: bool = False
 ) -> Path:
-    meta_path = output.with_suffix(output.suffix + ".json")
+    meta_path = _solver_null_metadata_path(output)
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(metadata, indent=2)
     if not atomic:
@@ -224,7 +243,7 @@ def write_solver_null_fit_metadata(
 
 
 def read_solver_null_fit_metadata(output: Path) -> dict[str, object] | None:
-    meta_path = output.with_suffix(output.suffix + ".json")
+    meta_path = _solver_null_metadata_path(output)
     if not meta_path.exists():
         return None
     try:
@@ -273,20 +292,14 @@ def validate_solver_null_shard(
     )
 
 
-def validate_completed_solver_null_chunk(
+def _validate_solver_null_fit_metadata(
     *,
+    metadata: dict[str, object],
     output: Path,
     state: dict,
     n_chunks: int,
     chunk_index: int,
-) -> bool:
-    """Return True only when a completed shard is valid for resume."""
-
-    if not output.exists():
-        return False
-    metadata = read_solver_null_fit_metadata(output)
-    if metadata is None:
-        return False
+) -> str:
     actual_hash = str(metadata.get("settings_hash", ""))
     expected_hash = str(state["settings_hash"])
     if actual_hash and actual_hash != expected_hash:
@@ -305,13 +318,42 @@ def validate_completed_solver_null_chunk(
         raise ValueError(
             f"Existing solver-null chunk metadata has wrong chunk count: {output}"
         )
+    return expected_hash
+
+
+def _validate_solver_null_output_hash(
+    output: Path, metadata: dict[str, object]
+) -> None:
+    expected_output_hash = metadata.get("output_hash_sha256")
+    if not expected_output_hash:
+        return
+    observed_output_hash = file_sha256(output)
+    if str(expected_output_hash) != observed_output_hash:
+        raise ValueError(f"Existing solver-null chunk output hash mismatch: {output}")
+
+
+def validate_completed_solver_null_chunk(
+    *,
+    output: Path,
+    state: dict,
+    n_chunks: int,
+    chunk_index: int,
+) -> bool:
+    """Return True only when a completed shard is valid for resume."""
+
+    if not output.exists():
+        return False
+    metadata = read_solver_null_fit_metadata(output)
+    if metadata is None:
+        return False
+    expected_hash = _validate_solver_null_fit_metadata(
+        metadata=metadata,
+        output=output,
+        state=state,
+        n_chunks=n_chunks,
+        chunk_index=chunk_index,
+    )
     shard = read_solver_null_shard(output)
     validate_solver_null_shard(shard, output, expected_hash)
-    expected_output_hash = metadata.get("output_hash_sha256")
-    if expected_output_hash:
-        observed_output_hash = file_sha256(output)
-        if str(expected_output_hash) != observed_output_hash:
-            raise ValueError(
-                f"Existing solver-null chunk output hash mismatch: {output}"
-            )
+    _validate_solver_null_output_hash(output, metadata)
     return True
