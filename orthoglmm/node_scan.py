@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
-import glob
 import hashlib
 from typing import Sequence
 
-import dendropy
 import numpy as np
-import pandas as pd
 
-from orthoglmm.pipeline_io import load_prep_bundle
-from orthoglmm.species_labels import match_species_from_label, normalize_species_label
+from orthoglmm.node_scan_data import (
+    build_node_candidates,
+    candidate_counts as _candidate_counts,
+    iter_gene_tree_paths,
+    load_gene_tree,
+    load_gene_tree_scan_data as _load_gene_tree_scan_data,
+    load_prep_npz,
+    species_counts as _species_counts,
+    subset_covariates as _subset_covariates,
+)
+from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
+from orthoglmm.species_labels import normalize_species_label
 from orthoglmm.statistics import max_stat_empirical_p
 from orthoglmm.node_scan_screen import (
     _next_power_of_two,
@@ -43,164 +49,6 @@ def node_solver_strategy(config: "NodeScanConfig") -> str:
     backend = str(config.node_solver_backend)
     firth = "firth" if bool(config.node_use_firth) else "no_firth"
     return f"{backend}_pql_{firth}_guard"
-
-
-@dataclass
-class NodeScanConfig:
-    min_clade_size: int = 3
-    min_out_size: int = 10
-    min_total_positives: int = 2
-    node_prefilter_topk: int = 0
-    node_prefilter_min_abs_score: float = 0.0
-    node_screen_backend: str = "jax-ridge"
-    node_screen_topk: int = 64
-    node_screen_ridge_lambda: float = 1.0
-    node_screen_irls_steps: int = 8
-    node_screen_pad_nodes: int = 0
-    node_prune_similarity: float = 0.95
-    node_null_perms: int = 200
-    clade_blocks: int = 16
-    ridge_lambda: float = 0.05
-    focal_ridge_lambda: float = 1e-4
-    neff_threshold: float = 15.0
-    rho_blend: float = 0.0
-    pad_length: int | None = None
-    node_solver_backend: str = "auto"
-    node_use_firth: bool = True
-    node_pql_iterations: int = 3
-    node_solver_maxiter: int = 1000
-    node_max_pql_dim: int = 512
-    seed: int = 0
-    run_stepwise: bool = True
-    stepwise_alpha: float = 0.05
-    max_origins: int = 3
-
-
-@dataclass
-class NodeCandidate:
-    node_id: int
-    species: tuple[str, ...]
-    mask: np.ndarray
-    n_in: int
-    n_out: int
-
-
-@dataclass
-class _GeneTreeScanData:
-    og_id: str
-    carrier_indices: np.ndarray
-    carrier_species: list[str]
-    y_subset: np.ndarray
-    phylo_subset: np.ndarray
-    covariates: np.ndarray | None
-    weights: np.ndarray | None
-    eligible_candidates: list[NodeCandidate]
-
-
-def _leaf_label(leaf) -> str:
-    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
-        return leaf.taxon.label
-    return getattr(leaf, "label", None) or ""
-
-
-def iter_gene_tree_paths(
-    *, glob_expr: str | None = None, list_file: str | None = None
-) -> list[Path]:
-    if list_file:
-        return [
-            Path(line.strip())
-            for line in Path(list_file).read_text().splitlines()
-            if line.strip()
-        ]
-    if glob_expr:
-        return [Path(p) for p in sorted(glob.glob(glob_expr))]
-    raise ValueError("Provide gene_tree_glob or gene_tree_list")
-
-
-def load_prep_npz(path: str | Path) -> dict:
-    return load_prep_bundle(path)
-
-
-def load_gene_tree(path: str | Path) -> dendropy.Tree:
-    return dendropy.Tree.get(
-        path=str(path),
-        schema="newick",
-        preserve_underscores=True,
-        suppress_internal_node_taxa=True,
-        suppress_leaf_node_taxa=True,
-        rooting="force-rooted",
-    )
-
-
-def _species_counts(
-    gene_tree: dendropy.Tree, species_list: Sequence[str]
-) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for leaf in gene_tree.leaf_node_iter():
-        sp = match_species_from_label(_leaf_label(leaf), species_list)
-        if sp is not None:
-            counts[sp] = counts.get(sp, 0) + 1
-    return counts
-
-
-def _candidate_counts(y: np.ndarray, mask: np.ndarray) -> tuple[int, int, int, int]:
-    in_mask = mask.astype(bool)
-    y_in = y[in_mask]
-    y_out = y[~in_mask]
-    p_in = int(np.sum(y_in == 1))
-    p_out = int(np.sum(y_out == 1))
-    q_in = int(np.sum(y_in == 0))
-    q_out = int(np.sum(y_out == 0))
-    return p_in, p_out, q_in, q_out
-
-
-def build_node_candidates(
-    gene_tree: dendropy.Tree,
-    carrier_species: Sequence[str],
-    y_subset: np.ndarray,
-    config: NodeScanConfig,
-) -> list[NodeCandidate]:
-    species_to_idx = {sp: i for i, sp in enumerate(carrier_species)}
-    candidates: list[NodeCandidate] = []
-    node_species: dict[object, frozenset[str]] = {}
-    node_id = 0
-    for node in gene_tree.postorder_node_iter():
-        if node.is_leaf():
-            sp = match_species_from_label(_leaf_label(node), carrier_species)
-            node_species[node] = (
-                frozenset([sp]) if sp in species_to_idx else frozenset()
-            )
-            continue
-        species_set: set[str] = set()
-        for child in node.child_node_iter():
-            species_set.update(node_species.get(child, frozenset()))
-        node_species[node] = frozenset(species_set)
-        node_id += 1
-        species = sorted(species_set)
-        if not species:
-            continue
-        mask = np.zeros(len(carrier_species), dtype=bool)
-        for sp in species:
-            mask[species_to_idx[sp]] = True
-        n_in = int(mask.sum())
-        n_out = int(mask.size - n_in)
-        if n_in < config.min_clade_size or n_out < config.min_out_size:
-            continue
-        p_in, p_out, q_in, q_out = _candidate_counts(y_subset, mask)
-        if (p_in + p_out) < config.min_total_positives:
-            continue
-        if (q_in + q_out) < 1:
-            continue
-        candidates.append(
-            NodeCandidate(
-                node_id=node_id,
-                species=tuple(species),
-                mask=mask,
-                n_in=n_in,
-                n_out=n_out,
-            )
-        )
-    return candidates
 
 
 _CLADE_BLOCK_CACHE: dict[
@@ -252,29 +100,6 @@ def _derive_clade_blocks_uncached(
     return derive_clade_blocks(
         species_tree_file, species_list, target_blocks=target_blocks
     )
-
-
-def _subset_covariates(
-    prep: dict, indices: np.ndarray
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    cols: list[np.ndarray] = []
-    busco = prep.get("busco")
-    if busco is not None:
-        cols.append(np.asarray(busco, dtype=float).reshape(-1)[indices])
-    covs = prep.get("covariates")
-    if covs is not None:
-        cov_arr = np.asarray(covs, dtype=float)
-        if cov_arr.ndim == 1:
-            cov_arr = cov_arr.reshape(-1, 1)
-        cols.append(cov_arr[indices])
-    out_cov = np.column_stack(cols) if cols else None
-    weights = prep.get("bridge_weights")
-    out_weights = (
-        None
-        if weights is None
-        else np.asarray(weights, dtype=float).reshape(-1)[indices]
-    )
-    return out_cov, out_weights
 
 
 def _solver_options(config: NodeScanConfig) -> SolverOptions:
@@ -536,36 +361,6 @@ def scan_gene_tree_nulls_only(
     ]
 
 
-def _load_gene_tree_scan_data(
-    tree_path: str | Path, prep: dict, config: NodeScanConfig
-) -> _GeneTreeScanData:
-    tree_path = Path(tree_path)
-    gene_tree = load_gene_tree(tree_path)
-    species_list = list(prep["species_list"])
-    counts = _species_counts(gene_tree, species_list)
-    carrier_indices = np.array(
-        [i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int
-    )
-    carrier_species = [species_list[i] for i in carrier_indices]
-    y_subset = np.asarray(prep["phenotype"], dtype=float).reshape(-1)[carrier_indices]
-    phylo_subset = np.asarray(prep["phylo_cov"], dtype=float)[
-        np.ix_(carrier_indices, carrier_indices)
-    ]
-    covariates, weights = _subset_covariates(prep, carrier_indices)
-    return _GeneTreeScanData(
-        og_id=tree_path.name.replace("_tree.txt", "").replace(".tree", ""),
-        carrier_indices=carrier_indices,
-        carrier_species=carrier_species,
-        y_subset=y_subset,
-        phylo_subset=phylo_subset,
-        covariates=covariates,
-        weights=weights,
-        eligible_candidates=build_node_candidates(
-            gene_tree, carrier_species, y_subset, config
-        ),
-    )
-
-
 def _empty_scan_result(summary: dict, include_null_rows: bool):
     if include_null_rows:
         return summary, [], [], []
@@ -627,7 +422,7 @@ def _primary_null_rows(
 
 def _primary_summary(
     *,
-    data: _GeneTreeScanData,
+    data: GeneTreeScanData,
     candidates: list[NodeCandidate],
     n_nodes_screened: int,
     t_obs: float,
@@ -665,7 +460,7 @@ def _primary_summary(
 
 def _run_stepwise_scan(
     *,
-    data: _GeneTreeScanData,
+    data: GeneTreeScanData,
     best_row: dict,
     blocks: list[Sequence[int]],
     config: NodeScanConfig,
