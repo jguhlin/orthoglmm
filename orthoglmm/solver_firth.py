@@ -156,51 +156,6 @@ def _firth_cov_dynamic(
     return jsp.linalg.inv(H_reg)
 
 
-def _solve_firth(
-    loss_fn, beta_init: Array, max_iter: int, tol: float, jitter: float
-) -> tuple[np.ndarray, Optional[np.ndarray], bool, float, float, int]:
-    grad_fn = jax.grad(loss_fn)
-    hess_fn = jax.hessian(loss_fn)
-    beta = jnp.asarray(beta_init, dtype=jnp.float64)
-    success = False
-    grad_norm = float("inf")
-    loss_val = float(loss_fn(beta))
-    for it in range(max_iter):
-        g = grad_fn(beta)
-        grad_norm = float(jnp.max(jnp.abs(g)))
-        H = hess_fn(beta)
-        H_reg = H + (jitter + 1e-9) * jnp.eye(H.shape[0])
-        try:
-            step = jsp.linalg.solve(H_reg, g)
-        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
-            jitter *= 10.0
-            continue
-        beta_new = beta - step
-        loss_val = float(loss_fn(beta_new))
-        if float(jnp.linalg.norm(step)) < tol:
-            beta = beta_new
-            success = True
-            break
-        beta = beta_new
-    cov = None
-    cov_ok = False
-    try:
-        H = hess_fn(beta)
-        H_reg = H + jitter * jnp.eye(H.shape[0])
-        cov = jsp.linalg.inv(H_reg)
-        cov_ok = True
-    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
-        cov = None
-    return (
-        np.asarray(beta),
-        np.asarray(cov) if cov_ok else None,
-        success,
-        grad_norm,
-        loss_val,
-        it + 1,
-    )
-
-
 def _solve_firth_dynamic(
     request: FirthDynamicSolveRequest,
 ) -> tuple[np.ndarray, Optional[np.ndarray], bool, float, float, int]:
@@ -221,35 +176,65 @@ def _solve_firth_dynamic(
     )
     it = 0
     for it in range(int(request.max_iter)):
-        try:
-            beta_new, step_norm, grad_abs_max, loss_new = _firth_newton_step_dynamic(
-                beta,
-                request.X,
-                request.y,
-                request.offset,
-                request.weights,
-                ridge_lambda,
-                float(jitter),
+        beta, jitter, grad_norm, loss_val, step_converged = (
+            _firth_dynamic_iteration(
+                request=request,
+                beta=beta,
+                jitter=jitter,
+                ridge_lambda=ridge_lambda,
             )
-        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
-            jitter *= 10.0
-            continue
-        step_norm_f = float(step_norm)
-        grad_norm = float(grad_abs_max)
-        loss_val = float(loss_new)
-        if not (
-            np.isfinite(step_norm_f)
-            and np.isfinite(grad_norm)
-            and np.isfinite(loss_val)
-        ):
-            jitter *= 10.0
-            continue
-        beta = beta_new
-        if step_norm_f < float(request.tol):
+        )
+        if step_converged:
             success = True
             break
-    cov = None
-    cov_ok = False
+    cov = _firth_dynamic_covariance(request, beta, ridge_lambda, jitter)
+    return (
+        np.asarray(beta),
+        cov,
+        success,
+        grad_norm,
+        loss_val,
+        it + 1,
+    )
+
+
+def _firth_dynamic_iteration(
+    *,
+    request: FirthDynamicSolveRequest,
+    beta: Array,
+    jitter: float,
+    ridge_lambda: float,
+) -> tuple[Array, float, float, float, bool]:
+    try:
+        beta_new, step_norm, grad_abs_max, loss_new = _firth_newton_step_dynamic(
+            beta,
+            request.X,
+            request.y,
+            request.offset,
+            request.weights,
+            ridge_lambda,
+            float(jitter),
+        )
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        return beta, jitter * 10.0, float("inf"), float("nan"), False
+    step_norm_f = float(step_norm)
+    grad_norm = float(grad_abs_max)
+    loss_val = float(loss_new)
+    if not (
+        np.isfinite(step_norm_f)
+        and np.isfinite(grad_norm)
+        and np.isfinite(loss_val)
+    ):
+        return beta, jitter * 10.0, grad_norm, loss_val, False
+    return beta_new, jitter, grad_norm, loss_val, step_norm_f < float(request.tol)
+
+
+def _firth_dynamic_covariance(
+    request: FirthDynamicSolveRequest,
+    beta: Array,
+    ridge_lambda: float,
+    jitter: float,
+) -> Optional[np.ndarray]:
     try:
         cov = _firth_cov_dynamic(
             beta,
@@ -261,17 +246,9 @@ def _solve_firth_dynamic(
             float(jitter),
         )
         cov_np = np.asarray(cov)
-        cov_ok = bool(np.all(np.isfinite(cov_np)))
+        return cov_np if bool(np.all(np.isfinite(cov_np))) else None
     except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
-        cov = None
-    return (
-        np.asarray(beta),
-        np.asarray(cov) if cov_ok else None,
-        success,
-        grad_norm,
-        loss_val,
-        it + 1,
-    )
+        return None
 
 
 def _run_firth_refit(
@@ -358,17 +335,21 @@ def needs_firth_refit(
     grad_tol: float,
 ) -> bool:
     x_valid, y_valid = _valid_firth_xy(x=x, y=y, mask=mask)
-    if y_valid.size < 3:
-        return False
-    if _has_sparse_binary_class(y_valid):
-        return True
-    if not (np.isfinite(beta_hat) and np.isfinite(se_beta) and np.isfinite(z_beta)):
-        return True
-    if not hessian_ok or se_beta <= 0 or abs(beta_hat) >= 5.0:
-        return True
-    if np.isfinite(max_grad) and max_grad > 10.0 * float(grad_tol):
-        return True
-    return _has_binary_separation_cell(x_valid, y_valid)
+    return bool(
+        y_valid.size >= 3
+        and (
+            _has_sparse_binary_class(y_valid)
+            or _has_unstable_firth_inputs(
+                beta_hat=beta_hat,
+                se_beta=se_beta,
+                z_beta=z_beta,
+                hessian_ok=hessian_ok,
+                max_grad=max_grad,
+                grad_tol=grad_tol,
+            )
+            or _has_binary_separation_cell(x_valid, y_valid)
+        )
+    )
 
 
 def _valid_firth_xy(
@@ -384,6 +365,26 @@ def _valid_firth_xy(
 def _has_sparse_binary_class(y_valid: np.ndarray) -> bool:
     class_counts = [int(np.sum(y_valid == cls)) for cls in (0.0, 1.0)]
     return min(class_counts) <= 2
+
+
+def _has_unstable_firth_inputs(
+    *,
+    beta_hat: float,
+    se_beta: float,
+    z_beta: float,
+    hessian_ok: bool,
+    max_grad: float,
+    grad_tol: float,
+) -> bool:
+    finite_stats = np.isfinite(beta_hat) and np.isfinite(se_beta) and np.isfinite(z_beta)
+    high_gradient = np.isfinite(max_grad) and max_grad > 10.0 * float(grad_tol)
+    return bool(
+        (not finite_stats)
+        or (not hessian_ok)
+        or se_beta <= 0
+        or abs(beta_hat) >= 5.0
+        or high_gradient
+    )
 
 
 def _has_binary_separation_cell(x_valid: np.ndarray, y_valid: np.ndarray) -> bool:
