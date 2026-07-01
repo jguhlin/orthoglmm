@@ -72,13 +72,7 @@ class RawSolverInputs:
 
 
 @dataclass(frozen=True)
-class RobustPrepareInput:
-    x_pheno: np.ndarray
-    y: np.ndarray
-    P_cov: np.ndarray
-    offset: np.ndarray | None
-    covariates: np.ndarray | None
-    weights: np.ndarray | None
+class RobustPrepareInput(RawSolverInputs):
     family: Family
     options: SolverOptions
 
@@ -441,7 +435,7 @@ def _configure_solver_options(
 
 
 def _prepare_robust_inputs(inputs: RobustPrepareInput) -> RobustInputs:
-    x_vec = np.asarray(inputs.x_pheno, dtype=np.float64).reshape(-1)
+    x_vec = np.asarray(inputs.x, dtype=np.float64).reshape(-1)
     y_vec = np.asarray(inputs.y, dtype=np.float64).reshape(-1)
     x_vec, y_vec, P_cov, offset, covariates, weights, input_diag = (
         _finite_solver_inputs(
@@ -790,7 +784,7 @@ def _build_solve_context(call: RobustSolveCall) -> RobustSolveContext:
     )
     robust = _prepare_robust_inputs(
         RobustPrepareInput(
-            x_pheno=call.x_pheno,
+            x=call.x_pheno,
             y=call.y,
             P_cov=call.P_cov,
             offset=call.offset,
