@@ -162,11 +162,7 @@ def write_solver_null_rows(
             os.replace(tmp_path, output)
             tmp_path = None
     finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
+        _unlink_existing_tmp(tmp_path)
     return out_df
 
 
@@ -191,6 +187,12 @@ def _write_solver_null_dataframe(
     out_df.to_parquet(write_path, index=False)
 
 
+def _unlink_existing_tmp(path: Path | None) -> None:
+    if path is None:
+        return
+    path.unlink(missing_ok=True)
+
+
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -210,8 +212,7 @@ def write_json_atomic(path: Path, payload: dict[str, object]) -> Path:
             json.dump(payload, fh, indent=2)
         os.replace(tmp_path, path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        _unlink_existing_tmp(tmp_path)
     return path
 
 
@@ -237,8 +238,7 @@ def write_solver_null_fit_metadata(
             fh.write(payload)
         os.replace(tmp_path, meta_path)
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        _unlink_existing_tmp(tmp_path)
     return meta_path
 
 

@@ -89,6 +89,22 @@ def test_solver_null_row_and_metadata_round_trip_csv(tmp_path):
     assert payload_path.read_text().strip().startswith("{")
 
 
+def test_solver_null_atomic_write_removes_failed_temp_file(tmp_path, monkeypatch):
+    output = tmp_path / "chunk0.csv"
+    original_to_csv = pd.DataFrame.to_csv
+
+    def fail_after_csv_write(self, path, *args, **kwargs):
+        original_to_csv(self, path, *args, **kwargs)
+        raise RuntimeError("synthetic write failure")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", fail_after_csv_write)
+    with pytest.raises(RuntimeError, match="synthetic write failure"):
+        write_solver_null_rows([_null_row()], output, atomic=True)
+
+    assert not output.exists()
+    assert list(tmp_path.glob(".chunk0.csv.*.tmp")) == []
+
+
 def test_validate_solver_null_shard_accepts_compatibility_hash(tmp_path):
     shard = pd.DataFrame(
         [_null_row(settings_hash="stale", compatibility_hash="compat")]
