@@ -35,6 +35,19 @@ def _find_first_existing(paths: list[Path]) -> Path | None:
     return None
 
 
+def _empty_feature_bundle(species_list: list[str]) -> FeatureMatrixBundle:
+    return bundle_from_count_dataframe(
+        pd.DataFrame(columns=["feature_id", *species_list]),
+        species_list,
+        metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
+    )
+
+
+def _jaccard_mask(a: set[str], b: set[str]) -> float:
+    union = len(a | b)
+    return 1.0 if union == 0 else len(a & b) / union
+
+
 def orthogroups_table_path(results_dir: str | Path) -> Path | None:
     base = Path(results_dir)
     return _find_first_existing(
@@ -102,7 +115,9 @@ def xenolog_paths(results_dir: str | Path) -> list[Path]:
     xenolog_dir = base / "Putative_Xenologs"
     if xenolog_dir.is_dir():
         return sorted(
-            p for p in xenolog_dir.rglob("*") if p.is_file() and not p.name.startswith(".")
+            p
+            for p in xenolog_dir.rglob("*")
+            if p.is_file() and not p.name.startswith(".")
         )
     return []
 
@@ -138,18 +153,10 @@ def parse_orthogroups(
 
     path = orthogroup_counts_path(results_dir)
     if path is None:
-        return bundle_from_count_dataframe(
-            pd.DataFrame(columns=["feature_id", *species_list]),
-            species_list,
-            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
-        )
+        return _empty_feature_bundle(species_list)
     df = pd.read_csv(path, sep="\t")
     if df.empty:
-        return bundle_from_count_dataframe(
-            pd.DataFrame(columns=["feature_id", *species_list]),
-            species_list,
-            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
-        )
+        return _empty_feature_bundle(species_list)
     first_col = df.columns[0]
     counts = df.rename(columns={first_col: "feature_id"})
     metadata = pd.DataFrame(
@@ -163,6 +170,98 @@ def parse_orthogroups(
     return bundle_from_count_dataframe(counts, species_list, metadata=metadata)
 
 
+def _hog_count_row(
+    *,
+    level: str,
+    feature_id: str,
+    row: dict[str, str],
+    species_list: list[str],
+    species_cols: set[str],
+) -> dict:
+    count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
+    for species in species_list:
+        count_row[species] = (
+            len(_split_genes(row.get(species, ""))) if species in species_cols else 0
+        )
+    return count_row
+
+
+def _hog_parent(row: dict[str, str], *, og_col: str | None, feature_id: str) -> str:
+    if og_col:
+        return _standard_id(row.get(og_col, ""))
+    return feature_id.split(".")[0]
+
+
+def _hog_metadata_row(
+    *, count_row: dict, parent: str, level: str, path: Path
+) -> dict[str, object]:
+    return {
+        "feature_id": count_row["feature_id"],
+        "feature_type": "hog",
+        "parent_orthogroup_id": parent,
+        "source_level": level,
+        "source_file": str(path),
+    }
+
+
+def _iter_hog_candidates(
+    path: Path, species_list: list[str]
+) -> list[tuple[str, set[str], dict, dict]]:
+    candidates: list[tuple[str, set[str], dict, dict]] = []
+    with path.open("r", newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        if not reader.fieldnames:
+            return candidates
+        id_col = "HOG" if "HOG" in reader.fieldnames else reader.fieldnames[0]
+        og_col = "OG" if "OG" in reader.fieldnames else None
+        species_cols = {sp for sp in species_list if sp in reader.fieldnames}
+        level = path.stem
+        for row in reader:
+            feature_id = _standard_id(row.get(id_col, ""))
+            if not feature_id:
+                continue
+            count_row = _hog_count_row(
+                level=level,
+                feature_id=feature_id,
+                row=row,
+                species_list=species_list,
+                species_cols=species_cols,
+            )
+            mask = {sp for sp in species_list if int(count_row[sp]) > 0}
+            parent = _hog_parent(row, og_col=og_col, feature_id=feature_id)
+            meta_row = _hog_metadata_row(
+                count_row=count_row, parent=parent, level=level, path=path
+            )
+            candidates.append((parent, mask, count_row, meta_row))
+    return candidates
+
+
+def _add_selected_hog_candidate(
+    selected: dict[str, list[tuple[set[str], dict, dict]]],
+    *,
+    parent: str,
+    mask: set[str],
+    count_row: dict,
+    meta_row: dict,
+    prune_similarity: float,
+    max_per_parent: int,
+) -> None:
+    group = selected[parent]
+    for idx, (old_mask, old_row, old_meta) in enumerate(group):
+        if _jaccard_mask(mask, old_mask) < prune_similarity:
+            continue
+        if len(mask) > len(old_mask) or (
+            len(mask) == len(old_mask)
+            and str(meta_row["feature_id"]) < str(old_meta["feature_id"])
+        ):
+            group[idx] = (mask, count_row, meta_row)
+        return
+    group.append((mask, count_row, meta_row))
+    if max_per_parent and len(group) > int(max_per_parent):
+        group.sort(key=lambda item: (-len(item[0]), str(item[2]["feature_id"])))
+        del group[int(max_per_parent) :]
+
+
 def parse_hogs(
     results_dir: str | Path,
     species_list: list[str],
@@ -174,79 +273,33 @@ def parse_hogs(
     """Parse OrthoFinder HOG tables into species count features."""
 
     selected: dict[str, list[tuple[set[str], dict, dict]]] = defaultdict(list)
-
-    def _jaccard(a: set[str], b: set[str]) -> float:
-        union = len(a | b)
-        return 1.0 if union == 0 else len(a & b) / union
-
-    def _maybe_add(parent: str, mask: set[str], count_row: dict, meta_row: dict) -> None:
-        group = selected[parent]
-        for idx, (old_mask, old_row, old_meta) in enumerate(group):
-            if _jaccard(mask, old_mask) < prune_similarity:
-                continue
-            if len(mask) > len(old_mask) or (
-                len(mask) == len(old_mask)
-                and str(meta_row["feature_id"]) < str(old_meta["feature_id"])
-            ):
-                group[idx] = (mask, count_row, meta_row)
-            return
-        group.append((mask, count_row, meta_row))
-        if max_per_parent and len(group) > int(max_per_parent):
-            group.sort(key=lambda item: (-len(item[0]), str(item[2]["feature_id"])))
-            del group[int(max_per_parent) :]
-
     for path in hog_table_paths(results_dir, levels=levels):
-        with path.open("r", newline="") as fh:
-            reader = csv.DictReader(fh, delimiter="\t")
-            if not reader.fieldnames:
-                continue
-            id_col = "HOG" if "HOG" in reader.fieldnames else reader.fieldnames[0]
-            og_col = "OG" if "OG" in reader.fieldnames else None
-            species_cols = [sp for sp in species_list if sp in reader.fieldnames]
-            level = path.stem
-            for row in reader:
-                feature_id = _standard_id(row.get(id_col, ""))
-                if not feature_id:
-                    continue
-                count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
-                for species in species_list:
-                    count_row[species] = (
-                        len(_split_genes(row.get(species, "")))
-                        if species in species_cols
-                        else 0
-                    )
-                mask = {sp for sp in species_list if int(count_row[sp]) > 0}
-                parent = (
-                    _standard_id(row.get(og_col, ""))
-                    if og_col
-                    else feature_id.split(".")[0]
-                )
-                meta_row = (
-                    {
-                        "feature_id": count_row["feature_id"],
-                        "feature_type": "hog",
-                        "parent_orthogroup_id": parent,
-                        "source_level": level,
-                        "source_file": str(path),
-                    }
-                )
-                _maybe_add(parent, mask, count_row, meta_row)
+        for parent, mask, count_row, meta_row in _iter_hog_candidates(
+            path, species_list
+        ):
+            _add_selected_hog_candidate(
+                selected,
+                parent=parent,
+                mask=mask,
+                count_row=count_row,
+                meta_row=meta_row,
+                prune_similarity=float(prune_similarity),
+                max_per_parent=int(max_per_parent or 0),
+            )
 
     rows = [row for entries in selected.values() for _, row, _ in entries]
     meta_rows = [meta for entries in selected.values() for _, _, meta in entries]
     if not rows:
-        return bundle_from_count_dataframe(
-            pd.DataFrame(columns=["feature_id", *species_list]),
-            species_list,
-            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
-        )
+        return _empty_feature_bundle(species_list)
     counts = pd.DataFrame(rows)
     metadata = pd.DataFrame(meta_rows)
     if prune_similarity < 1.0 and not max_per_parent:
         counts, metadata = prune_redundant_hogs(
             counts, metadata, species_list, similarity=float(prune_similarity)
         )
-    return FeatureMatrixBundle(counts=counts, metadata=metadata, species_list=species_list)
+    return FeatureMatrixBundle(
+        counts=counts, metadata=metadata, species_list=species_list
+    )
 
 
 def prune_redundant_hogs(
@@ -261,31 +314,15 @@ def prune_redundant_hogs(
     keep: list[str] = []
     meta = metadata.set_index("feature_id", drop=False)
     for parent, ids in metadata.groupby("parent_orthogroup_id")["feature_id"]:
-        selected_masks: list[set[str]] = []
-        sub = counts[counts["feature_id"].isin(set(ids))]
-        candidates = []
-        for _, row in sub.iterrows():
-            fid = str(row["feature_id"])
-            mask = {sp for sp in species_list if float(row.get(sp, 0) or 0) > 0}
-            candidates.append(
-                (
-                    -len(mask),
-                    str(meta.loc[fid].get("source_level", "")),
-                    fid,
-                    mask,
-                )
+        keep.extend(
+            _nonredundant_hog_ids(
+                counts=counts,
+                meta=meta,
+                ids=set(ids),
+                species_list=species_list,
+                similarity=float(similarity),
             )
-        for _, _, fid, mask in sorted(candidates):
-            redundant = False
-            for existing in selected_masks:
-                union = len(mask | existing)
-                sim = 1.0 if union == 0 else len(mask & existing) / union
-                if sim >= similarity:
-                    redundant = True
-                    break
-            if not redundant:
-                keep.append(fid)
-                selected_masks.append(mask)
+        )
     keep_set = set(keep)
     return (
         counts[counts["feature_id"].isin(keep_set)].reset_index(drop=True),
@@ -293,7 +330,47 @@ def prune_redundant_hogs(
     )
 
 
-def _duplication_columns(df: pd.DataFrame) -> tuple[str, str | None, str | None, str | None, list[str]]:
+def _nonredundant_hog_ids(
+    *,
+    counts: pd.DataFrame,
+    meta: pd.DataFrame,
+    ids: set[str],
+    species_list: list[str],
+    similarity: float,
+) -> list[str]:
+    selected_masks: list[set[str]] = []
+    keep: list[str] = []
+    candidates = sorted(_hog_prune_candidates(counts, meta, ids, species_list))
+    for _, _, fid, mask in candidates:
+        if any(
+            _jaccard_mask(mask, existing) >= similarity for existing in selected_masks
+        ):
+            continue
+        keep.append(fid)
+        selected_masks.append(mask)
+    return keep
+
+
+def _hog_prune_candidates(
+    counts: pd.DataFrame,
+    meta: pd.DataFrame,
+    ids: set[str],
+    species_list: list[str],
+) -> list[tuple[int, str, str, set[str]]]:
+    sub = counts[counts["feature_id"].isin(ids)]
+    candidates = []
+    for row in sub.to_dict("records"):
+        fid = str(row["feature_id"])
+        mask = {sp for sp in species_list if float(row.get(sp, 0) or 0) > 0}
+        candidates.append(
+            (-len(mask), str(meta.loc[fid].get("source_level", "")), fid, mask)
+        )
+    return candidates
+
+
+def _duplication_columns(
+    df: pd.DataFrame,
+) -> tuple[str, str | None, str | None, str | None, list[str]]:
     lower = {str(c).lower().strip(): c for c in df.columns}
     og_col = lower.get("orthogroup") or lower.get("og") or df.columns[0]
     node_col = lower.get("species tree node") or lower.get("species_tree_node")
@@ -308,63 +385,52 @@ def _duplication_columns(df: pd.DataFrame) -> tuple[str, str | None, str | None,
     return og_col, node_col, support_col, type_col, gene_cols
 
 
-def parse_duplications(
-    results_dir: str | Path, species_list: list[str]
-) -> FeatureMatrixBundle:
-    """Parse OrthoFinder duplication events into event and OG-burden features."""
+def _duplication_excess_by_species(
+    row: dict,
+    *,
+    gene_cols: list[str],
+    gene_to_species: dict[str, str],
+    species_list: list[str],
+) -> dict[str, int]:
+    genes = []
+    for col in gene_cols:
+        genes.extend(_split_genes(row[col]))
+    by_species = Counter(gene_to_species[g] for g in genes if g in gene_to_species)
+    return {sp: max(int(by_species.get(sp, 0)) - 1, 0) for sp in species_list}
 
-    path = duplication_table_path(results_dir)
-    if path is None:
-        return bundle_from_count_dataframe(
-            pd.DataFrame(columns=["feature_id", *species_list]),
-            species_list,
-            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
-        )
-    gene_to_species, _ = build_gene_maps(results_dir, species_list)
-    df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
-    if df.empty:
-        return bundle_from_count_dataframe(
-            pd.DataFrame(columns=["feature_id", *species_list]),
-            species_list,
-            metadata=pd.DataFrame(columns=["feature_id", "feature_type"]),
-        )
 
-    og_col, node_col, support_col, type_col, gene_cols = _duplication_columns(df)
+def _duplication_metadata_row(
+    *,
+    event_id: str,
+    og_id: str,
+    row: dict,
+    path: Path,
+    node_col: str | None,
+    support_col: str | None,
+    type_col: str | None,
+) -> dict[str, object]:
+    return {
+        "feature_id": event_id,
+        "feature_type": "duplication_event",
+        "parent_orthogroup_id": og_id,
+        "event_id": event_id,
+        "species_tree_node": row[node_col] if node_col else "",
+        "support": row[support_col] if support_col else "",
+        "event_type": row[type_col] if type_col else "",
+        "source_file": str(path),
+    }
+
+
+def _aggregate_duplication_rows(
+    aggregate: dict[str, Counter], species_list: list[str], path: Path
+) -> tuple[list[dict], list[dict]]:
     rows: list[dict] = []
     meta_rows: list[dict] = []
-    aggregate: dict[str, Counter] = defaultdict(Counter)
-    for idx, row in df.iterrows():
-        og_id = _standard_id(row[og_col])
-        if not og_id:
-            continue
-        genes = []
-        for col in gene_cols:
-            genes.extend(_split_genes(row[col]))
-        by_species = Counter(gene_to_species[g] for g in genes if g in gene_to_species)
-        excess = {sp: max(int(by_species.get(sp, 0)) - 1, 0) for sp in species_list}
-        if not any(excess.values()):
-            continue
-        event_id = f"DUP:{og_id}:{idx + 1}"
-        out = {"feature_id": event_id, **excess}
-        rows.append(out)
-        for sp, val in excess.items():
-            aggregate[og_id][sp] += int(val)
-        meta_rows.append(
-            {
-                "feature_id": event_id,
-                "feature_type": "duplication_event",
-                "parent_orthogroup_id": og_id,
-                "event_id": event_id,
-                "species_tree_node": row[node_col] if node_col else "",
-                "support": row[support_col] if support_col else "",
-                "event_type": row[type_col] if type_col else "",
-                "source_file": str(path),
-            }
-        )
-
     for og_id, counts in sorted(aggregate.items()):
         fid = f"DUP_OG:{og_id}"
-        rows.append({"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}})
+        rows.append(
+            {"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}}
+        )
         meta_rows.append(
             {
                 "feature_id": fid,
@@ -377,6 +443,60 @@ def parse_duplications(
                 "source_file": str(path),
             }
         )
+    return rows, meta_rows
+
+
+def parse_duplications(
+    results_dir: str | Path, species_list: list[str]
+) -> FeatureMatrixBundle:
+    """Parse OrthoFinder duplication events into event and OG-burden features."""
+
+    path = duplication_table_path(results_dir)
+    if path is None:
+        return _empty_feature_bundle(species_list)
+    gene_to_species, _ = build_gene_maps(results_dir, species_list)
+    df = pd.read_csv(path, sep="\t", dtype=str).fillna("")
+    if df.empty:
+        return _empty_feature_bundle(species_list)
+
+    og_col, node_col, support_col, type_col, gene_cols = _duplication_columns(df)
+    rows: list[dict] = []
+    meta_rows: list[dict] = []
+    aggregate: dict[str, Counter] = defaultdict(Counter)
+    for idx, row in enumerate(df.to_dict("records"), start=1):
+        og_id = _standard_id(row[og_col])
+        if not og_id:
+            continue
+        excess = _duplication_excess_by_species(
+            row,
+            gene_cols=gene_cols,
+            gene_to_species=gene_to_species,
+            species_list=species_list,
+        )
+        if not any(excess.values()):
+            continue
+        event_id = f"DUP:{og_id}:{idx}"
+        out = {"feature_id": event_id, **excess}
+        rows.append(out)
+        for sp, val in excess.items():
+            aggregate[og_id][sp] += int(val)
+        meta_rows.append(
+            _duplication_metadata_row(
+                event_id=event_id,
+                og_id=og_id,
+                row=row,
+                path=path,
+                node_col=node_col,
+                support_col=support_col,
+                type_col=type_col,
+            )
+        )
+
+    aggregate_rows, aggregate_meta = _aggregate_duplication_rows(
+        aggregate, species_list, path
+    )
+    rows.extend(aggregate_rows)
+    meta_rows.extend(aggregate_meta)
 
     return FeatureMatrixBundle(
         counts=pd.DataFrame(rows, columns=["feature_id", *species_list]),
@@ -405,7 +525,9 @@ def parse_xenologs(
     meta_rows: list[dict] = []
     for og_id, counts in sorted(burdens.items()):
         fid = f"XENOLOG_OG:{og_id}"
-        rows.append({"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}})
+        rows.append(
+            {"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}}
+        )
         meta_rows.append(
             {
                 "feature_id": fid,

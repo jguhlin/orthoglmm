@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
 from orthoglmm.feature_matrix import (
     load_feature_bundle,
@@ -98,9 +96,7 @@ def test_hog_level_selection_auto_all_and_explicit(tmp_path: Path):
 def test_orthogroup_parser_reads_flat_gene_counts(tmp_path: Path):
     _write_orthofinder_fixture(tmp_path)
     (tmp_path / "Orthogroups" / "Orthogroups.GeneCount.tsv").write_text(
-        "Orthogroup\tA\tB\tC\tTotal\n"
-        "OG0001\t2\t1\t1\t4\n"
-        "OG0002\t1\t0\t1\t2\n"
+        "Orthogroup\tA\tB\tC\tTotal\n" "OG0001\t2\t1\t1\t4\n" "OG0002\t1\t0\t1\t2\n"
     )
 
     bundle = parse_orthogroups(tmp_path, ["A", "B", "C"])
@@ -154,7 +150,9 @@ def test_orthofinder_feature_bundle_round_trips(tmp_path: Path):
     assert len(feature_ids) == len(bundle.counts)
     assert counts.shape == (len(bundle.counts), 3)
     assert "OG0001" in feature_ids
-    assert any(meta["feature_type"] == "duplication_event" for meta in metadata.values())
+    assert any(
+        meta["feature_type"] == "duplication_event" for meta in metadata.values()
+    )
     assert Path(paths["feature_manifest"]).exists()
 
 
