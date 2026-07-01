@@ -126,3 +126,21 @@ def test_null_json_loading_warns_and_calibrator_is_stepwise(tmp_path: Path):
         ),
         [1.0, 1.0, 0.2, 0.01],
     )
+
+
+def test_presence_calibrator_load_is_cached(tmp_path: Path):
+    calibrator = tmp_path / "calibrator.json"
+    calibrator.write_text(
+        json.dumps({"presence": {"z": [0.0, 1.0], "p": [1.0, 0.5]}}),
+        encoding="utf-8",
+    )
+    qq._load_presence_calibrator_cached.cache_clear()
+
+    first = qq._load_presence_calibrator(calibrator)
+    calibrator.write_text(
+        json.dumps({"presence": {"z": [0.0, 2.0], "p": [1.0, 0.1]}}),
+        encoding="utf-8",
+    )
+    second = qq._load_presence_calibrator(calibrator)
+
+    assert second == first

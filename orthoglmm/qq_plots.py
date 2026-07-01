@@ -7,6 +7,7 @@ import os
 import re
 import warnings
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TypeAlias
 
@@ -290,7 +291,12 @@ def _eval_stepwise_iso(zv: float, xs: list[float], ys: list[float]) -> float:
 
 
 def _load_presence_calibrator(path: str | Path) -> CalibratorCurve:
-    with open(path, "r") as fh:
+    return _load_presence_calibrator_cached(str(Path(path)))
+
+
+@lru_cache(maxsize=16)
+def _load_presence_calibrator_cached(path: str) -> CalibratorCurve:
+    with Path(path).open("r", encoding="utf-8") as fh:
         cal = json.load(fh)
     pres_map = cal.get("presence") or {}
     xs = [float(v) for v in (pres_map.get("z") or [])]
