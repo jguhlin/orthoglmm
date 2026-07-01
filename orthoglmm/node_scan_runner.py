@@ -391,44 +391,11 @@ def run_node_scan_apply_shards(
     null_paths = _expand_input_paths(node_null_inputs)
     if not null_paths:
         raise ValueError("No node null input files were provided")
-    null_frames: list[pd.DataFrame] = []
-    empty_null_paths: list[Path] = []
-    for path in null_paths:
-        try:
-            frame = pd.read_csv(path)
-        except pd.errors.EmptyDataError:
-            empty_null_paths.append(path)
-            continue
-        if frame.empty:
-            empty_null_paths.append(path)
-            continue
-        null_frames.append(frame)
-    if empty_null_paths:
-        warnings.warn(
-            "Ignoring empty node null input files: "
-            + ", ".join(str(path) for path in empty_null_paths),
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    if not null_frames:
-        raise ValueError(
-            "No node null rows were found in input files: "
-            + ", ".join(str(path) for path in null_paths)
-        )
-    null_df = pd.concat(null_frames, ignore_index=True)
+    null_df = _load_node_null_inputs(null_paths)
     if "phase" in null_df.columns:
         null_df = null_df[null_df["phase"] == "primary"].copy()
 
-    p_values: list[float] = []
-    null_counts: list[int] = []
-    for _, row in summary_df.iterrows():
-        og_id = row.get("orthogroup_id")
-        t_obs = row.get("t_obs")
-        pool = null_df.loc[null_df["orthogroup_id"] == og_id, "t_null"].to_numpy(
-            dtype=float
-        )
-        p_values.append(max_stat_empirical_p(float(t_obs), pool))
-        null_counts.append(int(np.sum(np.isfinite(pool))))
+    p_values, null_counts = _node_scan_apply_pvalues(summary_df, null_df)
     summary_df["p_scan"] = p_values
     summary_df["q_scan_bh"] = bh_fdr(
         summary_df["p_scan"].to_numpy(dtype=float, na_value=np.nan)
@@ -458,3 +425,45 @@ def run_node_scan_apply_shards(
         )
     )
     return outputs
+
+
+def _load_node_null_inputs(null_paths: list[Path]) -> pd.DataFrame:
+    null_frames: list[pd.DataFrame] = []
+    empty_null_paths: list[Path] = []
+    for path in null_paths:
+        try:
+            frame = pd.read_csv(path)
+        except pd.errors.EmptyDataError:
+            empty_null_paths.append(path)
+            continue
+        if frame.empty:
+            empty_null_paths.append(path)
+            continue
+        null_frames.append(frame)
+    if empty_null_paths:
+        warnings.warn(
+            "Ignoring empty node null input files: "
+            + ", ".join(str(path) for path in empty_null_paths),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if not null_frames:
+        raise ValueError(
+            "No node null rows were found in input files: "
+            + ", ".join(str(path) for path in null_paths)
+        )
+    return pd.concat(null_frames, ignore_index=True)
+
+
+def _node_scan_apply_pvalues(
+    summary_df: pd.DataFrame, null_df: pd.DataFrame
+) -> tuple[list[float], list[int]]:
+    p_values: list[float] = []
+    null_counts: list[int] = []
+    for row in summary_df.to_dict("records"):
+        pool = null_df.loc[
+            null_df["orthogroup_id"] == row.get("orthogroup_id"), "t_null"
+        ].to_numpy(dtype=float)
+        p_values.append(max_stat_empirical_p(float(row.get("t_obs")), pool))
+        null_counts.append(int(np.sum(np.isfinite(pool))))
+    return p_values, null_counts
