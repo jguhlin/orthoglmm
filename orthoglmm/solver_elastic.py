@@ -16,10 +16,10 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 from jax import jit  # noqa: E402
-from jax.scipy import optimize  # noqa: E402
 
 from orthoglmm.solver_fallback import _warm_start  # noqa: E402
 from orthoglmm.solver_inference import fixed_effect_stats  # noqa: E402
+from orthoglmm.solver_optim import _run_bfgs_optimizer  # noqa: E402
 from orthoglmm.solver_pql import _log_likelihood  # noqa: E402
 from orthoglmm.solver_types import (  # noqa: E402
     ElasticSolverResult,
@@ -437,14 +437,7 @@ def _run_solver_elastic(init_params, loss_fn, opts: SolverOptions):
     if bool(opts.use_newton):
         return _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts)
 
-    res = optimize.minimize(
-        loss_fn_jit,
-        init_params,
-        method="BFGS",
-        tol=opts.tol,
-        options={"maxiter": opts.maxiter},
-    )
-    return res.x, res, loss_fn
+    return _run_bfgs_optimizer(opts, init_params, loss_fn)
 
 
 def _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts: SolverOptions):
