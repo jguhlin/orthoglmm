@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 import re
 from pathlib import Path
 
@@ -62,6 +62,38 @@ class _DuplicationContext:
     gene_to_species: dict[str, str]
     species_list: list[str]
     path: Path
+
+
+@dataclass(frozen=True)
+class OrthofinderFeatureOptions:
+    include_orthogroups: bool = True
+    include_hogs: bool = True
+    include_duplications: bool = True
+    include_xenologs: bool = True
+    hog_prune_similarity: float = 0.95
+    hog_max_per_parent: int = 0
+    hog_levels: str | list[str] | None = "auto"
+
+
+@dataclass(frozen=True)
+class OrthofinderFeatureRequest:
+    results_dir: str | Path
+    species_list: list[str]
+    options: OrthofinderFeatureOptions | None = None
+
+
+@dataclass(frozen=True)
+class HogParseOptions:
+    prune_similarity: float = 0.95
+    max_per_parent: int = 0
+    levels: str | list[str] | None = None
+
+
+@dataclass(frozen=True)
+class HogParseRequest:
+    results_dir: str | Path
+    species_list: list[str]
+    options: HogParseOptions | None = None
 
 
 def _split_genes(value) -> list[str]:
@@ -332,22 +364,45 @@ def _add_selected_hog_candidate(
         del group[options.max_per_parent :]
 
 
-def parse_hogs(
-    results_dir: str | Path,
-    species_list: list[str],
-    *,
-    prune_similarity: float = 0.95,
-    max_per_parent: int = 0,
-    levels: str | list[str] | None = None,
-) -> FeatureMatrixBundle:
+def _hog_parse_options(overrides: dict) -> HogParseOptions:
+    if not overrides:
+        return HogParseOptions()
+    valid_fields = {field.name for field in fields(HogParseOptions)}
+    unknown = sorted(set(overrides) - valid_fields)
+    if unknown:
+        raise TypeError(f"unexpected HOG option(s): {', '.join(unknown)}")
+    return HogParseOptions(**overrides)
+
+
+def _hog_parse_request_from_args(
+    request_or_results_dir: HogParseRequest | str | Path,
+    species_list: list[str] | None,
+    kwargs: dict,
+) -> HogParseRequest:
+    if isinstance(request_or_results_dir, HogParseRequest):
+        if species_list is not None or kwargs:
+            raise TypeError("HogParseRequest cannot be combined with other arguments")
+        return request_or_results_dir
+    if species_list is None:
+        raise TypeError("missing required argument: species_list")
+    return HogParseRequest(
+        results_dir=request_or_results_dir,
+        species_list=species_list,
+        options=_hog_parse_options(kwargs),
+    )
+
+
+def _parse_hogs_request(request: HogParseRequest) -> FeatureMatrixBundle:
     """Parse OrthoFinder HOG tables into species count features."""
 
+    species_list = request.species_list
+    opts = request.options or HogParseOptions()
     selected: dict[str, list[_HogCandidate]] = defaultdict(list)
     options = _HogSelectionOptions(
-        prune_similarity=float(prune_similarity),
-        max_per_parent=int(max_per_parent or 0),
+        prune_similarity=float(opts.prune_similarity),
+        max_per_parent=int(opts.max_per_parent or 0),
     )
-    for path in hog_table_paths(results_dir, levels=levels):
+    for path in hog_table_paths(request.results_dir, levels=opts.levels):
         for candidate in _iter_hog_candidates(path, species_list):
             _add_selected_hog_candidate(
                 selected,
@@ -365,20 +420,30 @@ def parse_hogs(
         return _empty_feature_bundle(species_list)
     counts = pd.DataFrame(rows)
     metadata = pd.DataFrame(meta_rows)
-    if prune_similarity < 1.0 and not max_per_parent:
+    if opts.prune_similarity < 1.0 and not opts.max_per_parent:
         counts, metadata = prune_redundant_hogs(
-            counts, metadata, species_list, similarity=float(prune_similarity)
+            counts, metadata, species_list, similarity=float(opts.prune_similarity)
         )
     return FeatureMatrixBundle(
         counts=counts, metadata=metadata, species_list=species_list
     )
 
 
-def prune_redundant_hogs(
+def parse_hogs(
+    request_or_results_dir: HogParseRequest | str | Path,
+    species_list: list[str] | None = None,
+    **kwargs,
+) -> FeatureMatrixBundle:
+    """Parse OrthoFinder HOG tables into species count features."""
+
+    request = _hog_parse_request_from_args(request_or_results_dir, species_list, kwargs)
+    return _parse_hogs_request(request)
+
+
+def _prune_redundant_hog_frames(
     counts: pd.DataFrame,
     metadata: pd.DataFrame,
     species_list: list[str],
-    *,
     similarity: float = 0.95,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Drop near-identical nested HOG masks within a parent OG."""
@@ -398,6 +463,21 @@ def prune_redundant_hogs(
         counts[counts["feature_id"].isin(keep_set)].reset_index(drop=True),
         metadata[metadata["feature_id"].isin(keep_set)].reset_index(drop=True),
     )
+
+
+def prune_redundant_hogs(
+    counts: pd.DataFrame,
+    metadata: pd.DataFrame,
+    species_list: list[str],
+    **kwargs,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Drop near-identical nested HOG masks within a parent OG."""
+
+    opts = dict(kwargs)
+    similarity = float(opts.pop("similarity", 0.95))
+    if opts:
+        raise TypeError(f"unexpected prune option(s): {', '.join(sorted(opts))}")
+    return _prune_redundant_hog_frames(counts, metadata, species_list, similarity)
 
 
 def _nonredundant_hog_ids(ids: set[str], context: _HogPruneContext) -> list[str]:
@@ -640,36 +720,44 @@ def _xenolog_rows(
     return rows, meta_rows
 
 
-def load_orthofinder_features(
-    results_dir: str | Path,
-    species_list: list[str],
-    *,
-    include_orthogroups: bool = True,
-    include_hogs: bool = True,
-    include_duplications: bool = True,
-    include_xenologs: bool = True,
-    hog_prune_similarity: float = 0.95,
-    hog_max_per_parent: int = 0,
-    hog_levels: str | list[str] | None = "auto",
+def _orthofinder_feature_options(
+    options: OrthofinderFeatureOptions | None,
+    overrides: dict,
+) -> OrthofinderFeatureOptions:
+    base = options or OrthofinderFeatureOptions()
+    if not overrides:
+        return base
+    valid_fields = {field.name for field in fields(OrthofinderFeatureOptions)}
+    unknown = sorted(set(overrides) - valid_fields)
+    if unknown:
+        raise TypeError(f"unexpected option(s): {', '.join(unknown)}")
+    return replace(base, **overrides)
+
+
+def _load_orthofinder_feature_request(
+    request: OrthofinderFeatureRequest,
 ) -> FeatureMatrixBundle:
     """Load all requested OrthoFinder-derived feature classes."""
 
+    results_dir = request.results_dir
+    species_list = request.species_list
+    opts = request.options or OrthofinderFeatureOptions()
     bundles: list[FeatureMatrixBundle] = []
-    if include_orthogroups:
+    if opts.include_orthogroups:
         bundles.append(parse_orthogroups(results_dir, species_list))
-    if include_hogs:
+    if opts.include_hogs:
         bundles.append(
             parse_hogs(
                 results_dir,
                 species_list,
-                prune_similarity=hog_prune_similarity,
-                max_per_parent=int(hog_max_per_parent or 0),
-                levels=hog_levels,
+                prune_similarity=opts.hog_prune_similarity,
+                max_per_parent=int(opts.hog_max_per_parent or 0),
+                levels=opts.hog_levels,
             )
         )
-    if include_duplications:
+    if opts.include_duplications:
         bundles.append(parse_duplications(results_dir, species_list))
-    if include_xenologs:
+    if opts.include_xenologs:
         bundles.append(parse_xenologs(results_dir, species_list))
 
     count_parts = [b.counts for b in bundles if not b.counts.empty]
@@ -685,3 +773,37 @@ def load_orthofinder_features(
         metadata=pd.concat(meta_parts, ignore_index=True),
         species_list=species_list,
     )
+
+
+def _orthofinder_feature_request_from_args(
+    request_or_results_dir: OrthofinderFeatureRequest | str | Path,
+    species_list: list[str] | None,
+    kwargs: dict,
+) -> OrthofinderFeatureRequest:
+    if isinstance(request_or_results_dir, OrthofinderFeatureRequest):
+        if species_list is not None or kwargs:
+            raise TypeError(
+                "OrthofinderFeatureRequest cannot be combined with other arguments"
+            )
+        return request_or_results_dir
+    if species_list is None:
+        raise TypeError("missing required argument: species_list")
+    options = kwargs.pop("options", None)
+    return OrthofinderFeatureRequest(
+        results_dir=request_or_results_dir,
+        species_list=species_list,
+        options=_orthofinder_feature_options(options, kwargs),
+    )
+
+
+def load_orthofinder_features(
+    request_or_results_dir: OrthofinderFeatureRequest | str | Path,
+    species_list: list[str] | None = None,
+    **kwargs,
+) -> FeatureMatrixBundle:
+    """Load all requested OrthoFinder-derived feature classes."""
+
+    request = _orthofinder_feature_request_from_args(
+        request_or_results_dir, species_list, kwargs
+    )
+    return _load_orthofinder_feature_request(request)

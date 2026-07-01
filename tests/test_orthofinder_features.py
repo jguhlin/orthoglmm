@@ -10,6 +10,10 @@ from orthoglmm.feature_matrix import (
     write_feature_bundle,
 )
 from orthoglmm.orthofinder_features import (
+    HogParseOptions,
+    HogParseRequest,
+    OrthofinderFeatureOptions,
+    OrthofinderFeatureRequest,
     hog_table_paths,
     load_orthofinder_features,
     parse_duplications,
@@ -80,6 +84,20 @@ def test_hog_parser_can_cap_representatives_per_parent(tmp_path: Path):
         bundle.metadata["parent_orthogroup_id"].eq("OG0001"), "feature_id"
     ].tolist()
     assert len(og1) == 2
+
+
+def test_hog_parser_accepts_request_object(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path)
+    request = HogParseRequest(
+        results_dir=tmp_path,
+        species_list=["A", "B", "C"],
+        options=HogParseOptions(levels="N0", max_per_parent=1),
+    )
+
+    bundle = parse_hogs(request)
+
+    assert set(bundle.metadata["source_level"]) == {"N0"}
+    assert len(bundle.metadata["parent_orthogroup_id"].unique()) == len(bundle.counts)
 
 
 def test_hog_level_selection_auto_all_and_explicit(tmp_path: Path):
@@ -154,6 +172,46 @@ def test_orthofinder_feature_bundle_round_trips(tmp_path: Path):
         meta["feature_type"] == "duplication_event" for meta in metadata.values()
     )
     assert Path(paths["feature_manifest"]).exists()
+
+
+def test_orthofinder_loader_accepts_options_object(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path / "Results")
+    options = OrthofinderFeatureOptions(
+        include_orthogroups=False,
+        include_hogs=True,
+        include_duplications=False,
+        include_xenologs=False,
+        hog_levels="N0",
+    )
+
+    bundle = load_orthofinder_features(
+        OrthofinderFeatureRequest(
+            results_dir=tmp_path / "Results",
+            species_list=["A", "B", "C"],
+            options=options,
+        )
+    )
+
+    assert set(bundle.metadata["feature_type"]) == {"hog"}
+    assert bundle.counts["feature_id"].str.startswith("HOG:N0:").all()
+
+
+def test_orthofinder_loader_keyword_overrides_preserve_compatibility(tmp_path: Path):
+    _write_orthofinder_fixture(tmp_path / "Results")
+
+    bundle = load_orthofinder_features(
+        tmp_path / "Results",
+        ["A", "B", "C"],
+        include_orthogroups=False,
+        include_hogs=False,
+        include_duplications=True,
+        include_xenologs=False,
+    )
+
+    assert set(bundle.metadata["feature_type"]) == {
+        "duplication_event",
+        "duplication_orthogroup",
+    }
 
 
 def test_feature_mode_specs_use_feature_type():
