@@ -585,9 +585,8 @@ def test_solve_for_feature_row_reuses_duplicate_exact_response(monkeypatch):
     ridge_mod._EXACT_RESPONSE_RESULT_CACHE.clear()
 
 
-def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch):
+def test_solver_result_row_marks_weighted_success():
     assert _solver_result_row is solver_result_row
-    assert _solve_for_predictors is package_solve_for_predictors
 
     row = _solver_result_row(
         orthogroup_id="OG1",
@@ -623,6 +622,8 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
     assert row["z_score_weighted"] == 2.0
     assert row["z_score_unweighted"] == -0.5
 
+
+def test_solver_result_row_marks_failed_rows():
     failed = _solver_result_row(
         orthogroup_id="OG_bad",
         test_mode="presence_absence",
@@ -655,6 +656,8 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
     assert failed["convergence_warning"] is True
     assert failed["convergence_status"] == "failed"
 
+
+def test_solver_result_row_marks_not_testable_rows():
     not_testable = _solver_result_row(
         orthogroup_id="OG_constant",
         test_mode="presence_absence",
@@ -688,7 +691,38 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
     assert not_testable["solver_condition"] == "not_testable_constant_feature"
     assert not_testable["nearly_fixed"] is True
 
-    import scripts.run_ridge_solver as rrs
+
+def _fake_predictor_prep() -> dict:
+    return {
+        "phenotype": np.array([1.0, 0.0, 1.0]),
+        "phylo_cov": np.eye(3),
+        "busco": np.array([0.9, 0.8, 0.7]),
+        "covariates": np.ones((3, 1)),
+        "pc_covariates": None,
+        "bridge_weights": np.array([0.4, 0.5, 0.6]),
+        "n_eff": 3.0,
+    }
+
+
+def _assert_fake_predictor_rows(rows: list[dict]) -> None:
+    assert [row["test_mode"] for row in rows] == ["presence_absence", "copy_number"]
+    assert [row["model_family"] for row in rows] == ["bernoulli", "poisson"]
+    assert [row["direction"] for row in rows] == ["enriched", "enriched"]
+    assert [row["n_species"] for row in rows] == [3, 3]
+    assert [row["n_trait_positive"] for row in rows] == [2, 2]
+    assert [row["n_trait_negative"] for row in rows] == [1, 1]
+    assert rows[0]["feature_prevalence"] == pytest.approx(2 / 3)
+    assert rows[1]["copy_number_mean"] == pytest.approx(1.0)
+    assert rows[0]["nearly_fixed"] is True
+    assert rows[0]["low_effective_sample"] is False
+    assert [row["solver_method"] for row in rows] == ["bernoulli", "poisson"]
+    assert all(row["bridge_applied"] for row in rows)
+    assert all(row["z_score_weighted"] == 3.0 for row in rows)
+    assert all(row["z_score_unweighted"] == 1.0 for row in rows)
+
+
+def test_solve_for_predictors_with_fake_solver(monkeypatch):
+    assert _solve_for_predictors is package_solve_for_predictors
 
     assembled = {}
 
@@ -718,19 +752,10 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
             "transform": "none",
         }
 
-    prep = {
-        "phenotype": np.array([1.0, 0.0, 1.0]),
-        "phylo_cov": np.eye(3),
-        "busco": np.array([0.9, 0.8, 0.7]),
-        "covariates": np.ones((3, 1)),
-        "pc_covariates": None,
-        "bridge_weights": np.array([0.4, 0.5, 0.6]),
-        "n_eff": 3.0,
-    }
     rows = _solve_for_predictors(
         orthogroup_id="OG9",
         predictors=(np.array([1, 0, 1]), np.array([2, 0, 1])),
-        prep=prep,
+        prep=_fake_predictor_prep(),
         ridge_lambda=0.5,
         neff_threshold=1.0,
         rho=0.2,
@@ -739,20 +764,7 @@ def test_solver_result_row_and_solve_for_predictors_with_fake_solver(monkeypatch
         solver_func=fake_solver,
     )
 
-    assert [row["test_mode"] for row in rows] == ["presence_absence", "copy_number"]
-    assert [row["model_family"] for row in rows] == ["bernoulli", "poisson"]
-    assert [row["direction"] for row in rows] == ["enriched", "enriched"]
-    assert [row["n_species"] for row in rows] == [3, 3]
-    assert [row["n_trait_positive"] for row in rows] == [2, 2]
-    assert [row["n_trait_negative"] for row in rows] == [1, 1]
-    assert rows[0]["feature_prevalence"] == pytest.approx(2 / 3)
-    assert rows[1]["copy_number_mean"] == pytest.approx(1.0)
-    assert rows[0]["nearly_fixed"] is True
-    assert rows[0]["low_effective_sample"] is False
-    assert [row["solver_method"] for row in rows] == ["bernoulli", "poisson"]
-    assert all(row["bridge_applied"] for row in rows)
-    assert all(row["z_score_weighted"] == 3.0 for row in rows)
-    assert all(row["z_score_unweighted"] == 1.0 for row in rows)
+    _assert_fake_predictor_rows(rows)
     assert [call["family"] for call in calls] == [
         "bernoulli",
         "bernoulli",
@@ -1164,7 +1176,7 @@ def test_feature_matrix_stream_resume_skips_completed_without_solving(
     assert [row["orthogroup_id"] for row in rows] == ["OG1", "OG2"]
 
 
-def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
+def _write_reverse_score_feature_inputs(tmp_path: Path) -> tuple[Path, Path]:
     matrix = tmp_path / "features.tsv"
     matrix.write_text(
         "feature_id\tA\tB\tC\tD\tE\tF\n"
@@ -1178,7 +1190,11 @@ def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
         "DUP1\tduplication_event\tOG1\n",
         encoding="utf-8",
     )
-    prep = {
+    return matrix, metadata
+
+
+def _reverse_score_prep() -> dict:
+    return {
         "species_list": ["A", "B", "C", "D", "E", "F"],
         "phenotype": np.array([0, 0, 1, 1, 1, 0], dtype=float),
         "phylo_cov": np.eye(6),
@@ -1188,7 +1204,10 @@ def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
         "bridge_weights": np.ones(6, dtype=float),
         "n_eff": 6.0,
     }
-    args = Namespace(
+
+
+def _reverse_score_feature_args(tmp_path: Path, matrix: Path, metadata: Path) -> Namespace:
+    return Namespace(
         feature_matrix=str(matrix),
         feature_metadata=str(metadata),
         feature_matrix_sep="\t",
@@ -1210,12 +1229,10 @@ def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
         screen_batch_size=2,
     )
 
-    rows, n_features, generated = run_feature_matrix(
-        args,
-        prep,
-        rho=0.1,
-        progress_logger=type("Logger", (), {"put": lambda self, msg: True})(),
-    )
+
+def _scalar_reverse_score_feature_rows(
+    matrix: Path, metadata: Path, prep: dict, args: Namespace
+) -> list[dict]:
     scalar = []
     feature_ids, counts, metadata_by_id = load_feature_bundle(
         matrix, prep["species_list"], metadata_path=metadata, sep="\t"
@@ -1236,9 +1253,10 @@ def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
                 max_pql_dim=args.max_pql_dim,
             )
         )
+    return scalar
 
-    assert n_features == 2
-    assert generated == {}
+
+def _assert_reverse_score_rows_match_batch(rows: list[dict], scalar: list[dict]) -> None:
     assert [row["orthogroup_id"] for row in rows] == [
         row["orthogroup_id"] for row in scalar
     ]
@@ -1249,6 +1267,24 @@ def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
                 assert row[key] == pytest.approx(scalar_row[key])
             else:
                 assert np.isnan(row[key])
+
+
+def test_feature_matrix_reverse_score_batch_matches_scalar_rows(tmp_path: Path):
+    matrix, metadata = _write_reverse_score_feature_inputs(tmp_path)
+    prep = _reverse_score_prep()
+    args = _reverse_score_feature_args(tmp_path, matrix, metadata)
+
+    rows, n_features, generated = run_feature_matrix(
+        args,
+        prep,
+        rho=0.1,
+        progress_logger=type("Logger", (), {"put": lambda self, msg: True})(),
+    )
+    scalar = _scalar_reverse_score_feature_rows(matrix, metadata, prep, args)
+
+    assert n_features == 2
+    assert generated == {}
+    _assert_reverse_score_rows_match_batch(rows, scalar)
 
 
 def test_run_on_tree_uses_generated_predictors_and_skips_one_class(
