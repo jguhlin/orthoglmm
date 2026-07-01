@@ -65,14 +65,7 @@ def _apply_node_isotonic_calibrator(
     nodes_df: pd.DataFrame, node_calibrator: str | None
 ) -> None:
     try:
-        if not node_calibrator or not os.path.exists(node_calibrator):
-            return
-        with open(node_calibrator, "r") as fh:
-            cal = json.load(fh)
-        node_map = cal.get("node") or {}
-        xs = list(map(float, node_map.get("z", []) or []))
-        ys = list(map(float, node_map.get("p", []) or []))
-        mapping = (xs, ys) if xs and ys and len(xs) == len(ys) else None
+        mapping = _load_node_isotonic_mapping(node_calibrator)
         if mapping is None:
             return
         nodes_df["clade_p_calibrated_iso"] = nodes_df.apply(
@@ -88,16 +81,42 @@ def _apply_node_isotonic_calibrator(
         )
 
 
-def _pooled_node_null_pvalues(recs: list) -> np.ndarray:
-    pooled_null: list[float] = []
+def _load_node_isotonic_mapping(
+    node_calibrator: str | None,
+) -> tuple[list[float], list[float]] | None:
+    if not node_calibrator or not os.path.exists(node_calibrator):
+        return None
+    with open(node_calibrator, "r", encoding="utf-8") as fh:
+        return _node_isotonic_mapping_from_payload(json.load(fh))
+
+
+def _node_isotonic_mapping_from_payload(
+    payload: dict,
+) -> tuple[list[float], list[float]] | None:
+    node_map = payload.get("node") or {}
+    xs = _float_values(node_map.get("z", []) or [])
+    ys = _float_values(node_map.get("p", []) or [])
+    if not xs or not ys or len(xs) != len(ys):
+        return None
+    return xs, ys
+
+
+def _float_values(values) -> list[float]:
+    return [float(value) for value in values]
+
+
+def _iter_node_null_pvalues(recs: list):
     for rec in recs:
-        nc = rec.get("node_canary_null") or {}
-        for value in nc.get("pvals") or []:
-            try:
-                pooled_null.append(float(value))
-            except (TypeError, ValueError):
-                continue
-    pooled_null_arr = pd.to_numeric(pd.Series(pooled_null), errors="coerce").to_numpy(
+        yield from _node_null_pvalues_for_record(rec)
+
+
+def _node_null_pvalues_for_record(rec) -> list:
+    return (rec.get("node_canary_null") or {}).get("pvals") or []
+
+
+def _pooled_node_null_pvalues(recs: list) -> np.ndarray:
+    raw_values = list(_iter_node_null_pvalues(recs))
+    pooled_null_arr = pd.to_numeric(pd.Series(raw_values), errors="coerce").to_numpy(
         dtype=float
     )
     return pooled_null_arr[valid_p_mask(pooled_null_arr)]
