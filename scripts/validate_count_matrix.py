@@ -10,10 +10,17 @@ This is a lightweight sanity checker for matrix mode. It verifies that:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+
+@dataclass(frozen=True)
+class _CountMatrixHeader:
+    id_col: str
+    species_cols: list[str]
 
 
 def _load_species_list(path: str) -> list[str]:
@@ -22,6 +29,66 @@ def _load_species_list(path: str) -> list[str]:
         for line in Path(path).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def _read_count_matrix_header(count_matrix: str, sep: str | None) -> _CountMatrixHeader | None:
+    header = pd.read_csv(count_matrix, sep=sep, engine="python", nrows=0)
+    if header.shape[1] < 2:
+        print("ERROR: count matrix must have at least 2 columns (ID + one species)")
+        return None
+    return _CountMatrixHeader(
+        id_col=str(header.columns[0]),
+        species_cols=[str(column) for column in header.columns[1:]],
+    )
+
+
+def _print_species_alignment(species_list: list[str], species_cols: list[str]) -> None:
+    present = set(species_cols)
+    missing = [sp for sp in species_list if sp not in present]
+    extra = [column for column in species_cols if column not in species_list]
+
+    print(f"Species in species_list: {len(species_list)}")
+    print(f"Species missing from matrix: {len(missing)}")
+    if missing:
+        print("  Missing (first 10):", ", ".join(missing[:10]))
+    print(f"Extra species columns not in species_list: {len(extra)}")
+    if extra:
+        print("  Extra (first 10):", ", ".join(extra[:10]))
+
+
+def _validate_count_values(
+    count_matrix: str, sep: str | None, species_cols: list[str]
+) -> bool | None:
+    saw_negative = False
+    for chunk in pd.read_csv(count_matrix, sep=sep, engine="python", chunksize=20000):
+        try:
+            counts = chunk[species_cols].to_numpy(dtype=float)
+        except ValueError:
+            print("ERROR: count matrix contains non-numeric count values")
+            return None
+        if not np.isfinite(counts).all():
+            print("ERROR: count matrix contains NaN or infinite values")
+            return None
+        if (counts < 0).any():
+            saw_negative = True
+    return saw_negative
+
+
+def _print_phenotype_species_check(
+    phenotype_file: str, phenotype_species_col: str, species_list: list[str]
+) -> None:
+    ph = pd.read_csv(phenotype_file, sep=None, engine="python")
+    if phenotype_species_col not in ph.columns:
+        print(
+            f"WARNING: phenotype file missing '{phenotype_species_col}' column; skipping phenotype cross-check"
+        )
+        return
+
+    ph_species = set(ph[phenotype_species_col].astype(str))
+    missing_in_pheno = [sp for sp in species_list if sp not in ph_species]
+    print(f"Species missing from phenotype table: {len(missing_in_pheno)}")
+    if missing_in_pheno:
+        print("  Missing (first 10):", ", ".join(missing_in_pheno[:10]))
 
 
 def validate_count_matrix(
@@ -36,57 +103,24 @@ def validate_count_matrix(
         print("ERROR: species_list is empty")
         return 1
 
-    header = pd.read_csv(count_matrix, sep=sep, engine="python", nrows=0)
-    if header.shape[1] < 2:
-        print("ERROR: count matrix must have at least 2 columns (ID + one species)")
+    header = _read_count_matrix_header(count_matrix, sep)
+    if header is None:
         return 1
 
-    id_col = header.columns[0]
-    species_cols = list(header.columns[1:])
+    print(f"ID column: {header.id_col}")
+    print(f"Species columns in matrix: {len(header.species_cols)}")
+    _print_species_alignment(species_list, header.species_cols)
 
-    print(f"ID column: {id_col}")
-    print(f"Species columns in matrix: {len(species_cols)}")
-
-    present = set(species_cols)
-    missing = [sp for sp in species_list if sp not in present]
-    extra = [c for c in species_cols if c not in species_list]
-
-    print(f"Species in species_list: {len(species_list)}")
-    print(f"Species missing from matrix: {len(missing)}")
-    if missing:
-        print("  Missing (first 10):", ", ".join(missing[:10]))
-    print(f"Extra species columns not in species_list: {len(extra)}")
-    if extra:
-        print("  Extra (first 10):", ", ".join(extra[:10]))
-
-    saw_negative = False
-    for chunk in pd.read_csv(count_matrix, sep=sep, engine="python", chunksize=20000):
-        try:
-            counts = chunk[species_cols].to_numpy(dtype=float)
-        except ValueError:
-            print("ERROR: count matrix contains non-numeric count values")
-            return 1
-        if not np.isfinite(counts).all():
-            print("ERROR: count matrix contains NaN or infinite values")
-            return 1
-        if (counts < 0).any():
-            saw_negative = True
+    saw_negative = _validate_count_values(count_matrix, sep, header.species_cols)
+    if saw_negative is None:
+        return 1
     if saw_negative:
         print("WARNING: count matrix contains negative values")
 
-    # Optional phenotype check
     if phenotype_file:
-        ph = pd.read_csv(phenotype_file, sep=None, engine="python")
-        if phenotype_species_col not in ph.columns:
-            print(
-                f"WARNING: phenotype file missing '{phenotype_species_col}' column; skipping phenotype cross-check"
-            )
-        else:
-            ph_species = set(ph[phenotype_species_col].astype(str))
-            missing_in_pheno = [sp for sp in species_list if sp not in ph_species]
-            print(f"Species missing from phenotype table: {len(missing_in_pheno)}")
-            if missing_in_pheno:
-                print("  Missing (first 10):", ", ".join(missing_in_pheno[:10]))
+        _print_phenotype_species_check(
+            phenotype_file, phenotype_species_col, species_list
+        )
 
     print("Validation complete.")
     return 0
