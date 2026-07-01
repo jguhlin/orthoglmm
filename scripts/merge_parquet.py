@@ -10,30 +10,30 @@ from __future__ import annotations
 
 import argparse
 import glob
+from importlib.util import find_spec
 from pathlib import Path
-from typing import List
 
 
-def _iter_input_paths(patterns: List[str]) -> list[Path]:
+def _iter_input_paths(patterns: list[str]) -> list[Path]:
     """Expand directories/globs into a deduplicated, sorted file list."""
 
     seen: dict[Path, Path] = {}
     for pattern in patterns:
-        path = Path(pattern)
-        matches: list[Path] = []
-        if path.is_dir():
-            matches = sorted(path.glob("*.parquet"))
-        else:
-            globbed = [Path(p) for p in glob.glob(pattern)]
-            if globbed:
-                matches = sorted(globbed)
-            elif path.exists():
-                matches = [path]
-        for match in matches:
+        for match in _input_matches(pattern):
             if match.is_file():
                 seen.setdefault(match.resolve(), match)
     ordered = [seen[key] for key in sorted(seen.keys())]
     return ordered
+
+
+def _input_matches(pattern: str) -> list[Path]:
+    path = Path(pattern)
+    if path.is_dir():
+        return sorted(path.glob("*.parquet"))
+    globbed = [Path(p) for p in glob.glob(pattern)]
+    if globbed:
+        return sorted(globbed)
+    return [path] if path.exists() else []
 
 
 def _validate_merge_request(inputs: list[Path], output: Path, overwrite: bool) -> None:
@@ -98,12 +98,10 @@ def merge_parquet(
 ) -> None:
     _validate_merge_request(inputs, output, overwrite)
 
-    try:
-        import pyarrow.parquet as pq  # type: ignore
-    except ImportError as exc:  # pragma: no cover - pyarrow is part of the pixi env
+    if find_spec("pyarrow.parquet") is None:  # pragma: no cover - pyarrow is in pixi
         raise SystemExit(
             "pyarrow is required to merge Parquet shards; install pyarrow and retry."
-        ) from exc
+        )
 
     total_rows = _write_tables(inputs, output, source_column, compression)
     print(f"Wrote {total_rows} rows to {output}")
