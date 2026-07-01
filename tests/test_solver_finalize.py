@@ -7,12 +7,12 @@ import numpy as np
 import pytest
 
 from orthoglmm.solver_finalize import (
-    _apply_optional_firth,
     _safe_neff,
     _solver_message,
+    finalize_solver_result,
 )
 from orthoglmm.solver_firth import FirthCorrection
-from orthoglmm.solver_fit import InitialFitState, PreparedFitInputs
+from orthoglmm.solver_fit import InitialFitState, PqlFitState, PreparedFitInputs
 from orthoglmm.solver_types import SolverOptions
 
 
@@ -62,7 +62,7 @@ def test_safe_neff_handles_numerical_failures_without_swallowing_interrupts(
         _safe_neff(prepared)
 
 
-def test_apply_optional_firth_forwards_prepared_state(monkeypatch):
+def test_finalize_solver_result_forwards_prepared_state_to_firth(monkeypatch):
     captured = {}
 
     def fake_apply_firth_refit(**kwargs):
@@ -81,6 +81,18 @@ def test_apply_optional_firth_forwards_prepared_state(monkeypatch):
         "orthoglmm.solver_finalize.apply_firth_refit",
         fake_apply_firth_refit,
     )
+    monkeypatch.setattr(
+        "orthoglmm.solver_finalize._pql_grad_hess_dynamic",
+        lambda params, *_args: (
+            0.0,
+            jnp.zeros_like(params),
+            jnp.eye(params.shape[0], dtype=jnp.float64),
+        ),
+    )
+    monkeypatch.setattr(
+        "orthoglmm.solver_finalize.beta_variance_from_hessian",
+        lambda **_kwargs: (0.25, True),
+    )
     prepared = _prepared_inputs()
     initial = InitialFitState(
         warm_start=np.array([0.1, 0.2]),
@@ -88,23 +100,24 @@ def test_apply_optional_firth_forwards_prepared_state(monkeypatch):
         ridge_lambda_cov=0.1,
         focal_ridge_lambda=1e-4,
     )
+    pql_fit = PqlFitState(
+        params=jnp.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0], dtype=jnp.float64),
+        optimizer_result=SimpleNamespace(success=True, nit=3, fun=1.25, message="ok"),
+        dynamic_args=(),
+    )
 
-    result = _apply_optional_firth(
+    result = finalize_solver_result(
         family="bernoulli",
         opts=SolverOptions(),
         prepared=prepared,
         initial=initial,
-        best_np=np.array([0.1, 0.2]),
-        alpha_hat=0.1,
-        beta_hat=0.2,
-        se_beta=0.3,
-        z_beta=0.4,
-        wald_p=0.5,
-        hessian_ok=True,
-        max_grad=0.01,
+        pql_fit=pql_fit,
     )
 
-    assert result == (2.0, 3.0, 0.4, 7.5, 0.001, 0.2, "firth_refit")
+    assert result.alpha == 2.0
+    assert result.beta == 3.0
+    assert result.message == "ok|firth_refit"
+    assert result.max_grad == 0.2
     assert captured["x"] is prepared.x
     assert captured["warm"] is initial.warm_start
     assert captured["n_cov"] == 0

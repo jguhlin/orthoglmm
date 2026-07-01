@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -30,6 +31,28 @@ from orthoglmm.solver_utils import (  # noqa: E402
 )
 
 Family = Literal["bernoulli", "poisson"]
+
+
+@dataclass(frozen=True)
+class _FinalEffects:
+    alpha: float
+    beta: float
+    se_beta: float
+    z_beta: float
+    wald_p: float
+    max_grad: float
+    firth_status: str | None = None
+
+
+@dataclass(frozen=True)
+class _FirthEffectRequest:
+    family: Family
+    opts: SolverOptions
+    prepared: PreparedFitInputs
+    initial: InitialFitState
+    best_np: np.ndarray
+    hessian_ok: bool
+    effects: _FinalEffects
 
 
 def finalize_solver_result(
@@ -62,86 +85,75 @@ def finalize_solver_result(
 
     alpha_hat, beta_hat, se_beta, z_beta, wald_p = fixed_effect_stats(best_np, var_beta)
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
-    alpha_hat, beta_hat, se_beta, z_beta, wald_p, max_grad, firth_status = (
-        _apply_optional_firth(
+    effects = _apply_firth_to_effects(
+        _FirthEffectRequest(
             family=family,
             opts=opts,
             prepared=prepared,
             initial=initial,
             best_np=best_np,
-            alpha_hat=alpha_hat,
-            beta_hat=beta_hat,
-            se_beta=se_beta,
-            z_beta=z_beta,
-            wald_p=wald_p,
             hessian_ok=hessian_ok,
-            max_grad=max_grad,
+            effects=_FinalEffects(
+                alpha=alpha_hat,
+                beta=beta_hat,
+                se_beta=se_beta,
+                z_beta=z_beta,
+                wald_p=wald_p,
+                max_grad=max_grad,
+            ),
         )
     )
 
     return SolverResult(
         **solver_effect_fields(
-            alpha=alpha_hat,
-            beta=beta_hat,
+            alpha=effects.alpha,
+            beta=effects.beta,
             sigma_phylo=sigma_phylo,
-            se_beta=se_beta,
-            z_beta=z_beta,
-            wald_p=wald_p,
+            se_beta=effects.se_beta,
+            z_beta=effects.z_beta,
+            wald_p=effects.wald_p,
         ),
         neff=_safe_neff(prepared),
         success=bool(res.success),
         converged=converged,
-        max_grad=max_grad,
+        max_grad=effects.max_grad,
         n_iter=int(getattr(res, "nit", 0)),
         fun=float(res.fun),
         hessian_ok=hessian_ok,
-        message=_solver_message(res, firth_status),
+        message=_solver_message(res, effects.firth_status),
     )
 
 
-def _apply_optional_firth(
-    *,
-    family: Family,
-    opts: SolverOptions,
-    prepared: PreparedFitInputs,
-    initial: InitialFitState,
-    best_np: np.ndarray,
-    alpha_hat: float,
-    beta_hat: float,
-    se_beta: float,
-    z_beta: float,
-    wald_p: float,
-    hessian_ok: bool,
-    max_grad: float,
-) -> tuple[float, float, float, float, float, float, str | None]:
+def _apply_firth_to_effects(request: _FirthEffectRequest) -> _FinalEffects:
+    effects = request.effects
     firth = apply_firth_refit(
-        family=family,
-        opts=opts,
-        alpha_hat=alpha_hat,
-        beta_hat=beta_hat,
-        se_beta=se_beta,
-        z_beta=z_beta,
-        wald_p=wald_p,
-        hessian_ok=hessian_ok,
-        max_grad=max_grad,
-        x=prepared.x,
-        y=prepared.y,
-        mask=prepared.mask,
-        warm=initial.warm_start,
-        best_np=best_np,
-        n_cov=prepared.n_covariates,
-        covariates=prepared.covariates,
-        offset=prepared.offset,
-        weights=prepared.weights,
+        family=request.family,
+        opts=request.opts,
+        alpha_hat=effects.alpha,
+        beta_hat=effects.beta,
+        se_beta=effects.se_beta,
+        z_beta=effects.z_beta,
+        wald_p=effects.wald_p,
+        hessian_ok=request.hessian_ok,
+        max_grad=effects.max_grad,
+        x=request.prepared.x,
+        y=request.prepared.y,
+        mask=request.prepared.mask,
+        warm=request.initial.warm_start,
+        best_np=request.best_np,
+        n_cov=request.prepared.n_covariates,
+        covariates=request.prepared.covariates,
+        offset=request.prepared.offset,
+        weights=request.prepared.weights,
     )
-    return (
-        firth.alpha,
-        firth.beta,
-        firth.se,
-        firth.z,
-        firth.wald_p,
-        firth.max_grad,
-        firth.status,
+    return _FinalEffects(
+        alpha=firth.alpha,
+        beta=firth.beta,
+        se_beta=firth.se,
+        z_beta=firth.z,
+        wald_p=firth.wald_p,
+        max_grad=firth.max_grad,
+        firth_status=firth.status,
     )
 
 
