@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from orthoglmm.solver_robust import (
+    RawSolverInputs,
     _finite_solver_inputs,
     run_null_permutations,
     solve_glmm_robust,
@@ -17,12 +18,14 @@ def test_finite_solver_inputs_filters_all_nonfinite_inputs():
     weights = np.array([1.0, 1.0, 1.0, 1.0, np.nan])
 
     x_out, y_out, p_out, offset_out, cov_out, weights_out, diag = _finite_solver_inputs(
-        x,
-        y,
-        np.eye(5),
-        np.arange(5, dtype=float),
-        covariates,
-        weights,
+        RawSolverInputs(
+            x=x,
+            y=y,
+            P_cov=np.eye(5),
+            offset=np.arange(5, dtype=float),
+            covariates=covariates,
+            weights=weights,
+        )
     )
 
     np.testing.assert_allclose(x_out, [0.0])

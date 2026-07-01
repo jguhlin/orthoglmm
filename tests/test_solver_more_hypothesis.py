@@ -331,8 +331,6 @@ def test_solve_glmm_robust_factor_cache_preserves_repeated_results():
 
 def test_solve_glmm_robust_factor_cache_distinguishes_same_shape_covariances():
     solver._PHYLO_FACTOR_CACHE.clear()
-    x = np.linspace(-1.0, 1.0, 10)
-    y = 0.2 + 0.5 * x
     P1 = 0.20 * np.ones((10, 10)) + 0.80 * np.eye(10)
     P2 = 0.45 * np.ones((10, 10)) + 0.55 * np.eye(10)
 

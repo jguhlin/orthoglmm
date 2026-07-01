@@ -49,6 +49,75 @@ class RobustInputs:
     response_transform: str | None
 
 
+@dataclass(frozen=True)
+class RawSolverInputs:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class RobustPrepareInput:
+    x_pheno: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+    family: Family
+    options: SolverOptions
+
+
+@dataclass(frozen=True)
+class FiniteSolverInputs:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+    diagnostics: dict
+
+    def as_tuple(
+        self,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+        dict,
+    ]:
+        return (
+            self.x,
+            self.y,
+            self.P_cov,
+            self.offset,
+            self.covariates,
+            self.weights,
+            self.diagnostics,
+        )
+
+    def __iter__(self):
+        return iter(self.as_tuple())
+
+
+@dataclass(frozen=True)
+class FiniteMaskContext:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+    mask: np.ndarray
+    diagnostics: dict
+
+
 @dataclass
 class PaddedPqlInputs:
     x: np.ndarray
@@ -59,6 +128,19 @@ class PaddedPqlInputs:
     weights: np.ndarray
     mask: np.ndarray
     pql_dim: int
+
+
+@dataclass(frozen=True)
+class RidgePathRequest:
+    robust: RobustInputs
+    ridge_lambda: float
+    n_eff: float
+    method: str
+    note: str
+    rho_blend: float
+    solver_method: str
+    solver_condition: str
+    extra_fields: dict | None = None
 
 
 def _failed_solver_result(
@@ -98,76 +180,106 @@ def _failed_solver_result(
     }
 
 
-def _finite_solver_inputs(
-    x_vec: np.ndarray,
-    y_vec: np.ndarray,
-    P_cov: np.ndarray,
-    offset: Optional[np.ndarray],
-    covariates: Optional[np.ndarray],
-    weights: Optional[np.ndarray],
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    Optional[np.ndarray],
-    Optional[np.ndarray],
-    Optional[np.ndarray],
-    dict,
-]:
-    n_input = int(y_vec.shape[0])
-    if x_vec.shape[0] != n_input:
-        raise ValueError(f"x_pheno length {x_vec.shape[0]} != y length {n_input}")
+def _observed_vector(name: str, values: np.ndarray) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional")
+    return arr
+
+
+def _checked_observation_covariance(P_cov: np.ndarray, n_input: int) -> np.ndarray:
     P_arr = np.asarray(P_cov, dtype=np.float64)
     if P_arr.shape != (n_input, n_input):
         raise ValueError(f"P_cov shape {P_arr.shape} does not match n={n_input}")
+    return P_arr
+
+
+def _optional_observed_vector(
+    name: str, values: np.ndarray | None, n_input: int
+) -> tuple[np.ndarray | None, np.ndarray]:
+    if values is None:
+        return None, np.ones(n_input, dtype=bool)
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    if arr.shape[0] != n_input:
+        raise ValueError(f"{name} length {arr.shape[0]} does not match n={n_input}")
+    return arr, np.isfinite(arr)
+
+
+def _optional_observed_covariates(
+    covariates: np.ndarray | None, n_input: int
+) -> tuple[np.ndarray | None, np.ndarray]:
+    if covariates is None:
+        return None, np.ones(n_input, dtype=bool)
+    cov_arr = np.asarray(covariates, dtype=np.float64)
+    if cov_arr.ndim == 1:
+        cov_arr = cov_arr.reshape(-1, 1)
+    if cov_arr.shape[0] != n_input:
+        raise ValueError(f"covariates shape {cov_arr.shape} does not match n={n_input}")
+    return cov_arr, np.all(np.isfinite(cov_arr), axis=1)
+
+
+def _finite_input_diagnostics(n_input: int, mask: np.ndarray) -> dict:
+    n_solver = int(np.sum(mask))
+    return {
+        "n_input_observations": n_input,
+        "n_solver_observations": n_solver,
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
+
+
+def _apply_finite_solver_mask(context: FiniteMaskContext) -> FiniteSolverInputs:
+    mask = context.mask
+    if np.all(mask):
+        return FiniteSolverInputs(
+            x=context.x,
+            y=context.y,
+            P_cov=context.P_cov,
+            offset=context.offset,
+            covariates=context.covariates,
+            weights=context.weights,
+            diagnostics=context.diagnostics,
+        )
+    return FiniteSolverInputs(
+        x=context.x[mask],
+        y=context.y[mask],
+        P_cov=context.P_cov[np.ix_(mask, mask)],
+        offset=None if context.offset is None else context.offset[mask],
+        covariates=None if context.covariates is None else context.covariates[mask],
+        weights=None if context.weights is None else context.weights[mask],
+        diagnostics=context.diagnostics,
+    )
+
+
+def _finite_solver_inputs(inputs: RawSolverInputs) -> FiniteSolverInputs:
+    x_vec = _observed_vector("x_pheno", inputs.x)
+    y_vec = _observed_vector("y", inputs.y)
+    n_input = int(y_vec.shape[0])
+    if x_vec.shape[0] != n_input:
+        raise ValueError(f"x_pheno length {x_vec.shape[0]} != y length {n_input}")
+    P_arr = _checked_observation_covariance(inputs.P_cov, n_input)
 
     mask = np.isfinite(x_vec) & np.isfinite(y_vec)
     mask &= np.all(np.isfinite(P_arr), axis=1) & np.all(np.isfinite(P_arr), axis=0)
+    offset_arr, offset_mask = _optional_observed_vector(
+        "offset", inputs.offset, n_input
+    )
+    cov_arr, cov_mask = _optional_observed_covariates(inputs.covariates, n_input)
+    weights_arr, weights_mask = _optional_observed_vector(
+        "weights", inputs.weights, n_input
+    )
+    mask &= offset_mask & cov_mask & weights_mask
 
-    off_arr = None
-    if offset is not None:
-        off_arr = np.asarray(offset, dtype=np.float64).reshape(-1)
-        if off_arr.shape[0] != n_input:
-            raise ValueError(
-                f"offset length {off_arr.shape[0]} does not match n={n_input}"
-            )
-        mask &= np.isfinite(off_arr)
-
-    cov_arr = None
-    if covariates is not None:
-        cov_arr = np.asarray(covariates, dtype=np.float64)
-        if cov_arr.ndim == 1:
-            cov_arr = cov_arr.reshape(-1, 1)
-        if cov_arr.shape[0] != n_input:
-            raise ValueError(
-                f"covariates shape {cov_arr.shape} does not match n={n_input}"
-            )
-        mask &= np.all(np.isfinite(cov_arr), axis=1)
-
-    weights_arr = None
-    if weights is not None:
-        weights_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
-        if weights_arr.shape[0] != n_input:
-            raise ValueError(
-                f"weights length {weights_arr.shape[0]} does not match n={n_input}"
-            )
-        mask &= np.isfinite(weights_arr)
-
-    diag = {
-        "n_input_observations": n_input,
-        "n_solver_observations": int(np.sum(mask)),
-        "n_solver_dropped_nonfinite": int(n_input - np.sum(mask)),
-    }
-    if np.all(mask):
-        return x_vec, y_vec, P_arr, off_arr, cov_arr, weights_arr, diag
-    return (
-        x_vec[mask],
-        y_vec[mask],
-        P_arr[np.ix_(mask, mask)],
-        None if off_arr is None else off_arr[mask],
-        None if cov_arr is None else cov_arr[mask],
-        None if weights_arr is None else weights_arr[mask],
-        diag,
+    return _apply_finite_solver_mask(
+        FiniteMaskContext(
+            x=x_vec,
+            y=y_vec,
+            P_cov=P_arr,
+            offset=offset_arr,
+            covariates=cov_arr,
+            weights=weights_arr,
+            mask=mask,
+            diagnostics=_finite_input_diagnostics(n_input, mask),
+        )
     )
 
 
@@ -235,26 +347,27 @@ def _configure_solver_options(
     return opts, backend, float(opts.ridge_lambda)
 
 
-def _prepare_robust_inputs(
-    *,
-    x_pheno: np.ndarray,
-    y: np.ndarray,
-    P_cov: np.ndarray,
-    offset: np.ndarray | None,
-    covariates: np.ndarray | None,
-    weights: np.ndarray | None,
-    family: Family,
-    opts: SolverOptions,
-) -> RobustInputs:
-    x_vec = np.asarray(x_pheno, dtype=np.float64).reshape(-1)
-    y_vec = np.asarray(y, dtype=np.float64).reshape(-1)
+def _prepare_robust_inputs(inputs: RobustPrepareInput) -> RobustInputs:
+    x_vec = np.asarray(inputs.x_pheno, dtype=np.float64).reshape(-1)
+    y_vec = np.asarray(inputs.y, dtype=np.float64).reshape(-1)
     x_vec, y_vec, P_cov, offset, covariates, weights, input_diag = (
-        _finite_solver_inputs(x_vec, y_vec, P_cov, offset, covariates, weights)
+        _finite_solver_inputs(
+            RawSolverInputs(
+                x=x_vec,
+                y=y_vec,
+                P_cov=inputs.P_cov,
+                offset=inputs.offset,
+                covariates=inputs.covariates,
+                weights=inputs.weights,
+            )
+        )
     )
 
     response_transform = None
-    family_used = family
-    if family == "poisson" and bool(getattr(opts, "use_rint_poisson", True)):
+    family_used = inputs.family
+    if inputs.family == "poisson" and bool(
+        getattr(inputs.options, "use_rint_poisson", True)
+    ):
         y_vec = rank_inverse_normal(y_vec)
         response_transform = "rank_inverse_normal"
         family_used = "gaussian"
@@ -284,41 +397,31 @@ def _pql_dimension(
     return int(pad_n + 3 + n_cov)
 
 
-def _ridge_path_result(
-    robust: RobustInputs,
-    *,
-    ridge_lambda: float,
-    n_eff: float,
-    method: str,
-    note: str,
-    rho_blend: float,
-    solver_method: str,
-    solver_condition: str,
-    extra_fields: dict | None = None,
-) -> dict:
+def _ridge_path_result(request: RidgePathRequest) -> dict:
+    robust = request.robust
     res = solve_ridge_fallback(
         robust.x,
         robust.y,
         family=robust.family_used,
-        ridge_lambda=ridge_lambda,
+        ridge_lambda=request.ridge_lambda,
         covariates=robust.covariates,
         sample_weight=robust.weights,
     )
     res.update(
         {
-            "n_eff": n_eff,
-            "method": method,
-            "note": note,
-            "rho_blend": rho_blend,
-            "rho_used": rho_blend,
-            "solver_method": solver_method,
+            "n_eff": request.n_eff,
+            "method": request.method,
+            "note": request.note,
+            "rho_blend": request.rho_blend,
+            "rho_used": request.rho_blend,
+            "solver_method": request.solver_method,
             "solver_iterations": int(res.get("n_iter", 0)),
-            "solver_condition": solver_condition,
+            "solver_condition": request.solver_condition,
             "family_fit": robust.family_used,
         }
     )
-    if extra_fields:
-        res.update(extra_fields)
+    if request.extra_fields:
+        res.update(request.extra_fields)
     if robust.response_transform:
         res["transform"] = robust.response_transform
     return _attach_input_diagnostics(res, robust.input_diag)
@@ -471,18 +574,20 @@ def _backend_guard_result_or_none(
 ) -> dict | None:
     if solver_backend == "ridge":
         return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=float("nan"),
-            method="fallback_ridge_backend",
-            note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="backend_ridge",
-            extra_fields={
-                "pql_dim": pql_dim_est,
-                "max_pql_dim": max_pql_dim,
-            },
+            RidgePathRequest(
+                robust=robust,
+                ridge_lambda=ridge_lambda,
+                n_eff=float("nan"),
+                method="fallback_ridge_backend",
+                note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
+                rho_blend=rho_blend,
+                solver_method="ridge",
+                solver_condition="backend_ridge",
+                extra_fields={
+                    "pql_dim": pql_dim_est,
+                    "max_pql_dim": max_pql_dim,
+                },
+            )
         )
 
     use_pc_guard = (
@@ -498,22 +603,24 @@ def _backend_guard_result_or_none(
         "backend_pc_ridge" if solver_backend == "pc_ridge" else "large_n_pc_ridge"
     )
     return _ridge_path_result(
-        robust,
-        ridge_lambda=ridge_lambda,
-        n_eff=float("nan"),
-        method="fallback_pc_ridge_large_n",
-        note=(
-            f"PQL parameter dimension {pql_dim_est} exceeds "
-            f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
-            "backend."
-        ),
-        rho_blend=rho_blend,
-        solver_method="pc_ridge",
-        solver_condition=condition,
-        extra_fields={
-            "pql_dim": pql_dim_est,
-            "max_pql_dim": max_pql_dim,
-        },
+        RidgePathRequest(
+            robust=robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=float("nan"),
+            method="fallback_pc_ridge_large_n",
+            note=(
+                f"PQL parameter dimension {pql_dim_est} exceeds "
+                f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
+                "backend."
+            ),
+            rho_blend=rho_blend,
+            solver_method="pc_ridge",
+            solver_condition=condition,
+            extra_fields={
+                "pql_dim": pql_dim_est,
+                "max_pql_dim": max_pql_dim,
+            },
+        )
     )
 
 
@@ -538,29 +645,36 @@ def _early_ridge_result_or_none(
 ) -> dict | None:
     if rho_blend >= 0.85:
         return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=float(len(robust.y)),
-            method="fallback_ridge_high_rho",
-            note=(
-                f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
-                "(no random effect)."
-            ),
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="high_rho",
+            RidgePathRequest(
+                robust=robust,
+                ridge_lambda=ridge_lambda,
+                n_eff=float(len(robust.y)),
+                method="fallback_ridge_high_rho",
+                note=(
+                    f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
+                    "(no random effect)."
+                ),
+                rho_blend=rho_blend,
+                solver_method="ridge",
+                solver_condition="high_rho",
+            )
         )
 
     if np.isfinite(n_eff) and n_eff < neff_threshold:
         return _ridge_path_result(
-            robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=n_eff,
-            method="fallback_ridge_low_neff",
-            note=f"Low n_eff={n_eff:.2f} < {neff_threshold}; rho_blend={rho_blend}",
-            rho_blend=rho_blend,
-            solver_method="ridge",
-            solver_condition="low_neff",
+            RidgePathRequest(
+                robust=robust,
+                ridge_lambda=ridge_lambda,
+                n_eff=n_eff,
+                method="fallback_ridge_low_neff",
+                note=(
+                    f"Low n_eff={n_eff:.2f} < {neff_threshold}; "
+                    f"rho_blend={rho_blend}"
+                ),
+                rho_blend=rho_blend,
+                solver_method="ridge",
+                solver_condition="low_neff",
+            )
         )
     return None
 
@@ -577,21 +691,23 @@ def _padded_dimension_guard_result_or_none(
     if max_pql_dim <= 0 or pql_dim <= max_pql_dim:
         return None
     return _ridge_path_result(
-        robust,
-        ridge_lambda=ridge_lambda,
-        n_eff=n_eff,
-        method="fallback_ridge_pql_dim_guard",
-        note=(
-            f"PQL parameter dimension {pql_dim} exceeds "
-            f"max_pql_dim={max_pql_dim}; using ridge GLM."
-        ),
-        rho_blend=rho_blend,
-        solver_method="ridge",
-        solver_condition="pql_dim_guard",
-        extra_fields={
-            "pql_dim": pql_dim,
-            "max_pql_dim": int(max_pql_dim),
-        },
+        RidgePathRequest(
+            robust=robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=n_eff,
+            method="fallback_ridge_pql_dim_guard",
+            note=(
+                f"PQL parameter dimension {pql_dim} exceeds "
+                f"max_pql_dim={max_pql_dim}; using ridge GLM."
+            ),
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="pql_dim_guard",
+            extra_fields={
+                "pql_dim": pql_dim,
+                "max_pql_dim": int(max_pql_dim),
+            },
+        )
     )
 
 
@@ -621,14 +737,16 @@ def solve_glmm_robust(
         solver_backend=solver_backend,
     )
     robust = _prepare_robust_inputs(
-        x_pheno=x_pheno,
-        y=y,
-        P_cov=P_cov,
-        offset=offset,
-        covariates=covariates,
-        weights=weights,
-        family=family,
-        opts=opts,
+        RobustPrepareInput(
+            x_pheno=x_pheno,
+            y=y,
+            P_cov=P_cov,
+            offset=offset,
+            covariates=covariates,
+            weights=weights,
+            family=family,
+            options=opts,
+        )
     )
 
     invalid_result = _invalid_input_result_or_none(robust, family)
@@ -690,14 +808,16 @@ def solve_glmm_robust(
         return pql_result
 
     return _ridge_path_result(
-        robust,
-        ridge_lambda=ridge_lambda,
-        n_eff=n_eff,
-        method="fallback_ridge",
-        note=f"PQL failed or did not converge; {failure_reason}",
-        rho_blend=rho_blend,
-        solver_method="ridge",
-        solver_condition="pql_failure",
+        RidgePathRequest(
+            robust=robust,
+            ridge_lambda=ridge_lambda,
+            n_eff=n_eff,
+            method="fallback_ridge",
+            note=f"PQL failed or did not converge; {failure_reason}",
+            rho_blend=rho_blend,
+            solver_method="ridge",
+            solver_condition="pql_failure",
+        )
     )
 
 
