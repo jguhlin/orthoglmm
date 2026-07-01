@@ -6,24 +6,35 @@ import orthoglmm.null_simulation as null_simulation
 import orthoglmm.nulls as nulls
 
 
-def test_nulls_facade_exports_public_helpers():
-    expected_exports = {
+EXPECTED_EXPORTS_BY_MODULE = {
+    null_calibration: (
         "IsotonicCalibrator",
         "_mid_p",
         "apply_isotonic_calibrator",
         "build_calibrator_from_null_dirs",
-        "build_null_covariance",
         "collect_calibrator_pairs",
-        "estimate_pagels_lambda",
         "fit_isotonic_calibrator",
-        "is_binary_trait",
         "isotonic_decreasing_fit",
-        "lambda_loss",
         "lambda_null_quantile",
         "mid_p_upper",
+    ),
+    null_covariance: (
+        "build_null_covariance",
+        "estimate_pagels_lambda",
+        "lambda_loss",
+    ),
+    null_simulation: (
+        "is_binary_trait",
         "simulate_lambda_nulls",
         "simulate_liability_threshold_nulls",
         "simulate_rank_matched_nulls",
+    ),
+}
+
+
+def test_nulls_facade_exports_public_helpers():
+    expected_exports = {
+        name for names in EXPECTED_EXPORTS_BY_MODULE.values() for name in names
     }
 
     assert set(nulls.__all__) == expected_exports
@@ -32,19 +43,6 @@ def test_nulls_facade_exports_public_helpers():
 
 
 def test_nulls_facade_preserves_split_module_identities():
-    assert nulls.build_null_covariance is null_covariance.build_null_covariance
-    assert nulls.estimate_pagels_lambda is null_covariance.estimate_pagels_lambda
-    assert nulls.lambda_loss is null_covariance.lambda_loss
-    assert nulls.simulate_lambda_nulls is null_simulation.simulate_lambda_nulls
-    assert nulls.is_binary_trait is null_simulation.is_binary_trait
-    assert (
-        nulls.simulate_liability_threshold_nulls
-        is null_simulation.simulate_liability_threshold_nulls
-    )
-    assert (
-        nulls.simulate_rank_matched_nulls is null_simulation.simulate_rank_matched_nulls
-    )
-    assert nulls.IsotonicCalibrator is null_calibration.IsotonicCalibrator
-    assert nulls.apply_isotonic_calibrator is null_calibration.apply_isotonic_calibrator
-    assert nulls.isotonic_decreasing_fit is null_calibration.isotonic_decreasing_fit
-    assert nulls.mid_p_upper is null_calibration.mid_p_upper
+    for source_module, names in EXPECTED_EXPORTS_BY_MODULE.items():
+        for name in names:
+            assert getattr(nulls, name) is getattr(source_module, name)
