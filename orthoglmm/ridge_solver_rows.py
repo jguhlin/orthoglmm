@@ -11,7 +11,7 @@ import numpy as np
 
 from orthoglmm.feature_matrix import mode_specs_for_feature
 from orthoglmm.pipeline_io import matrix_to_predictors
-from orthoglmm.solver_config import is_screen_backend
+from orthoglmm.solver_config import is_screen_backend, solver_backend_kwargs
 from orthoglmm.solver_io import (
     AsyncProgressLogger,
     StreamingResultWriter,
@@ -69,6 +69,7 @@ def solve_count_matrix_rows(
     all_rows, done_ogs, checkpoint_written = load_resume_rows(args, checkpoint_path)
     logger = progress_logger or AsyncProgressLogger().start()
     owns_logger = progress_logger is None
+    backend_kwargs = solver_backend_kwargs(args)
     loop_start = clock()
     try:
         n_families = len(family_ids)
@@ -87,13 +88,7 @@ def solve_count_matrix_rows(
                     rho=rho,
                     pad_length=args.pad_length,
                     predictor_source="matrix",
-                    solver_backend=getattr(args, "solver_backend", "auto"),
-                    max_pql_dim=getattr(args, "max_pql_dim", 512),
-                    pql_iterations=getattr(args, "pql_iterations", 3),
-                    solver_maxiter=getattr(args, "solver_maxiter", 1000),
-                    firth_policy=getattr(args, "firth_policy", "always"),
-                    firth_max_iter=getattr(args, "firth_max_iter", 25),
-                    firth_tol=getattr(args, "firth_tol", 1e-5),
+                    **backend_kwargs,
                 )
             )
             elapsed = clock() - og_start
@@ -158,6 +153,7 @@ def solve_feature_matrix_rows(
     all_rows, done_ogs, checkpoint_written = load_resume_rows(args, checkpoint_path)
     logger = progress_logger or AsyncProgressLogger().start()
     owns_logger = progress_logger is None
+    backend_kwargs = solver_backend_kwargs(args)
     loop_start = clock()
     try:
         n_features = len(feature_ids)
@@ -176,13 +172,7 @@ def solve_feature_matrix_rows(
                     rho=rho,
                     pad_length=args.pad_length,
                     predictor_source="feature_matrix",
-                    solver_backend=getattr(args, "solver_backend", "auto"),
-                    max_pql_dim=getattr(args, "max_pql_dim", 512),
-                    pql_iterations=getattr(args, "pql_iterations", 3),
-                    solver_maxiter=getattr(args, "solver_maxiter", 1000),
-                    firth_policy=getattr(args, "firth_policy", "always"),
-                    firth_max_iter=getattr(args, "firth_max_iter", 25),
-                    firth_tol=getattr(args, "firth_tol", 1e-5),
+                    **backend_kwargs,
                 )
             )
             elapsed = clock() - feature_start
@@ -237,6 +227,7 @@ def solve_feature_matrix_row_iter(
         output_writer.append(all_rows)
     logger = progress_logger or AsyncProgressLogger().start()
     owns_logger = progress_logger is None
+    backend_kwargs = solver_backend_kwargs(args)
     loop_start = clock()
     try:
         for feature in feature_rows:
@@ -254,13 +245,7 @@ def solve_feature_matrix_row_iter(
                 rho=rho,
                 pad_length=args.pad_length,
                 predictor_source="feature_matrix",
-                solver_backend=getattr(args, "solver_backend", "auto"),
-                max_pql_dim=getattr(args, "max_pql_dim", 512),
-                pql_iterations=getattr(args, "pql_iterations", 3),
-                solver_maxiter=getattr(args, "solver_maxiter", 1000),
-                firth_policy=getattr(args, "firth_policy", "always"),
-                firth_max_iter=getattr(args, "firth_max_iter", 25),
-                firth_tol=getattr(args, "firth_tol", 1e-5),
+                **backend_kwargs,
             )
             append_streamed_solver_rows(
                 all_rows,
@@ -478,6 +463,7 @@ def solve_count_matrix_row_iter(
         output_writer.append(all_rows)
     logger = progress_logger or AsyncProgressLogger().start()
     owns_logger = progress_logger is None
+    backend_kwargs = solver_backend_kwargs(args)
     loop_start = clock()
     try:
         for matrix_row in matrix_rows:
@@ -495,13 +481,7 @@ def solve_count_matrix_row_iter(
                 rho=rho,
                 pad_length=args.pad_length,
                 predictor_source="matrix",
-                solver_backend=getattr(args, "solver_backend", "auto"),
-                max_pql_dim=getattr(args, "max_pql_dim", 512),
-                pql_iterations=getattr(args, "pql_iterations", 3),
-                solver_maxiter=getattr(args, "solver_maxiter", 1000),
-                firth_policy=getattr(args, "firth_policy", "always"),
-                firth_max_iter=getattr(args, "firth_max_iter", 25),
-                firth_tol=getattr(args, "firth_tol", 1e-5),
+                **backend_kwargs,
             )
             append_streamed_solver_rows(
                 all_rows,

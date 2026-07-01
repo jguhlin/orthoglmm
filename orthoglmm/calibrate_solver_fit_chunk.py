@@ -22,6 +22,7 @@ from orthoglmm.calibrate_solver_fit_metadata import (
     solver_null_fit_metadata,
     solver_null_response_signature,
 )
+from orthoglmm.solver_config import solver_backend_kwargs
 
 
 SolveZForFitFn = Callable[[dict, argparse.Namespace, dict, object, object, object], float]
@@ -336,13 +337,7 @@ def _solve_null_score_values(
             pad_length=int(state["pad_length"]),
             bridge_scale=args.bridge_scale,
             bridge_r2_disable=args.bridge_r2_disable,
-            solver_backend="reverse_score",
-            max_pql_dim=getattr(args, "max_pql_dim", 512),
-            pql_iterations=getattr(args, "pql_iterations", 3),
-            solver_maxiter=getattr(args, "solver_maxiter", 1000),
-            firth_policy=getattr(args, "firth_policy", "always"),
-            firth_max_iter=getattr(args, "firth_max_iter", 25),
-            firth_tol=getattr(args, "firth_tol", 1e-5),
+            **solver_backend_kwargs(args, solver_backend="reverse_score"),
         )
         return (
             float(score_res.get("z_beta", float("nan"))),

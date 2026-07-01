@@ -10,6 +10,22 @@ def is_screen_backend(solver_backend: str) -> bool:
     return str(solver_backend) in {"reverse_score", "pc_score"}
 
 
+def solver_backend_kwargs(args, *, solver_backend: str | None = None) -> dict[str, object]:
+    return {
+        "solver_backend": (
+            solver_backend
+            if solver_backend is not None
+            else getattr(args, "solver_backend", "auto")
+        ),
+        "max_pql_dim": getattr(args, "max_pql_dim", 512),
+        "pql_iterations": getattr(args, "pql_iterations", 3),
+        "solver_maxiter": getattr(args, "solver_maxiter", 1000),
+        "firth_policy": getattr(args, "firth_policy", "always"),
+        "firth_max_iter": getattr(args, "firth_max_iter", 25),
+        "firth_tol": getattr(args, "firth_tol", 1e-5),
+    }
+
+
 def tree_paths_from_args(args) -> list[Path]:
     """Resolve gene tree paths from --gene-tree-list or --gene-tree-glob."""
 

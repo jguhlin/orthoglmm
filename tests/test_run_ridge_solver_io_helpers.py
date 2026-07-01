@@ -55,6 +55,7 @@ from orthoglmm.solver_io import (
 from orthoglmm.solver_cli import build_parser as package_build_parser
 from orthoglmm.solver_config import (
     build_solver_meta as package_build_solver_meta,
+    solver_backend_kwargs,
     solver_input_paths as package_solver_input_paths,
     tree_paths_from_args as package_tree_paths_from_args,
 )
@@ -366,6 +367,38 @@ def test_build_solver_meta_and_input_paths():
     args.gene_tree_list = None
     args.gene_tree_glob = "*_tree.txt"
     assert solver_input_paths(args) == ["prep.npz", "*_tree.txt"]
+
+
+def test_solver_backend_kwargs_defaults_and_override():
+    defaults = Namespace()
+    assert solver_backend_kwargs(defaults) == {
+        "solver_backend": "auto",
+        "max_pql_dim": 512,
+        "pql_iterations": 3,
+        "solver_maxiter": 1000,
+        "firth_policy": "always",
+        "firth_max_iter": 25,
+        "firth_tol": 1e-5,
+    }
+
+    args = Namespace(
+        solver_backend="exact_pql",
+        max_pql_dim=128,
+        pql_iterations=4,
+        solver_maxiter=250,
+        firth_policy="auto",
+        firth_max_iter=30,
+        firth_tol=1e-6,
+    )
+    assert solver_backend_kwargs(args, solver_backend="reverse_score") == {
+        "solver_backend": "reverse_score",
+        "max_pql_dim": 128,
+        "pql_iterations": 4,
+        "solver_maxiter": 250,
+        "firth_policy": "auto",
+        "firth_max_iter": 30,
+        "firth_tol": 1e-6,
+    }
 
 
 def test_solver_covariate_weight_and_pad_helpers():

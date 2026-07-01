@@ -146,6 +146,7 @@ from orthoglmm.calibrate_solver_tasks import (
     solver_null_task_count as _package_solver_null_task_count,
     solver_null_tasks as _package_solver_null_tasks,
 )
+from orthoglmm.solver_config import solver_backend_kwargs as _solver_backend_kwargs
 from orthoglmm.calibrate_state import (
     clade_blocks_payload as _clade_blocks_payload,
     load_solver_null_pool_plan as _load_solver_null_pool_plan,
@@ -720,13 +721,7 @@ def _solve_z_for_fit(
         pad_length=int(state["pad_length"]),
         bridge_scale=args.bridge_scale,
         bridge_r2_disable=args.bridge_r2_disable,
-        solver_backend=getattr(args, "solver_backend", "auto"),
-        max_pql_dim=getattr(args, "max_pql_dim", 512),
-        pql_iterations=getattr(args, "pql_iterations", 3),
-        solver_maxiter=getattr(args, "solver_maxiter", 1000),
-        firth_policy=getattr(args, "firth_policy", "always"),
-        firth_max_iter=getattr(args, "firth_max_iter", 25),
-        firth_tol=getattr(args, "firth_tol", 1e-5),
+        **_solver_backend_kwargs(args),
     )
     return float(res.get("z_beta", float("nan")))
 
@@ -1096,7 +1091,6 @@ def _solver_permutation_calibration(
     args: argparse.Namespace,
 ) -> tuple[pd.DataFrame, dict[str, dict], dict[str, float], dict[str, float], float]:
     state = _solver_state(df, prep, args, include_nulls=True)
-    predictor_map = state["predictor_map"]
     null_phenotypes = state["null_phenotypes"]
     if null_phenotypes is None:
         raise ValueError("Solver-permutation null phenotypes were not generated")
@@ -1130,13 +1124,7 @@ def _solver_permutation_calibration(
             pad_length=pad_length,
             bridge_scale=args.bridge_scale,
             bridge_r2_disable=args.bridge_r2_disable,
-            solver_backend=getattr(args, "solver_backend", "auto"),
-            max_pql_dim=getattr(args, "max_pql_dim", 512),
-            pql_iterations=getattr(args, "pql_iterations", 3),
-            solver_maxiter=getattr(args, "solver_maxiter", 1000),
-            firth_policy=getattr(args, "firth_policy", "always"),
-            firth_max_iter=getattr(args, "firth_max_iter", 25),
-            firth_tol=getattr(args, "firth_tol", 1e-5),
+            **_solver_backend_kwargs(args),
         )
         return float(res.get("z_beta", float("nan")))
 
