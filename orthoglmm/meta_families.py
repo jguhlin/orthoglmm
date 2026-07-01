@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterator
 
 import numpy as np
 from pandas.errors import EmptyDataError
@@ -150,7 +150,7 @@ def read_orthogroup_genes(orthofinder: str | Path) -> dict[str, list[str]]:
     og_col = df.columns[0]
     species_cols = [col for col in df.columns if col != og_col]
     out: dict[str, list[str]] = {}
-    for _, row in df.iterrows():
+    for row in df.to_dict("records"):
         og_id = str(row[og_col]).strip()
         if not og_id:
             continue
@@ -453,57 +453,90 @@ def write_meta_family_table(
     include_singletons: bool = False,
     large_cluster_threshold: int = 50,
 ) -> Path:
+    cluster_members = _included_cluster_members(clusters, include_singletons)
+    weights_by_cluster = _edge_weights_by_cluster(cluster_members, links)
+    rows = [
+        _meta_family_table_row(
+            idx,
+            members,
+            weights_by_cluster[idx - 1],
+            inflation=inflation,
+            large_cluster_threshold=large_cluster_threshold,
+        )
+        for idx, members in enumerate(cluster_members, start=1)
+    ]
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(out_path, sep="\t", index=False)
+    return out_path
+
+
+def _included_cluster_members(
+    clusters: list[list[str]], include_singletons: bool
+) -> list[list[str]]:
+    return [
+        list(members)
+        for members in clusters
+        if include_singletons or len(members) > 1
+    ]
+
+
+def _edge_map_from_links(links: pd.DataFrame) -> dict[tuple[str, str], float]:
     edge_map: dict[tuple[str, str], float] = {}
     for row in links.itertuples(index=False):
         a, b = sorted([str(row.query_og), str(row.target_og)])
         edge_map[(a, b)] = float(row.weight)
+    return edge_map
 
-    cluster_members: list[list[str]] = []
-    for members in clusters:
-        if len(members) <= 1 and not include_singletons:
-            continue
-        cluster_members.append(list(members))
 
+def _member_cluster_index(cluster_members: list[list[str]]) -> dict[str, set[int]]:
     member_to_clusters: dict[str, set[int]] = defaultdict(set)
     for cluster_idx, members in enumerate(cluster_members):
         for member in members:
             member_to_clusters[str(member)].add(cluster_idx)
+    return member_to_clusters
 
+
+def _edge_weights_by_cluster(
+    cluster_members: list[list[str]], links: pd.DataFrame
+) -> list[list[float]]:
+    member_to_clusters = _member_cluster_index(cluster_members)
     weights_by_cluster: list[list[float]] = [[] for _ in cluster_members]
-    for (a, b), weight in edge_map.items():
+    for (a, b), weight in _edge_map_from_links(links).items():
         common_clusters = member_to_clusters.get(a, set()).intersection(
             member_to_clusters.get(b, set())
         )
         for cluster_idx in common_clusters:
             weights_by_cluster[cluster_idx].append(weight)
+    return weights_by_cluster
 
-    rows: list[dict[str, object]] = []
-    for idx, members in enumerate(cluster_members, start=1):
-        weights = weights_by_cluster[idx - 1]
-        weights = [float(weight) for weight in weights]
-        rows.append(
-            {
-                "meta_family_id": f"MF{idx:07d}",
-                "member_ogs": ";".join(members),
-                "n_member_ogs": int(len(members)),
-                "n_edges": int(len(weights)),
-                "mean_edge_weight": (
-                    float(sum(weights) / len(weights)) if weights else 0.0
-                ),
-                "max_edge_weight": float(max(weights)) if weights else 0.0,
-                "clustering_inflation": float(inflation),
-                "representatives_per_og": "",
-                "mmseqs_params": "",
-                "large_cluster": bool(len(members) > int(large_cluster_threshold)),
-                "low_coverage_edges": False,
-                "single_domain_driven": False,
-                "many_multidomain_members": False,
-            }
-        )
-    out_path = Path(out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(out_path, sep="\t", index=False)
-    return out_path
+
+def _meta_family_table_row(
+    idx: int,
+    members: list[str],
+    weights: list[float],
+    *,
+    inflation: float,
+    large_cluster_threshold: int,
+) -> dict[str, object]:
+    edge_weights = [float(weight) for weight in weights]
+    return {
+        "meta_family_id": f"MF{idx:07d}",
+        "member_ogs": ";".join(members),
+        "n_member_ogs": int(len(members)),
+        "n_edges": int(len(edge_weights)),
+        "mean_edge_weight": (
+            float(sum(edge_weights) / len(edge_weights)) if edge_weights else 0.0
+        ),
+        "max_edge_weight": float(max(edge_weights)) if edge_weights else 0.0,
+        "clustering_inflation": float(inflation),
+        "representatives_per_og": "",
+        "mmseqs_params": "",
+        "large_cluster": bool(len(members) > int(large_cluster_threshold)),
+        "low_coverage_edges": False,
+        "single_domain_driven": False,
+        "many_multidomain_members": False,
+    }
 
 
 def run_mcl_cluster_links(
@@ -697,7 +730,7 @@ def make_meta_feature_matrices(
         )
         all_member_rows = store.get_rows(all_members)
     try:
-        for _, row in mf.iterrows():
+        for row in mf.to_dict("records"):
             mf_id = str(row["meta_family_id"])
             members = _members(row["member_ogs"])
             member_rows = (
