@@ -45,9 +45,10 @@ def test_firth_dynamic_loss_matches_core_loss():
     y = jnp.array([0.0, 1.0, 1.0])
     offset = jnp.array([0.1, 0.0, -0.1])
     weights = jnp.array([1.0, 0.5, 2.0])
+    response = jnp.column_stack([y, offset, weights])
     beta = jnp.array([-0.25, 0.75])
 
-    direct = _firth_loss(beta, X, y, offset, weights, ridge_lambda=0.05)
-    dynamic = _firth_loss_dynamic(beta, X, y, offset, weights, 0.05)
+    direct = _firth_loss(beta, X, response, ridge_lambda=0.05)
+    dynamic = _firth_loss_dynamic(beta, X, response, 0.05)
 
     np.testing.assert_allclose(dynamic, direct, rtol=0, atol=1e-12)

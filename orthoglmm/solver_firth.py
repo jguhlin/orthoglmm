@@ -33,9 +33,7 @@ _FIRTH_REFIT_ERRORS = (
 @dataclass(frozen=True)
 class FirthDynamicSolveRequest:
     X: Array
-    y: Array
-    offset: Array
-    weights: Array
+    response: Array
     ridge_lambda: float
     beta_init: Array
     max_iter: int
@@ -160,11 +158,13 @@ def _build_firth_design_padded(
 
 
 def _firth_loss(
-    beta: Array, X: Array, y: Array, offset: Array, weights: Array, ridge_lambda: float
+    beta: Array, X: Array, response: Array, ridge_lambda: float
 ) -> Array:
+    y = response[:, 0]
+    offset = response[:, 1]
+    weights = response[:, 2]
     logits = X @ beta
-    if offset is not None:
-        logits = logits + offset
+    logits = logits + offset
     log_lik_terms = y * -jax.nn.softplus(-logits) + (1.0 - y) * -jax.nn.softplus(logits)
     ll = jnp.sum(weights * log_lik_terms)
     probs = jax.nn.sigmoid(logits)
@@ -179,22 +179,20 @@ def _firth_loss(
 
 @jit
 def _firth_loss_dynamic(
-    beta: Array, X: Array, y: Array, offset: Array, weights: Array, ridge_lambda: float
+    beta: Array, X: Array, response: Array, ridge_lambda: float
 ) -> Array:
-    return _firth_loss(beta, X, y, offset, weights, ridge_lambda)
+    return _firth_loss(beta, X, response, ridge_lambda)
 
 
 @jit
 def _firth_newton_step_dynamic(
     beta: Array,
     X: Array,
-    y: Array,
-    offset: Array,
-    weights: Array,
+    response: Array,
     ridge_lambda: float,
     jitter: float,
 ) -> tuple[Array, Array, Array, Array]:
-    loss_args = (X, y, offset, weights, ridge_lambda)
+    loss_args = (X, response, ridge_lambda)
     g = jax.grad(_firth_loss_dynamic)(beta, *loss_args)
     H = jax.hessian(_firth_loss_dynamic)(beta, *loss_args)
     H_reg = H + (jitter + 1e-9) * jnp.eye(H.shape[0])
@@ -208,13 +206,11 @@ def _firth_newton_step_dynamic(
 def _firth_cov_dynamic(
     beta: Array,
     X: Array,
-    y: Array,
-    offset: Array,
-    weights: Array,
+    response: Array,
     ridge_lambda: float,
     jitter: float,
 ) -> Array:
-    H = jax.hessian(_firth_loss_dynamic)(beta, X, y, offset, weights, ridge_lambda)
+    H = jax.hessian(_firth_loss_dynamic)(beta, X, response, ridge_lambda)
     H_reg = H + jitter * jnp.eye(H.shape[0])
     return jsp.linalg.inv(H_reg)
 
@@ -231,9 +227,7 @@ def _solve_firth_dynamic(
         _firth_loss_dynamic(
             beta,
             request.X,
-            request.y,
-            request.offset,
-            request.weights,
+            request.response,
             ridge_lambda,
         )
     )
@@ -272,9 +266,7 @@ def _firth_dynamic_iteration(
         beta_new, step_norm, grad_abs_max, loss_new = _firth_newton_step_dynamic(
             beta,
             request.X,
-            request.y,
-            request.offset,
-            request.weights,
+            request.response,
             ridge_lambda,
             float(jitter),
         )
@@ -302,9 +294,7 @@ def _firth_dynamic_covariance(
         cov = _firth_cov_dynamic(
             beta,
             request.X,
-            request.y,
-            request.offset,
-            request.weights,
+            request.response,
             ridge_lambda,
             float(jitter),
         )
@@ -353,15 +343,14 @@ def _run_firth_refit(request: FirthRunRequest) -> Optional[dict]:
     y_j = jnp.asarray(y_vec, dtype=jnp.float64)
     offset_j = jnp.asarray(offset_vec, dtype=jnp.float64)
     weights_j = jnp.asarray(weights_vec, dtype=jnp.float64)
+    response_j = jnp.column_stack([y_j, offset_j, weights_j])
     firth_ridge = float(max(opts.firth_ridge_lambda, opts.ridge_lambda))
 
     beta0 = jnp.asarray(beta_init, dtype=jnp.float64)
     beta, cov, success, grad_norm, loss_val, n_iter = _solve_firth_dynamic(
         FirthDynamicSolveRequest(
             X=X_j,
-            y=y_j,
-            offset=offset_j,
-            weights=weights_j,
+            response=response_j,
             ridge_lambda=firth_ridge,
             beta_init=beta0,
             max_iter=int(opts.firth_max_iter),
