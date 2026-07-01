@@ -585,9 +585,7 @@ def _aggregate_duplication_rows(
     meta_rows: list[dict] = []
     for og_id, counts in sorted(aggregate.items()):
         fid = f"DUP_OG:{og_id}"
-        rows.append(
-            {"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}}
-        )
+        rows.append(_feature_count_row(fid, counts, species_list))
         meta_rows.append(
             {
                 "feature_id": fid,
@@ -710,9 +708,7 @@ def _xenolog_rows(
     meta_rows: list[dict] = []
     for og_id, counts in sorted(burdens.items()):
         fid = f"XENOLOG_OG:{og_id}"
-        rows.append(
-            {"feature_id": fid, **{sp: int(counts.get(sp, 0)) for sp in species_list}}
-        )
+        rows.append(_feature_count_row(fid, counts, species_list))
         meta_rows.append(
             {
                 "feature_id": fid,
@@ -724,6 +720,15 @@ def _xenolog_rows(
             }
         )
     return rows, meta_rows
+
+
+def _feature_count_row(
+    feature_id: str, counts: Counter, species_list: list[str]
+) -> dict[str, object]:
+    return {
+        "feature_id": feature_id,
+        **{sp: int(counts.get(sp, 0)) for sp in species_list},
+    }
 
 
 def _orthofinder_feature_options(
