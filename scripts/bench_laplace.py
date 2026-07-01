@@ -45,6 +45,19 @@ class BenchConfig:
     firth_tol: float = 1e-5
 
 
+BENCH_OPTION_SPECS = (
+    ("n", "--n", int, "Number of species/samples"),
+    ("reps", "--reps", int, "Number of solver runs"),
+    ("ridge_lambda", "--ridge-lambda", float, None),
+    ("rho_blend", "--rho-blend", float, None),
+    ("neff_threshold", "--neff-threshold", float, None),
+    ("pql_iterations", "--pql-iterations", int, None),
+    ("solver_maxiter", "--solver-maxiter", int, None),
+    ("firth_max_iter", "--firth-max-iter", int, None),
+    ("firth_tol", "--firth-tol", float, None),
+)
+
+
 def make_psd(n: int, jitter: float = 1e-3) -> np.ndarray:
     a = np.random.randn(n, n)
     cov = a @ a.T / n
@@ -123,44 +136,39 @@ def benchmark(cfg: BenchConfig):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Benchmark the Laplace/ridge solver")
-    p.add_argument("--n", type=int, default=200, help="Number of species/samples")
-    p.add_argument("--reps", type=int, default=10, help="Number of solver runs")
     p.add_argument(
         "--family",
         choices=["bernoulli", "poisson"],
         default="bernoulli",
         help="Response family",
     )
-    p.add_argument("--ridge-lambda", type=float, default=0.25)
-    p.add_argument("--rho-blend", type=float, default=0.0)
-    p.add_argument("--neff-threshold", type=float, default=15.0)
-    p.add_argument("--pql-iterations", type=int, default=3)
-    p.add_argument("--solver-maxiter", type=int, default=1000)
     p.add_argument(
         "--firth-policy",
         choices=["always", "auto", "never"],
         default="always",
     )
-    p.add_argument("--firth-max-iter", type=int, default=25)
-    p.add_argument("--firth-tol", type=float, default=1e-5)
+    defaults = BenchConfig()
+    for field_name, flag, value_type, help_text in BENCH_OPTION_SPECS:
+        kwargs = {"type": value_type, "default": getattr(defaults, field_name)}
+        if help_text is not None:
+            kwargs["help"] = help_text
+        p.add_argument(flag, **kwargs)
     return p
+
+
+def _bench_config_from_args(args: argparse.Namespace) -> BenchConfig:
+    values = {
+        field_name: getattr(args, field_name)
+        for field_name, *_ in BENCH_OPTION_SPECS
+    }
+    values["family"] = args.family
+    values["firth_policy"] = args.firth_policy
+    return BenchConfig(**values)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = BenchConfig(
-        n=args.n,
-        reps=args.reps,
-        family=args.family,
-        ridge_lambda=args.ridge_lambda,
-        rho_blend=args.rho_blend,
-        neff_threshold=args.neff_threshold,
-        pql_iterations=args.pql_iterations,
-        solver_maxiter=args.solver_maxiter,
-        firth_policy=args.firth_policy,
-        firth_max_iter=args.firth_max_iter,
-        firth_tol=args.firth_tol,
-    )
+    cfg = _bench_config_from_args(args)
     stats = benchmark(cfg)
     print(
         (
