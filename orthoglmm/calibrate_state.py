@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -11,6 +12,24 @@ import numpy as np
 
 from orthoglmm.feature_matrix import is_presence_mode
 from orthoglmm.provenance import hash_jsonable
+
+
+@dataclass(frozen=True)
+class SolverSettingsContext:
+    args: object
+    state: dict
+    predictor_map: dict[str, object]
+    clade_blocks: list[np.ndarray] | None
+    resolved_scheme: str
+    resolved_binning: str
+
+
+@dataclass(frozen=True)
+class SolverApplyHashVariant:
+    resolved_binning: str
+    requested_binning: str | None = None
+    add_pval_fields: bool | None = None
+    compatibility: bool = False
 
 
 def _array_sha256(values: np.ndarray) -> str:
@@ -62,22 +81,51 @@ def selected_ogs_for_settings_hash(state: dict) -> list[str]:
     ]
 
 
+def _solver_settings_context_from_kwargs(
+    legacy_kwargs: dict[str, object],
+) -> SolverSettingsContext:
+    required_keys = {
+        "args",
+        "state",
+        "predictor_map",
+        "clade_blocks",
+        "resolved_scheme",
+        "resolved_binning",
+    }
+    missing = sorted(required_keys.difference(legacy_kwargs))
+    if missing:
+        raise TypeError(f"Missing solver settings fields: {', '.join(missing)}")
+    extra = sorted(set(legacy_kwargs).difference(required_keys))
+    if extra:
+        raise TypeError(f"Unexpected solver settings fields: {', '.join(extra)}")
+    return SolverSettingsContext(
+        args=legacy_kwargs["args"],
+        state=legacy_kwargs["state"],  # type: ignore[arg-type]
+        predictor_map=legacy_kwargs["predictor_map"],  # type: ignore[arg-type]
+        clade_blocks=legacy_kwargs["clade_blocks"],  # type: ignore[arg-type]
+        resolved_scheme=str(legacy_kwargs["resolved_scheme"]),
+        resolved_binning=str(legacy_kwargs["resolved_binning"]),
+    )
+
+
 def solver_settings_payload(
-    *,
-    args,
-    state: dict,
-    predictor_map: dict[str, tuple[np.ndarray, np.ndarray]],
-    clade_blocks: list[np.ndarray] | None,
-    resolved_scheme: str,
-    resolved_binning: str,
+    context: SolverSettingsContext | None = None,
+    **legacy_kwargs: object,
 ) -> dict[str, object]:
+    if context is None:
+        context = _solver_settings_context_from_kwargs(legacy_kwargs)
+    elif legacy_kwargs:
+        raise TypeError("Pass either a SolverSettingsContext or keyword settings fields")
+
+    args = context.args
+    state = context.state
     selected_for_hash = selected_ogs_for_settings_hash(state)
     return {
         "version": 2,
         "calibration_backend": "solver_permutation",
-        "resolved_scheme": resolved_scheme,
+        "resolved_scheme": context.resolved_scheme,
         "requested_scheme": args.solver_null_scheme,
-        "resolved_binning": resolved_binning,
+        "resolved_binning": context.resolved_binning,
         "requested_binning": args.solver_null_binning,
         "solver_null_ogs": args.solver_null_ogs,
         "solver_null_perms": args.solver_null_perms,
@@ -87,7 +135,7 @@ def solver_settings_payload(
         "solver_reps_per_bin": args.solver_reps_per_bin,
         "solver_representative_min_raw_p": args.solver_representative_min_raw_p,
         "add_pval_fields": bool(getattr(args, "add_pval_fields", False)),
-        "clade_blocks": clade_blocks_payload(clade_blocks),
+        "clade_blocks": clade_blocks_payload(context.clade_blocks),
         "clade_blocks_target": args.clade_blocks,
         "seed": args.seed,
         "rho_blend": args.rho_blend,
@@ -106,7 +154,7 @@ def solver_settings_payload(
         "selected_ogs": state.get("selected_ogs"),
         "selected_by_mode": state.get("selected_by_mode"),
         "selected_predictor_fingerprint": selected_predictor_fingerprint(
-            predictor_map, selected_for_hash
+            context.predictor_map, selected_for_hash
         ),
     }
 
@@ -186,46 +234,36 @@ def solver_apply_expected_hashes(args, state: dict) -> set[str]:
 
     hashes = {str(state["settings_hash"])}
     if bool(getattr(args, "add_pval_fields", False)):
-        legacy_args = copy.copy(args)
-        legacy_args.add_pval_fields = False
-        legacy_payload = solver_settings_payload(
-            args=legacy_args,
-            state=state,
-            predictor_map=state["predictor_map"],
-            clade_blocks=state.get("clade_blocks"),
-            resolved_scheme=str(state["resolved_scheme"]),
-            resolved_binning=str(state["resolved_binning"]),
+        _add_solver_apply_hash(
+            hashes,
+            args,
+            state,
+            SolverApplyHashVariant(
+                resolved_binning=str(state["resolved_binning"]),
+                add_pval_fields=False,
+            ),
         )
-        hashes.add(str(hash_jsonable(legacy_payload)))
 
     if state.get("resolved_binning") != "hybrid":
         return hashes
 
-    matched_args = copy.copy(args)
-    matched_args.solver_null_binning = "matched"
-    matched_state = dict(state)
-    matched_state["resolved_binning"] = "matched"
-    matched_payload = solver_settings_payload(
-        args=matched_args,
-        state=matched_state,
-        predictor_map=state["predictor_map"],
-        clade_blocks=state.get("clade_blocks"),
-        resolved_scheme=str(state["resolved_scheme"]),
-        resolved_binning="matched",
+    _add_solver_apply_hash(
+        hashes,
+        args,
+        state,
+        SolverApplyHashVariant("matched", requested_binning="matched"),
     )
-    hashes.add(str(hash_jsonable(matched_payload)))
     if bool(getattr(args, "add_pval_fields", False)):
-        legacy_matched_args = copy.copy(matched_args)
-        legacy_matched_args.add_pval_fields = False
-        legacy_matched_payload = solver_settings_payload(
-            args=legacy_matched_args,
-            state=matched_state,
-            predictor_map=state["predictor_map"],
-            clade_blocks=state.get("clade_blocks"),
-            resolved_scheme=str(state["resolved_scheme"]),
-            resolved_binning="matched",
+        _add_solver_apply_hash(
+            hashes,
+            args,
+            state,
+            SolverApplyHashVariant(
+                "matched",
+                requested_binning="matched",
+                add_pval_fields=False,
+            ),
         )
-        hashes.add(str(hash_jsonable(legacy_matched_payload)))
     return hashes
 
 
@@ -234,17 +272,51 @@ def solver_apply_expected_compatibility_hashes(args, state: dict) -> set[str]:
     if state.get("resolved_binning") != "hybrid":
         return hashes
 
-    matched_args = copy.copy(args)
-    matched_args.solver_null_binning = "matched"
-    matched_state = dict(state)
-    matched_state["resolved_binning"] = "matched"
-    matched_payload = solver_settings_payload(
-        args=matched_args,
-        state=matched_state,
-        predictor_map=state["predictor_map"],
-        clade_blocks=state.get("clade_blocks"),
-        resolved_scheme=str(state["resolved_scheme"]),
-        resolved_binning="matched",
+    _add_solver_apply_hash(
+        hashes,
+        args,
+        state,
+        SolverApplyHashVariant(
+            "matched",
+            requested_binning="matched",
+            compatibility=True,
+        ),
     )
-    hashes.add(str(hash_jsonable(solver_compatibility_payload(matched_payload))))
     return hashes
+
+
+def _add_solver_apply_hash(
+    hashes: set[str],
+    args,
+    state: dict,
+    variant: SolverApplyHashVariant,
+) -> None:
+    payload = _solver_apply_settings_payload(args, state, variant)
+    if variant.compatibility:
+        payload = solver_compatibility_payload(payload)
+    hashes.add(str(hash_jsonable(payload)))
+
+
+def _solver_apply_settings_payload(
+    args,
+    state: dict,
+    variant: SolverApplyHashVariant,
+) -> dict[str, object]:
+    payload_args = copy.copy(args)
+    if variant.requested_binning is not None:
+        payload_args.solver_null_binning = variant.requested_binning
+    if variant.add_pval_fields is not None:
+        payload_args.add_pval_fields = variant.add_pval_fields
+
+    payload_state = dict(state)
+    payload_state["resolved_binning"] = variant.resolved_binning
+    return solver_settings_payload(
+        SolverSettingsContext(
+            args=payload_args,
+            state=payload_state,
+            predictor_map=state["predictor_map"],
+            clade_blocks=state.get("clade_blocks"),
+            resolved_scheme=str(state["resolved_scheme"]),
+            resolved_binning=variant.resolved_binning,
+        )
+    )

@@ -1,10 +1,34 @@
 """Solver-state calibration script tests split from test_calibrate_script."""
 
-import test_calibrate_script as _base
+import json
+from argparse import Namespace
+from pathlib import Path
 
-for _name, _value in vars(_base).items():
-    if not _name.startswith(("__", "test_")):
-        globals()[_name] = _value
+import numpy as np
+import pandas as pd
+from hypothesis import assume, given, settings, strategies as st
+from statsmodels.stats.multitest import multipletests
+
+from calibrate_script_facade import _MODULE
+from orthoglmm.calibrate_state import (
+    load_solver_null_pool_plan as package_load_solver_null_pool_plan,
+    load_solver_null_pool_plan_payload as package_load_solver_null_pool_plan_payload,
+    mode_uses_global_solver_pool as package_mode_uses_global_solver_pool,
+    pool_key_for_solver_task as package_pool_key_for_solver_task,
+    selected_ogs_for_settings_hash as package_selected_ogs_for_settings_hash,
+    solver_apply_expected_compatibility_hashes as package_solver_apply_expected_compatibility_hashes,
+    solver_apply_expected_hashes as package_solver_apply_expected_hashes,
+    solver_compatibility_payload as package_solver_compatibility_payload,
+    solver_settings_payload as package_solver_settings_payload,
+    task_allowed_by_pool_plan as package_task_allowed_by_pool_plan,
+)
+from orthoglmm.statistics import bh_fdr
+
+_calibrate_mode_from_pooled_null = _MODULE._calibrate_mode_from_pooled_null
+_mid_p_from_abs = _MODULE._mid_p_from_abs
+_solver_null_task_count = _MODULE._solver_null_task_count
+_solver_null_tasks = _MODULE._solver_null_tasks
+_solver_state = _MODULE._solver_state
 
 
 def _explicit_mid_p_from_abs(z_value: float, null_pool: list[float]) -> float:
