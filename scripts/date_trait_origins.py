@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import pandas as pd
@@ -189,99 +188,127 @@ def write_dating_outputs(
     return written
 
 
-def main(args: argparse.Namespace) -> None:
-    """Main entry point for dating CLI."""
-
-    # Load trait mapping
+def _load_dating_inputs(
+    args: argparse.Namespace,
+) -> tuple[dict[str, float], dict[str, float] | None]:
     print(f"Loading trait mapping from: {args.trait_file}")
     trait_map = load_trait_mapping(args.trait_file, args.trait_column)
     print(f"  Loaded {len(trait_map)} species")
 
-    # Count species with trait
     n_with_trait, n_total = trait_species_count(trait_map)
     print(f"  Species with trait: {n_with_trait}/{n_total}")
 
-    # Load calibrations if provided
     calibrations = None
     if args.calibrations:
         print(f"Loading fossil calibrations from: {args.calibrations}")
         calibrations = load_calibrations(args.calibrations)
         print(f"  Loaded {len(calibrations)} calibration points")
+    return trait_map, calibrations
 
-    # Run dating analysis
+
+def _print_run_header(args: argparse.Namespace, calibrations: dict | None) -> None:
     print(f"\nRunning dating analysis on tree: {args.tree}")
     print(f"  Method: {args.method}")
     print(f"  Age unit: {'MYA (absolute)' if calibrations else 'relative'}")
 
-    result = date_trait_origin(
-        tree_newick=args.tree,
-        trait_map=trait_map,
-        calibration_dict=calibrations,
-        method=args.method,
-    )
 
-    # Print results
+def _print_result_summary(result: DatingResult) -> None:
     print(f"\n{'='*60}")
     print("TRAIT ORIGIN RESULTS")
     print(f"{'='*60}")
 
-    print(f"\nOrigin Information:")
+    print("\nOrigin Information:")
     print(f"  Origin node: {result.origin_node}")
     print(f"  Origin age: {result.origin_age:.2f} {result.origin_age_unit}")
     print(f"  Species in originating clade: {len(result.species_in_clade)}")
     print(
         f"  Species with trait: {result.n_species_with_trait}/{result.n_species_total}"
     )
+    _print_origin_clade(result)
+    _print_calibration_info(result)
 
-    if result.species_in_clade:
-        print(f"\n  Species in clade:")
-        for species in sorted(result.species_in_clade):
-            print(f"    - {species}")
 
-    # Print calibration info
-    if result.calibration_info:
-        print(f"\nCalibration Information:")
-        print(
-            f"  Number of calibration points: {result.calibration_info.get('n_calibrations', 'N/A')}"
-        )
-        r_squared = _format_optional_float(
-            result.calibration_info.get("r_squared"),
-            digits=3,
-        )
-        slope = _format_optional_float(result.calibration_info.get("slope"), digits=2)
-        intercept = _format_optional_float(
-            result.calibration_info.get("intercept"),
-            digits=2,
-        )
-        print(f"  R²: {r_squared}")
-        print(f"  Scaling: age = {slope} * distance + {intercept}")
+def _print_origin_clade(result: DatingResult) -> None:
+    if not result.species_in_clade:
+        return
+    print("\n  Species in clade:")
+    for species in sorted(result.species_in_clade):
+        print(f"    - {species}")
 
-    # Print ancestral states for internal nodes
+
+def _print_calibration_info(result: DatingResult) -> None:
+    if not result.calibration_info:
+        return
+    print("\nCalibration Information:")
+    print(
+        f"  Number of calibration points: {result.calibration_info.get('n_calibrations', 'N/A')}"
+    )
+    r_squared = _format_optional_float(
+        result.calibration_info.get("r_squared"),
+        digits=3,
+    )
+    slope = _format_optional_float(result.calibration_info.get("slope"), digits=2)
+    intercept = _format_optional_float(
+        result.calibration_info.get("intercept"),
+        digits=2,
+    )
+    print(f"  R²: {r_squared}")
+    print(f"  Scaling: age = {slope} * distance + {intercept}")
+
+
+def _print_ancestral_states(result: DatingResult, trait_map: dict[str, float]) -> None:
+    print("\nAncestral States (internal nodes):")
+    for node_id, state_info in sorted(result.ancestral_states.items()):
+        if not _should_print_ancestral_node(node_id, trait_map):
+            continue
+        print(f"  {node_id}: {_ancestral_state_display(state_info['state'])}")
+
+
+def _should_print_ancestral_node(node_id: str, trait_map: dict[str, float]) -> bool:
+    return node_id.startswith("internal") or node_id not in trait_map
+
+
+def _ancestral_state_display(state: object) -> str:
+    if isinstance(state, list):
+        return f"[{','.join(map(str, state))}]"
+    return _format_state_value(state)
+
+
+def _print_saved_outputs(
+    written_paths: dict[str, Path], *, save_ancestral: bool
+) -> None:
+    print(f"\nSaved results to: {written_paths['json']}")
+    if save_ancestral:
+        print(f"Saved ancestral states to: {written_paths['ancestral']}")
+
+
+def _print_completion_banner() -> None:
+    print(f"\n{'='*60}")
+    print("Dating analysis complete!")
+    print(f"{'='*60}")
+
+
+def main(args: argparse.Namespace) -> None:
+    """Main entry point for dating CLI."""
+
+    trait_map, calibrations = _load_dating_inputs(args)
+    _print_run_header(args, calibrations)
+    result = date_trait_origin(
+        tree_newick=args.tree,
+        trait_map=trait_map,
+        calibration_dict=calibrations,
+        method=args.method,
+    )
+    _print_result_summary(result)
     if args.show_ancestral:
-        print(f"\nAncestral States (internal nodes):")
-        for node_id, state_info in sorted(result.ancestral_states.items()):
-            if node_id.startswith("internal") or node_id not in trait_map:
-                state = state_info["state"]
-                if isinstance(state, list):
-                    state_str = f"[{','.join(map(str, state))}]"
-                else:
-                    state_str = _format_state_value(state)
-                print(f"  {node_id}: {state_str}")
-
-    # Save results
+        _print_ancestral_states(result, trait_map)
     written_paths = write_dating_outputs(
         result,
         args.output,
         save_ancestral=args.save_ancestral,
     )
-    print(f"\nSaved results to: {written_paths['json']}")
-
-    if args.save_ancestral:
-        print(f"Saved ancestral states to: {written_paths['ancestral']}")
-
-    print(f"\n{'='*60}")
-    print("Dating analysis complete!")
-    print(f"{'='*60}")
+    _print_saved_outputs(written_paths, save_ancestral=args.save_ancestral)
+    _print_completion_banner()
 
 
 def build_parser() -> argparse.ArgumentParser:
