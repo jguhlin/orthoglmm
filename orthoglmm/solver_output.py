@@ -116,6 +116,43 @@ def solver_model_family(test_mode: str, family: str | None) -> str:
     return "unknown"
 
 
+def failed_solver_result_fields(
+    *,
+    error: str,
+    method: str,
+    sigma_phylo: float,
+    diagnostics: dict | None = None,
+    n_input_observations: int | None = None,
+    n_solver_observations: int | None = None,
+    n_solver_dropped_nonfinite: int | None = None,
+) -> dict[str, object]:
+    """Return the common schema for an invalid or failed solver result."""
+
+    if diagnostics is not None:
+        n_input_observations = int(diagnostics["n_input_observations"])
+        n_solver_observations = int(diagnostics["n_solver_observations"])
+        n_solver_dropped_nonfinite = int(diagnostics["n_solver_dropped_nonfinite"])
+    return {
+        "beta": float("nan"),
+        "se_beta": float("nan"),
+        "z_beta": float("nan"),
+        "wald_p": float("nan"),
+        "p_value": float("nan"),
+        "sigma_phylo": float(sigma_phylo),
+        "converged": False,
+        "success": False,
+        "max_grad": float("nan"),
+        "n_iter": 0,
+        "fun": float("nan"),
+        "hessian_ok": False,
+        "method": method,
+        "error": error,
+        "n_input_observations": int(n_input_observations or 0),
+        "n_solver_observations": int(n_solver_observations or 0),
+        "n_solver_dropped_nonfinite": int(n_solver_dropped_nonfinite or 0),
+    }
+
+
 def apply_feature_metadata_defaults(
     row: dict,
     *,

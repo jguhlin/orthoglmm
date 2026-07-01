@@ -19,6 +19,7 @@ from orthoglmm.solver_fallback import (  # noqa: E402
     _ridge_logistic_beta_se,
     solve_ridge_fallback,
 )
+from orthoglmm.solver_output import failed_solver_result_fields  # noqa: E402
 from orthoglmm.solver_types import SolverOptions  # noqa: E402
 from orthoglmm.solver_utils import (  # noqa: E402
     SolverPaddingInput,
@@ -257,38 +258,32 @@ class RequiredSolverArrays:
 
 def _failed_solver_result(request: FailedSolverRequest) -> dict:
     diagnostics = dict(request.input_diagnostics)
-    return {
-        "beta": float("nan"),
-        "se_beta": float("nan"),
-        "z_beta": float("nan"),
-        "wald_p": float("nan"),
-        "p_value": float("nan"),
-        "sigma_phylo": float("nan"),
-        "converged": False,
-        "success": False,
-        "max_grad": float("nan"),
-        "n_iter": 0,
-        "fun": float("nan"),
-        "hessian_ok": False,
-        "method": "invalid_solver_inputs",
-        "note": request.error,
-        "error": request.error,
-        "n_eff": float("nan"),
-        "rho_blend": float("nan"),
-        "rho_used": float("nan"),
-        "solver_method": "none",
-        "solver_iterations": 0,
-        "solver_condition": "invalid_inputs",
-        "family_fit": request.family_fit,
-        "n_input_observations": int(diagnostics["n_input_observations"]),
-        "n_solver_observations": int(diagnostics["n_solver_observations"]),
-        "n_solver_dropped_nonfinite": int(
+    out = failed_solver_result_fields(
+        error=request.error,
+        method="invalid_solver_inputs",
+        sigma_phylo=float("nan"),
+        n_input_observations=int(diagnostics["n_input_observations"]),
+        n_solver_observations=int(diagnostics["n_solver_observations"]),
+        n_solver_dropped_nonfinite=int(
             diagnostics.get(
                 "n_solver_dropped_nonfinite",
                 request.n_solver_dropped_nonfinite,
             )
         ),
-    }
+    )
+    out.update(
+        {
+            "note": request.error,
+            "n_eff": float("nan"),
+            "rho_blend": float("nan"),
+            "rho_used": float("nan"),
+            "solver_method": "none",
+            "solver_iterations": 0,
+            "solver_condition": "invalid_inputs",
+            "family_fit": request.family_fit,
+        }
+    )
+    return out
 
 
 def _observed_vector(name: str, values: np.ndarray) -> np.ndarray:

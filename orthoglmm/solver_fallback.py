@@ -14,6 +14,8 @@ import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 from jax.scipy import stats as jstats  # noqa: E402
 
+from orthoglmm.solver_output import failed_solver_result_fields  # noqa: E402
+
 Array = jax.Array
 Family = Literal["bernoulli", "poisson", "gaussian"]
 
@@ -126,25 +128,12 @@ def _failed_fallback_result(
     method: str = "fallback_ridge",
     input_diag: dict,
 ) -> dict:
-    return {
-        "beta": float("nan"),
-        "se_beta": float("nan"),
-        "z_beta": float("nan"),
-        "wald_p": float("nan"),
-        "p_value": float("nan"),
-        "sigma_phylo": 0.0,
-        "converged": False,
-        "success": False,
-        "max_grad": float("nan"),
-        "n_iter": 0,
-        "fun": float("nan"),
-        "hessian_ok": False,
-        "method": method,
-        "error": error,
-        "n_input_observations": int(input_diag["n_input_observations"]),
-        "n_solver_observations": int(input_diag["n_solver_observations"]),
-        "n_solver_dropped_nonfinite": int(input_diag["n_solver_dropped_nonfinite"]),
-    }
+    return failed_solver_result_fields(
+        error=error,
+        method=method,
+        sigma_phylo=0.0,
+        diagnostics=input_diag,
+    )
 
 
 def _finite_fallback_inputs(

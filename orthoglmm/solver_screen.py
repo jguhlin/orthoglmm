@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from orthoglmm.solver_output import failed_solver_result_fields
 from orthoglmm.solver_utils import _array_content_cache_key
 
 
@@ -565,37 +566,31 @@ def _standardize_scalar_feature(
 
 
 def _failed_reverse_score(error: str, *, n_input: int, n_solver: int) -> dict:
-    return {
-        "beta": float("nan"),
-        "se_beta": float("nan"),
-        "z_beta": float("nan"),
-        "wald_p": float("nan"),
-        "p_value": float("nan"),
-        "sigma_phylo": 0.0,
-        "converged": False,
-        "success": False,
-        "max_grad": float("nan"),
-        "n_iter": 0,
-        "fun": float("nan"),
-        "hessian_ok": False,
-        "method": "reverse_score",
-        "error": error,
-        "note": error,
-        "solver_method": "reverse_score",
-        "solver_iterations": 0,
-        "solver_condition": "invalid_screen_inputs",
-        "score_p_spa": float("nan"),
-        "score_spa_status": "not_computed",
-        "score_spa_iterations": 0,
-        "screen_backend": "reverse_score",
-        "screen_statistic": "covariate_adjusted_score",
-        "n_eff": float("nan"),
-        "rho_used": float("nan"),
-        "rho_blend": float("nan"),
-        "n_input_observations": int(n_input),
-        "n_solver_observations": int(n_solver),
-        "n_solver_dropped_nonfinite": int(n_input - n_solver),
-    }
+    out = failed_solver_result_fields(
+        error=error,
+        method="reverse_score",
+        sigma_phylo=0.0,
+        n_input_observations=n_input,
+        n_solver_observations=n_solver,
+        n_solver_dropped_nonfinite=n_input - n_solver,
+    )
+    out.update(
+        {
+            "note": error,
+            "solver_method": "reverse_score",
+            "solver_iterations": 0,
+            "solver_condition": "invalid_screen_inputs",
+            "score_p_spa": float("nan"),
+            "score_spa_status": "not_computed",
+            "score_spa_iterations": 0,
+            "screen_backend": "reverse_score",
+            "screen_statistic": "covariate_adjusted_score",
+            "n_eff": float("nan"),
+            "rho_used": float("nan"),
+            "rho_blend": float("nan"),
+        }
+    )
+    return out
 
 
 def _not_testable_reverse_score(

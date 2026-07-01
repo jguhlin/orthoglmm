@@ -2,6 +2,7 @@ import numpy as np
 
 from orthoglmm.solver_output import (
     effect_direction,
+    failed_solver_result_fields,
     finite_float,
     response_summary_fields,
     solver_failure_flags,
@@ -63,6 +64,29 @@ def test_solver_failure_flags_respect_explicit_status_fields():
     assert failed is False
     assert warning is True
     assert converged is True
+
+
+def test_failed_solver_result_fields_share_invalid_result_schema():
+    out = failed_solver_result_fields(
+        error="bad input",
+        method="invalid",
+        sigma_phylo=0.0,
+        diagnostics={
+            "n_input_observations": 4,
+            "n_solver_observations": 3,
+            "n_solver_dropped_nonfinite": 1,
+        },
+    )
+
+    assert np.isnan(out["beta"])
+    assert np.isnan(out["wald_p"])
+    assert out["method"] == "invalid"
+    assert out["error"] == "bad input"
+    assert out["converged"] is False
+    assert out["success"] is False
+    assert out["n_input_observations"] == 4
+    assert out["n_solver_observations"] == 3
+    assert out["n_solver_dropped_nonfinite"] == 1
 
 
 def test_solver_result_row_combines_solver_diagnostics_and_metadata():
