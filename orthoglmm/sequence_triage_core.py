@@ -1474,7 +1474,7 @@ def _apply_fdr_and_recommendations(
     for _assay, p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
         _assign_assay_fdr(df, gate_valid, p_col, fdr_col)
 
-    for idx, row in df.iterrows():
+    for idx, row in zip(df.index, df.to_dict("records")):
         recommendation = _sequence_recommendation_for_row(
             row,
             prime_fdr_alpha=prime_fdr_alpha,
@@ -1511,13 +1511,13 @@ def _assign_assay_fdr(
     df.loc[valid, fdr_col] = bh_fdr(p)
 
 
-def _sequence_signal_gates_pass(row: pd.Series) -> bool:
+def _sequence_signal_gates_pass(row: pd.Series | dict) -> bool:
     return bool(row.get("orthology_filter_pass", False)) and bool(
         row.get("length_sd_pass", False)
     )
 
 
-def _row_signal_fdrs(row: pd.Series) -> list[tuple[str, float]]:
+def _row_signal_fdrs(row: pd.Series | dict) -> list[tuple[str, float]]:
     signal_fdrs: list[tuple[str, float]] = []
     for assay, _p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
         try:
@@ -1530,7 +1530,7 @@ def _row_signal_fdrs(row: pd.Series) -> list[tuple[str, float]]:
 
 
 def _row_signal_summary(
-    row: pd.Series, weak_fdr_alpha: float
+    row: pd.Series | dict, weak_fdr_alpha: float
 ) -> tuple[float, list[str]]:
     signal_fdrs = _row_signal_fdrs(row)
     if not signal_fdrs:
@@ -1541,7 +1541,7 @@ def _row_signal_summary(
 
 
 def _sequence_recommendation_for_row(
-    row: pd.Series,
+    row: pd.Series | dict,
     *,
     prime_fdr_alpha: float,
     weak_fdr_alpha: float,
