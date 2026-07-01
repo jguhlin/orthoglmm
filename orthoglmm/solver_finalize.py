@@ -24,7 +24,10 @@ from orthoglmm.solver_inference import (  # noqa: E402
 )
 from orthoglmm.solver_pql import _pql_grad_hess_dynamic  # noqa: E402
 from orthoglmm.solver_types import SolverOptions, SolverResult, solver_effect_fields  # noqa: E402
-from orthoglmm.solver_utils import _calculate_neff_from_cholesky  # noqa: E402
+from orthoglmm.solver_utils import (  # noqa: E402
+    NUMERICAL_LINEAR_ALGEBRA_ERRORS,
+    _calculate_neff_from_cholesky,
+)
 
 Family = Literal["bernoulli", "poisson"]
 
@@ -145,7 +148,7 @@ def _apply_optional_firth(
 def _safe_neff(prepared: PreparedFitInputs) -> float | None:
     try:
         return _calculate_neff_from_cholesky(prepared.L)
-    except Exception:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         return None
 
 
