@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from functools import partial
 import glob
 import json
 import math
@@ -925,37 +926,14 @@ def _load_solver_null_pools(
     return pools
 
 
-def _calibrate_global_solver_pool(
-    obs_z: np.ndarray,
-    null_pool: np.ndarray,
-    *,
-    args: argparse.Namespace,
-    state: dict,
-    mode_name: str,
-) -> tuple[np.ndarray, dict, float, float]:
-    return _package_calibrate_global_solver_pool(
-        obs_z,
-        null_pool,
-        args=args,
-        state=state,
-        mode_name=mode_name,
-        calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
-    )
-
-
-def _apply_solver_pools_to_df(
-    df: pd.DataFrame,
-    args: argparse.Namespace,
-    state: dict,
-    bin_pools: dict[str, dict[str, list[float]]],
-) -> tuple[pd.DataFrame, dict[str, dict], dict[str, float], dict[str, float], float]:
-    return _package_apply_solver_pools_to_df(
-        df,
-        args,
-        state,
-        bin_pools,
-        calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
-    )
+_calibrate_global_solver_pool = partial(
+    _package_calibrate_global_solver_pool,
+    calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
+)
+_apply_solver_pools_to_df = partial(
+    _package_apply_solver_pools_to_df,
+    calibrate_mode_from_pooled_null=_calibrate_mode_from_pooled_null,
+)
 
 
 def _resolve_parametric_null_modes(args: argparse.Namespace) -> list[str]:
