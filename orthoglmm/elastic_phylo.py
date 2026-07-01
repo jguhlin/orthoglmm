@@ -380,13 +380,7 @@ class ElasticPhyloKernel:
         jax.Array
             Covariance matrix, shape (n_nodes, n_nodes).
         """
-        scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
-
-        if scalars.shape[0] != self.n_branches:
-            raise ValueError(
-                f"Expected {self.n_branches} scalars, got {scalars.shape[0]}"
-            )
-
+        scalars = self._branch_scalars_jax(log_branch_scalars)
         return elastic_covariance_from_edges(
             self.rows, self.cols, self.base_lengths, scalars, jitter=jitter
         )
@@ -413,7 +407,7 @@ class ElasticPhyloKernel:
         jax.Array
             Scalar penalty value.
         """
-        scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
+        scalars = self._branch_scalars_jax(log_branch_scalars)
         return weight * jnp.sum(scalars**2)
 
     def get_branch_stretch_factors(
@@ -435,7 +429,7 @@ class ElasticPhyloKernel:
             - > 1.0 means branch is stretched (longer = slower evolution)
             - < 1.0 means branch is shrunk (shorter = faster evolution)
         """
-        scalars = np.asarray(log_branch_scalars, dtype=np.float64)
+        scalars = self._branch_scalars_numpy(log_branch_scalars)
         return np.exp(scalars)
 
     def summarize_stretching(
@@ -464,7 +458,7 @@ class ElasticPhyloKernel:
             - min_stretch: minimum stretch factor
         """
         factors = self.get_branch_stretch_factors(log_branch_scalars)
-        log_scalars = np.asarray(log_branch_scalars, dtype=np.float64)
+        log_scalars = self._branch_scalars_numpy(log_branch_scalars)
 
         return {
             "n_branches": self.n_branches,
@@ -475,6 +469,26 @@ class ElasticPhyloKernel:
             "min_stretch": float(np.min(factors)),
             "rms_stretch": float(np.sqrt(np.mean((factors - 1.0) ** 2))),
         }
+
+    def _branch_scalars_jax(
+        self, log_branch_scalars: jax.Array | np.ndarray
+    ) -> jax.Array:
+        scalars = jnp.asarray(log_branch_scalars, dtype=jnp.float64)
+        self._validate_branch_scalar_count(scalars)
+        return scalars
+
+    def _branch_scalars_numpy(
+        self, log_branch_scalars: jax.Array | np.ndarray
+    ) -> np.ndarray:
+        scalars = np.asarray(log_branch_scalars, dtype=np.float64)
+        self._validate_branch_scalar_count(scalars)
+        return scalars
+
+    def _validate_branch_scalar_count(self, scalars) -> None:
+        if scalars.shape[0] != self.n_branches:
+            raise ValueError(
+                f"Expected {self.n_branches} scalars, got {scalars.shape[0]}"
+            )
 
 
 __all__ = [

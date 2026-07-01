@@ -256,6 +256,12 @@ def test_elastic_kernel_wrong_scalar_count(simple_tree_file):
 
     with pytest.raises(ValueError, match="Expected .* scalars"):
         kernel.compute_covariance(wrong_scalars)
+    with pytest.raises(ValueError, match="Expected .* scalars"):
+        kernel.branch_penalty(wrong_scalars)
+    with pytest.raises(ValueError, match="Expected .* scalars"):
+        kernel.get_branch_stretch_factors(wrong_scalars)
+    with pytest.raises(ValueError, match="Expected .* scalars"):
+        kernel.summarize_stretching(wrong_scalars)
 
 
 def test_elastic_kernel_branch_penalty(simple_tree_file):
