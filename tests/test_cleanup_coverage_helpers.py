@@ -31,7 +31,7 @@ from orthoglmm.print_top_candidates import (
 from orthoglmm.scan_fingerprints import load, main as scan_fingerprints_main
 from orthoglmm.scan_fingerprints import scan_fingerprints
 from scripts import prepare_data
-from scripts.merge_parquet import _iter_input_paths, merge_parquet
+from scripts.merge_parquet import MergeParquetRequest, _iter_input_paths, merge_parquet
 from scripts.prepare_data import build_parser as build_prepare_parser
 from scripts.prepare_data import main as prepare_data_main
 from scripts.summarize_candidates import build_parser as build_summary_parser
@@ -392,11 +392,13 @@ def test_merge_parquet_helpers_and_summary_script(tmp_path: Path):
     assert _iter_input_paths([str(shard_dir), str(first)]) == [first, second]
     merged = tmp_path / "merged.parquet"
     merge_parquet(
-        [first, second],
-        merged,
-        source_column="source",
-        compression="snappy",
-        overwrite=False,
+        MergeParquetRequest(
+            inputs=[first, second],
+            output=merged,
+            source_column="source",
+            compression="snappy",
+            overwrite=False,
+        )
     )
     merged_df = pd.read_parquet(merged)
     assert merged_df["x"].tolist() == [1, 2, 3]
@@ -404,7 +406,13 @@ def test_merge_parquet_helpers_and_summary_script(tmp_path: Path):
 
     with pytest.raises(SystemExit, match="already exists"):
         merge_parquet(
-            [first], merged, source_column=None, compression="snappy", overwrite=False
+            MergeParquetRequest(
+                inputs=[first],
+                output=merged,
+                source_column=None,
+                compression="snappy",
+                overwrite=False,
+            )
         )
 
     genome = tmp_path / "genome.csv"

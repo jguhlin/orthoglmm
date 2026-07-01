@@ -9,9 +9,19 @@ path so downstream QC knows where rows originated.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import glob
 from importlib.util import find_spec
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class MergeParquetRequest:
+    inputs: list[Path]
+    output: Path
+    source_column: str | None
+    compression: str
+    overwrite: bool
 
 
 def _iter_input_paths(patterns: list[str]) -> list[Path]:
@@ -89,22 +99,21 @@ def _write_tables(
     return total_rows
 
 
-def merge_parquet(
-    inputs: list[Path],
-    output: Path,
-    source_column: str | None,
-    compression: str,
-    overwrite: bool,
-) -> None:
-    _validate_merge_request(inputs, output, overwrite)
+def merge_parquet(request: MergeParquetRequest) -> None:
+    _validate_merge_request(request.inputs, request.output, request.overwrite)
 
     if find_spec("pyarrow.parquet") is None:  # pragma: no cover - pyarrow is in pixi
         raise SystemExit(
             "pyarrow is required to merge Parquet shards; install pyarrow and retry."
         )
 
-    total_rows = _write_tables(inputs, output, source_column, compression)
-    print(f"Wrote {total_rows} rows to {output}")
+    total_rows = _write_tables(
+        request.inputs,
+        request.output,
+        request.source_column,
+        request.compression,
+    )
+    print(f"Wrote {total_rows} rows to {request.output}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,7 +149,13 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     inputs = _iter_input_paths(args.inputs)
     merge_parquet(
-        inputs, Path(args.output), args.source_column, args.compression, args.overwrite
+        MergeParquetRequest(
+            inputs=inputs,
+            output=Path(args.output),
+            source_column=args.source_column,
+            compression=args.compression,
+            overwrite=args.overwrite,
+        )
     )
 
 

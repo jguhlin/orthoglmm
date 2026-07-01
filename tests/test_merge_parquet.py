@@ -3,7 +3,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from scripts.merge_parquet import _iter_input_paths, build_parser, main, merge_parquet
+from scripts.merge_parquet import (
+    MergeParquetRequest,
+    _iter_input_paths,
+    build_parser,
+    main,
+    merge_parquet,
+)
 
 
 def _write_parquet(path: Path, values: list[int]) -> None:
@@ -44,7 +50,15 @@ def test_iter_input_paths_accepts_literal_files_with_glob_metacharacters(
 
 def test_merge_parquet_rejects_empty_inputs(tmp_path: Path):
     with pytest.raises(SystemExit, match="No Parquet inputs"):
-        merge_parquet([], tmp_path / "out.parquet", None, "snappy", overwrite=False)
+        merge_parquet(
+            MergeParquetRequest(
+                inputs=[],
+                output=tmp_path / "out.parquet",
+                source_column=None,
+                compression="snappy",
+                overwrite=False,
+            )
+        )
 
 
 def test_merge_parquet_rejects_output_that_is_also_input(tmp_path: Path):
@@ -52,7 +66,15 @@ def test_merge_parquet_rejects_output_that_is_also_input(tmp_path: Path):
     _write_parquet(shard, [1])
 
     with pytest.raises(SystemExit, match="must not be one of the input shards"):
-        merge_parquet([shard], shard, None, "snappy", overwrite=True)
+        merge_parquet(
+            MergeParquetRequest(
+                inputs=[shard],
+                output=shard,
+                source_column=None,
+                compression="snappy",
+                overwrite=True,
+            )
+        )
 
     assert pd.read_parquet(shard)["x"].tolist() == [1]
 
@@ -64,14 +86,30 @@ def test_merge_parquet_creates_parent_and_overwrites_when_requested(tmp_path: Pa
     _write_parquet(second, [3])
     output = tmp_path / "nested" / "merged.parquet"
 
-    merge_parquet([first, second], output, "source", "snappy", overwrite=False)
+    merge_parquet(
+        MergeParquetRequest(
+            inputs=[first, second],
+            output=output,
+            source_column="source",
+            compression="snappy",
+            overwrite=False,
+        )
+    )
     merged = pd.read_parquet(output)
     assert merged["x"].tolist() == [1, 2, 3]
     assert merged["source"].tolist() == [str(first), str(first), str(second)]
 
     replacement = tmp_path / "replacement.parquet"
     _write_parquet(replacement, [9])
-    merge_parquet([replacement], output, None, "snappy", overwrite=True)
+    merge_parquet(
+        MergeParquetRequest(
+            inputs=[replacement],
+            output=output,
+            source_column=None,
+            compression="snappy",
+            overwrite=True,
+        )
+    )
 
     assert pd.read_parquet(output)["x"].tolist() == [9]
 
@@ -83,7 +121,15 @@ def test_merge_parquet_preserves_existing_output_without_overwrite(tmp_path: Pat
     _write_parquet(output, [99])
 
     with pytest.raises(SystemExit, match="already exists"):
-        merge_parquet([shard], output, None, "snappy", overwrite=False)
+        merge_parquet(
+            MergeParquetRequest(
+                inputs=[shard],
+                output=output,
+                source_column=None,
+                compression="snappy",
+                overwrite=False,
+            )
+        )
 
     assert pd.read_parquet(output)["x"].tolist() == [99]
 
