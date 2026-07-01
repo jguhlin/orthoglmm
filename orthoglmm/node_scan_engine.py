@@ -9,10 +9,8 @@ import numpy as np
 
 from orthoglmm.node_scan_data import (
     build_node_candidates,
-    load_gene_tree,
+    load_gene_tree_carriers,
     load_gene_tree_scan_data,
-    species_counts,
-    subset_covariates,
 )
 from orthoglmm.node_scan_fit import scan_candidate_matrix
 from orthoglmm.node_scan_results import (
@@ -27,7 +25,7 @@ from orthoglmm.node_scan_screen import (
     select_candidate_subset,
     select_candidates_with_screen,
 )
-from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
+from orthoglmm.node_scan_types import GeneTreeScanData, NodeScanConfig
 from orthoglmm.statistics import max_stat_empirical_p
 
 BlockFn = Callable[[str | Path, Sequence[str], int], list[list[int]]]
@@ -48,25 +46,12 @@ def scan_gene_tree_nulls_only(
 ) -> list[dict]:
     """Generate primary max-stat null rows without refitting observed nodes."""
 
-    tree_path = Path(tree_path)
-    gene_tree = load_gene_tree(tree_path)
-    species_list = list(prep["species_list"])
-    counts = species_counts(gene_tree, species_list)
-    carrier_indices = np.array(
-        [i for i, sp in enumerate(species_list) if counts.get(sp, 0) > 0], dtype=int
-    )
-    og_id = tree_path.name.replace("_tree.txt", "").replace(".tree", "")
-    if carrier_indices.size < (config.min_clade_size + config.min_out_size):
+    carriers = load_gene_tree_carriers(tree_path, prep)
+    if carriers.carrier_indices.size < (config.min_clade_size + config.min_out_size):
         return []
 
-    carrier_species = [species_list[i] for i in carrier_indices]
-    y_subset = np.asarray(prep["phenotype"], dtype=float).reshape(-1)[carrier_indices]
-    phylo_subset = np.asarray(prep["phylo_cov"], dtype=float)[
-        np.ix_(carrier_indices, carrier_indices)
-    ]
-    covariates, weights = subset_covariates(prep, carrier_indices)
     eligible_candidates = build_node_candidates(
-        gene_tree, carrier_species, y_subset, config
+        carriers.gene_tree, carriers.carrier_species, carriers.y_subset, config
     )
     if not eligible_candidates:
         return []
@@ -75,23 +60,23 @@ def scan_gene_tree_nulls_only(
         [cand.mask.astype(float) for cand in eligible_candidates]
     )
     blocks = derive_blocks_fn(
-        species_tree, carrier_species, target_blocks=int(config.clade_blocks)
+        species_tree, carriers.carrier_species, target_blocks=int(config.clade_blocks)
     )
     null_stats, null_indices = null_max_stats_fn(
         candidates=eligible_candidates,
         z_matrix=z_eligible,
-        y_subset=y_subset,
-        phylo_subset=phylo_subset,
-        covariates=covariates,
-        weights=weights,
+        y_subset=carriers.y_subset,
+        phylo_subset=carriers.phylo_subset,
+        covariates=carriers.covariates,
+        weights=carriers.weights,
         config=config,
         blocks=blocks,
-        base_seed=stable_seed_fn(og_id, config.seed),
+        base_seed=stable_seed_fn(carriers.og_id, config.seed),
         perm_indices=null_perm_indices,
     )
     return [
         {
-            "orthogroup_id": og_id,
+            "orthogroup_id": carriers.og_id,
             "phase": "primary",
             "step": 1,
             "perm_index": int(perm_index),

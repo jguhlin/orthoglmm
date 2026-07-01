@@ -5,6 +5,7 @@ from hypothesis import assume, given, settings, strategies as st
 import pytest
 
 import orthoglmm.node_scan as node_scan_mod
+from orthoglmm.node_scan_data import load_gene_tree_carriers
 from orthoglmm.node_scan import (
     NodeCandidate,
     NodeScanConfig,
@@ -56,6 +57,29 @@ def test_node_scan_path_label_and_raw_score_helpers(tmp_path):
     assert normalize_species_label("single|gene1") == "single"
     assert normalize_species_label("B_b_g12.t2") == "B_b"
     assert _raw_abs_score(np.array([1, 0]), np.array([1, 1], dtype=bool)) == 0.0
+
+
+def test_load_gene_tree_carriers_subsets_trait_covariates_and_weights(tmp_path):
+    tree_path = tmp_path / "OG1_tree.txt"
+    tree_path.write_text("(A:0.1,C:0.2);", encoding="utf-8")
+    prep = {
+        "species_list": ["A", "B", "C"],
+        "phenotype": np.array([1.0, 0.0, 2.0]),
+        "phylo_cov": np.arange(9, dtype=float).reshape(3, 3),
+        "busco": np.array([0.9, 0.8, 0.7]),
+        "covariates": np.array([[1.0], [2.0], [3.0]]),
+        "bridge_weights": np.array([1.5, 1.0, 0.5]),
+    }
+
+    carriers = load_gene_tree_carriers(tree_path, prep)
+
+    assert carriers.og_id == "OG1"
+    np.testing.assert_array_equal(carriers.carrier_indices, np.array([0, 2]))
+    assert carriers.carrier_species == ["A", "C"]
+    np.testing.assert_allclose(carriers.y_subset, [1.0, 2.0])
+    np.testing.assert_allclose(carriers.phylo_subset, [[0.0, 2.0], [6.0, 8.0]])
+    np.testing.assert_allclose(carriers.covariates, [[0.9, 1.0], [0.7, 3.0]])
+    np.testing.assert_allclose(carriers.weights, [1.5, 0.5])
 
 
 def test_node_scan_matches_species_prefixed_prokaryote_leaf_labels(tmp_path):

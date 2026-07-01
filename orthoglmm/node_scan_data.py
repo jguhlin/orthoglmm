@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import glob
 from typing import Sequence
@@ -12,6 +13,18 @@ import numpy as np
 from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
 from orthoglmm.pipeline_io import load_prep_bundle
 from orthoglmm.species_labels import match_species_from_label
+
+
+@dataclass(frozen=True)
+class GeneTreeCarrierData:
+    og_id: str
+    gene_tree: dendropy.Tree
+    carrier_indices: np.ndarray
+    carrier_species: list[str]
+    y_subset: np.ndarray
+    phylo_subset: np.ndarray
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
 
 
 def _leaf_label(leaf) -> str:
@@ -143,9 +156,7 @@ def subset_covariates(
     return out_cov, out_weights
 
 
-def load_gene_tree_scan_data(
-    tree_path: str | Path, prep: dict, config: NodeScanConfig
-) -> GeneTreeScanData:
+def load_gene_tree_carriers(tree_path: str | Path, prep: dict) -> GeneTreeCarrierData:
     tree_path = Path(tree_path)
     gene_tree = load_gene_tree(tree_path)
     species_list = list(prep["species_list"])
@@ -159,15 +170,31 @@ def load_gene_tree_scan_data(
         np.ix_(carrier_indices, carrier_indices)
     ]
     covariates, weights = subset_covariates(prep, carrier_indices)
-    return GeneTreeScanData(
+    return GeneTreeCarrierData(
         og_id=tree_path.name.replace("_tree.txt", "").replace(".tree", ""),
+        gene_tree=gene_tree,
         carrier_indices=carrier_indices,
         carrier_species=carrier_species,
         y_subset=y_subset,
         phylo_subset=phylo_subset,
         covariates=covariates,
         weights=weights,
+    )
+
+
+def load_gene_tree_scan_data(
+    tree_path: str | Path, prep: dict, config: NodeScanConfig
+) -> GeneTreeScanData:
+    carriers = load_gene_tree_carriers(tree_path, prep)
+    return GeneTreeScanData(
+        og_id=carriers.og_id,
+        carrier_indices=carriers.carrier_indices,
+        carrier_species=carriers.carrier_species,
+        y_subset=carriers.y_subset,
+        phylo_subset=carriers.phylo_subset,
+        covariates=carriers.covariates,
+        weights=carriers.weights,
         eligible_candidates=build_node_candidates(
-            gene_tree, carrier_species, y_subset, config
+            carriers.gene_tree, carriers.carrier_species, carriers.y_subset, config
         ),
     )
