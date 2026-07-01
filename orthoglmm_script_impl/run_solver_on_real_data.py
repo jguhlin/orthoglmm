@@ -34,6 +34,7 @@ import glob
 import json
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -46,6 +47,31 @@ from orthoglmm.solver_utils import find_optimal_rho
 
 from sklearn.linear_model import LogisticRegression, PoissonRegressor
 from scipy.stats import norm
+
+
+class RidgeFit(NamedTuple):
+    alpha: float
+    beta_main: float
+    beta_gc: float
+    se_main: float
+
+
+class ResultContext(NamedTuple):
+    og_id: str
+    model: str
+    rho: float
+    ridge_lambda: float
+    extra: dict | None = None
+
+
+class FitContext(NamedTuple):
+    args: argparse.Namespace
+    species_list: list[str]
+    species_arr: np.ndarray
+    phylo_cov: np.ndarray
+    phenotype: np.ndarray
+    gc_covariate: np.ndarray
+    pc_covariates: np.ndarray | None
 
 
 def _ridge_with_gc(
@@ -66,42 +92,10 @@ def _ridge_with_gc(
     X = np.asarray(X, dtype=float)
     y = np.asarray(y, dtype=float)
 
-    alpha = float("nan")
-    beta_gc = float("nan")
-
     if family == "bernoulli":
-        C_val = 1.0 / max(ridge_lambda, 1e-4)
-        model = LogisticRegression(
-            fit_intercept=False, C=C_val, solver="lbfgs", max_iter=1000
-        )
-        model.fit(X, y)
-        alpha = float(model.coef_[0][0])
-        beta_main = float(model.coef_[0][1])
-        beta_gc = float(model.coef_[0][2])
-        p = model.predict_proba(X)[:, 1]
-        w = p * (1.0 - p) + 1e-8
-        W = np.diag(w)
-        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
-        try:
-            cov = np.linalg.inv(H)
-            se_main = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se_main = float("nan")
+        fit = _fit_bernoulli_ridge(X, y, ridge_lambda)
     elif family == "poisson":
-        model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=False, max_iter=1000)
-        model.fit(X, y)
-        alpha = float(model.coef_[0])
-        beta_main = float(model.coef_[1])
-        beta_gc = float(model.coef_[2])
-        mu = model.predict(X)
-        w = mu + 1e-8
-        W = np.diag(w)
-        H = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
-        try:
-            cov = np.linalg.inv(H)
-            se_main = float(np.sqrt(cov[1, 1]))
-        except Exception:
-            se_main = float("nan")
+        fit = _fit_poisson_ridge(X, y, ridge_lambda)
     else:
         return {
             "beta": np.nan,
@@ -111,19 +105,19 @@ def _ridge_with_gc(
             "method": f"error_{method_tag}",
         }
 
-    if np.isfinite(se_main) and se_main > 0:
-        z = beta_main / se_main
+    if np.isfinite(fit.se_main) and fit.se_main > 0:
+        z = fit.beta_main / fit.se_main
         p_val = float(2.0 * norm.sf(abs(z)))
     else:
         z = float("nan")
         p_val = float("nan")
 
     return {
-        "alpha": alpha,
-        "beta": beta_main,
-        "beta_main": beta_main,
-        "beta_gc": beta_gc,
-        "se_beta": se_main,
+        "alpha": fit.alpha,
+        "beta": fit.beta_main,
+        "beta_main": fit.beta_main,
+        "beta_gc": fit.beta_gc,
+        "se_beta": fit.se_main,
         "z_beta": z,
         "wald_p": p_val,
         "p_value": p_val,
@@ -136,6 +130,46 @@ def _ridge_with_gc(
         "hessian_ok": True,
         "method": method_tag,
     }
+
+
+def _fit_bernoulli_ridge(
+    X: np.ndarray, y: np.ndarray, ridge_lambda: float
+) -> RidgeFit:
+    C_val = 1.0 / max(ridge_lambda, 1e-4)
+    model = LogisticRegression(
+        fit_intercept=False, C=C_val, solver="lbfgs", max_iter=1000
+    )
+    model.fit(X, y)
+    p = model.predict_proba(X)[:, 1]
+    w = p * (1.0 - p) + 1e-8
+    return RidgeFit(
+        alpha=float(model.coef_[0][0]),
+        beta_main=float(model.coef_[0][1]),
+        beta_gc=float(model.coef_[0][2]),
+        se_main=_ridge_main_se(X, w, ridge_lambda),
+    )
+
+
+def _fit_poisson_ridge(X: np.ndarray, y: np.ndarray, ridge_lambda: float) -> RidgeFit:
+    model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=False, max_iter=1000)
+    model.fit(X, y)
+    mu = model.predict(X)
+    return RidgeFit(
+        alpha=float(model.coef_[0]),
+        beta_main=float(model.coef_[1]),
+        beta_gc=float(model.coef_[2]),
+        se_main=_ridge_main_se(X, mu + 1e-8, ridge_lambda),
+    )
+
+
+def _ridge_main_se(X: np.ndarray, weights: np.ndarray, ridge_lambda: float) -> float:
+    W = np.diag(weights)
+    hessian = X.T @ W @ X + ridge_lambda * np.eye(X.shape[1])
+    try:
+        cov = np.linalg.inv(hessian)
+    except np.linalg.LinAlgError:
+        return float("nan")
+    return float(np.sqrt(cov[1, 1]))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -247,17 +281,12 @@ def _design_matrix(
 
 
 def _result_row(
-    og_id: str,
-    model: str,
+    context: ResultContext,
     res: dict,
-    *,
-    rho: float,
-    ridge_lambda: float,
-    extra: dict | None = None,
 ) -> dict:
     row = {
-        "orthogroup_id": og_id,
-        "model": model,
+        "orthogroup_id": context.og_id,
+        "model": context.model,
         "alpha": res.get("alpha"),
         "beta": res.get("beta"),
         "beta_gc": res.get("beta_gc"),
@@ -269,12 +298,12 @@ def _result_row(
         "n_eff": res.get("n_eff"),
         "method": res.get("method"),
         "note": res.get("note"),
-        "rho_blend": res.get("rho_used", res.get("rho_blend", rho)),
-        "rho_used": res.get("rho_used", res.get("rho_blend", rho)),
-        "ridge_lambda": ridge_lambda,
+        "rho_blend": res.get("rho_used", res.get("rho_blend", context.rho)),
+        "rho_used": res.get("rho_used", res.get("rho_blend", context.rho)),
+        "ridge_lambda": context.ridge_lambda,
     }
-    if extra:
-        row.update(extra)
+    if context.extra:
+        row.update(context.extra)
     return row
 
 
@@ -332,16 +361,16 @@ def _fit_main_records(
     og_id: str,
     x_presence: np.ndarray,
     x_copy: np.ndarray,
-    y: np.ndarray,
-    gc_covariate: np.ndarray,
-    pcs_mat: np.ndarray | None,
-    args: argparse.Namespace,
+    context: FitContext,
     rho_full: float,
 ) -> list[dict]:
-    X_presence = _design_matrix(x_presence, gc_covariate, pcs_mat)
+    args = context.args
+    X_presence = _design_matrix(
+        x_presence, context.gc_covariate, context.pc_covariates
+    )
     res_pres = _ridge_with_gc(
         X_presence,
-        y,
+        context.phenotype,
         family="bernoulli",
         ridge_lambda=args.ridge,
         method_tag="ridge_with_gc_presence",
@@ -355,18 +384,20 @@ def _fit_main_records(
             "method": "all_zero_copy",
         }
     else:
-        X_copy = _design_matrix(x_copy, gc_covariate, pcs_mat)
+        X_copy = _design_matrix(x_copy, context.gc_covariate, context.pc_covariates)
         res_copy = _ridge_with_gc(
             X_copy,
-            y,
+            context.phenotype,
             family="poisson",
             ridge_lambda=args.ridge,
             method_tag="ridge_with_gc_copynumber",
         )
     return [
-        _result_row(og_id, "presence", res_pres, rho=rho_full, ridge_lambda=args.ridge),
         _result_row(
-            og_id, "copynumber", res_copy, rho=rho_full, ridge_lambda=args.ridge
+            ResultContext(og_id, "presence", rho_full, args.ridge), res_pres
+        ),
+        _result_row(
+            ResultContext(og_id, "copynumber", rho_full, args.ridge), res_copy
         ),
     ]
 
@@ -375,21 +406,21 @@ def _fit_node_records(
     og_id: str,
     tree,
     gene_mask: np.ndarray,
-    y: np.ndarray,
-    P_np: np.ndarray,
-    species_arr: np.ndarray,
-    gc_covariate: np.ndarray,
-    pcs_mat: np.ndarray | None,
-    args: argparse.Namespace,
+    context: FitContext,
 ) -> list[dict]:
+    args = context.args
     if args.no_nodes or gene_mask.sum() < 10:
         return []
 
-    y_sub = y[gene_mask]
-    P_sub = P_np[np.ix_(gene_mask, gene_mask)]
-    species_sub = species_arr[gene_mask]
-    gc_sub = gc_covariate[gene_mask]
-    pcs_sub = pcs_mat[gene_mask] if pcs_mat is not None else None
+    y_sub = context.phenotype[gene_mask]
+    P_sub = context.phylo_cov[np.ix_(gene_mask, gene_mask)]
+    species_sub = context.species_arr[gene_mask]
+    gc_sub = context.gc_covariate[gene_mask]
+    pcs_sub = (
+        context.pc_covariates[gene_mask]
+        if context.pc_covariates is not None
+        else None
+    )
     rho_node = _resolve_rho(args, P_sub)
 
     records: list[dict] = []
@@ -404,17 +435,19 @@ def _fit_node_records(
         )
         records.append(
             _result_row(
-                og_id,
-                "node",
+                ResultContext(
+                    og_id,
+                    "node",
+                    rho_node,
+                    args.ridge,
+                    extra={
+                        "node_id": cand["node_id"],
+                        "n_in_clade": cand["n_in"],
+                        "n_total_subset": cand["n_tot"],
+                        "score_diff_prop": cand["score"],
+                    },
+                ),
                 res_node,
-                rho=rho_node,
-                ridge_lambda=args.ridge,
-                extra={
-                    "node_id": cand["node_id"],
-                    "n_in_clade": cand["n_in"],
-                    "n_total_subset": cand["n_tot"],
-                    "score_diff_prop": cand["score"],
-                },
             )
         )
     return records
@@ -423,40 +456,29 @@ def _fit_node_records(
 def _fit_tree_file(
     path: str,
     *,
-    args: argparse.Namespace,
-    species_list: list[str],
-    species_arr: np.ndarray,
-    P_np: np.ndarray,
-    y: np.ndarray,
-    gc_covariate: np.ndarray,
-    pcs_mat: np.ndarray | None,
+    context: FitContext,
 ) -> list[dict]:
     og_id = os.path.basename(path).replace("_tree.txt", "")
     try:
         tree = dendropy.Tree.get(path=path, schema="newick", preserve_underscores=True)
-        x_presence, x_copy = generate_predictors_from_tree(tree, species_list)
+        x_presence, x_copy = generate_predictors_from_tree(tree, context.species_list)
         x_presence = np.asarray(x_presence, dtype=float)
         x_copy = np.asarray(x_copy, dtype=float)
-        rho_full = _resolve_rho(args, P_np)
+        rho_full = _resolve_rho(context.args, context.phylo_cov)
         records = _fit_main_records(
-            og_id, x_presence, x_copy, y, gc_covariate, pcs_mat, args, rho_full
+            og_id, x_presence, x_copy, context, rho_full
         )
         records.extend(
             _fit_node_records(
                 og_id,
                 tree,
                 x_presence == 1,
-                y,
-                P_np,
-                species_arr,
-                gc_covariate,
-                pcs_mat,
-                args,
+                context,
             )
         )
         return records
     except Exception as exc:
-        return [_error_row(og_id, args, exc)]
+        return [_error_row(og_id, context.args, exc)]
 
 
 def main() -> None:
@@ -472,19 +494,21 @@ def main() -> None:
     if not tree_files:
         raise SystemExit(f"No *_tree.txt files found in {args.tree_dir}")
 
-    species_arr = np.asarray(species_list)
+    context = FitContext(
+        args=args,
+        species_list=species_list,
+        species_arr=np.asarray(species_list),
+        phylo_cov=P_np,
+        phenotype=y,
+        gc_covariate=gc_covariate,
+        pc_covariates=pcs_mat,
+    )
     records: list[dict] = []
     for path in tqdm(tree_files, desc="Processing OGs"):
         records.extend(
             _fit_tree_file(
                 path,
-                args=args,
-                species_list=species_list,
-                species_arr=species_arr,
-                P_np=P_np,
-                y=y,
-                gc_covariate=gc_covariate,
-                pcs_mat=pcs_mat,
+                context=context,
             )
         )
 
