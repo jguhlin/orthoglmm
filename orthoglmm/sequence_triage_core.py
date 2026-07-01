@@ -293,49 +293,101 @@ def _representative_gene_leaf_map(
 ) -> dict[str, object] | None:
     seq_lengths = sequence_lengths or {}
     by_species_gene = _leaves_by_species_gene(gene_tree, species_list)
-    present = {sp: genes for sp, genes in by_species_gene.items() if genes}
-    if not present or any(
-        len(genes) > int(relaxed_max_copy) for genes in present.values()
-    ):
+    present = _present_species_genes(by_species_gene, relaxed_max_copy)
+    if present is None:
         return None
 
-    out: dict[str, object] = {}
-    single_copy_lengths: list[int] = []
-    for sp, genes in present.items():
-        if len(genes) != 1:
-            continue
-        leaves = next(iter(genes.values()))
-        leaf = _best_leaf_by_length(leaves, seq_lengths, species_list)
-        out[sp] = leaf
-        length = sequence_length_for_label(_leaf_label(leaf), seq_lengths, species_list)
-        if length is not None:
-            single_copy_lengths.append(int(length))
-    reference_length = (
-        float(np.median(single_copy_lengths)) if single_copy_lengths else float("nan")
+    out, single_copy_lengths = _single_copy_representative_leaves(
+        present, seq_lengths, species_list
     )
-
+    reference_length = _reference_length(single_copy_lengths)
     for sp, genes in present.items():
         if sp in out:
             continue
-        candidates: list[tuple[float, int, str, object]] = []
-        for leaves in genes.values():
-            leaf = _best_leaf_by_length(leaves, seq_lengths, species_list)
-            label = _leaf_label(leaf)
-            length = sequence_length_for_label(label, seq_lengths, species_list)
-            if length is None:
-                length_score = 0
-                distance = 0.0 if not np.isfinite(reference_length) else float("inf")
-            else:
-                length_score = int(length)
-                distance = (
-                    abs(float(length) - reference_length)
-                    if np.isfinite(reference_length)
-                    else -float(length)
-                )
-            candidates.append((distance, -length_score, label, leaf))
-        if candidates:
-            out[sp] = sorted(candidates)[0][3]
+        leaf = _relaxed_multicopy_representative_leaf(
+            genes, seq_lengths, species_list, reference_length
+        )
+        if leaf is not None:
+            out[sp] = leaf
     return out
+
+
+def _present_species_genes(
+    by_species_gene: dict[str, dict[str, list[object]]], relaxed_max_copy: int
+) -> dict[str, dict[str, list[object]]] | None:
+    present = {sp: genes for sp, genes in by_species_gene.items() if genes}
+    if not present:
+        return None
+    max_copy = int(relaxed_max_copy)
+    if any(len(genes) > max_copy for genes in present.values()):
+        return None
+    return present
+
+
+def _single_copy_representative_leaves(
+    present: dict[str, dict[str, list[object]]],
+    seq_lengths: dict[str, int],
+    species_list: Sequence[str],
+) -> tuple[dict[str, object], list[int]]:
+    out: dict[str, object] = {}
+    lengths: list[int] = []
+    for sp, genes in present.items():
+        leaf = _single_copy_representative_leaf(genes, seq_lengths, species_list)
+        if leaf is None:
+            continue
+        out[sp] = leaf
+        length = sequence_length_for_label(_leaf_label(leaf), seq_lengths, species_list)
+        if length is not None:
+            lengths.append(int(length))
+    return out, lengths
+
+
+def _single_copy_representative_leaf(
+    genes: dict[str, list[object]],
+    seq_lengths: dict[str, int],
+    species_list: Sequence[str],
+) -> object | None:
+    if len(genes) != 1:
+        return None
+    return _best_leaf_by_length(next(iter(genes.values())), seq_lengths, species_list)
+
+
+def _reference_length(lengths: Sequence[int]) -> float:
+    return float(np.median(lengths)) if lengths else float("nan")
+
+
+def _relaxed_multicopy_representative_leaf(
+    genes: dict[str, list[object]],
+    seq_lengths: dict[str, int],
+    species_list: Sequence[str],
+    reference_length: float,
+) -> object | None:
+    candidates = [
+        _leaf_candidate_score(
+            _best_leaf_by_length(leaves, seq_lengths, species_list),
+            seq_lengths,
+            species_list,
+            reference_length,
+        )
+        for leaves in genes.values()
+    ]
+    return sorted(candidates)[0][3] if candidates else None
+
+
+def _leaf_candidate_score(
+    leaf: object,
+    seq_lengths: dict[str, int],
+    species_list: Sequence[str],
+    reference_length: float,
+) -> tuple[float, int, str, object]:
+    label = _leaf_label(leaf)
+    length = sequence_length_for_label(label, seq_lengths, species_list)
+    if length is None:
+        distance = 0.0 if not np.isfinite(reference_length) else float("inf")
+        return distance, 0, label, leaf
+    length_int = int(length)
+    distance = _representative_length_distance(length_int, reference_length)
+    return distance, -length_int, label, leaf
 
 
 def _leaves_by_species_gene(
