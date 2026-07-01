@@ -34,6 +34,13 @@ from orthoglmm.statistics import (  # noqa: E402
 Family = Literal["bernoulli", "poisson", "gaussian"]
 
 _PHYLO_FACTOR_CACHE: dict[tuple, tuple[np.ndarray, float, np.ndarray | None]] = {}
+_PQL_SOLVER_ERRORS = (
+    ArithmeticError,
+    FloatingPointError,
+    np.linalg.LinAlgError,
+    RuntimeError,
+    ValueError,
+)
 
 
 @dataclass
@@ -629,7 +636,7 @@ def _fit_pql_path(request: PqlFitRequest) -> tuple[dict | None, str]:
             family=request.robust.family_used,
             options=request.options,
         )
-    except Exception as exc:
+    except _PQL_SOLVER_ERRORS as exc:
         return None, f"JAX exception: {exc}"
 
     if res_pql.converged and np.isfinite(res_pql.z_beta):
