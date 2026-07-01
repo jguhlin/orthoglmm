@@ -17,6 +17,11 @@ import numpy as np
 import pandas as pd
 
 
+_COUNT_CHUNK_INVALID = "invalid"
+_COUNT_CHUNK_NEGATIVE = "negative"
+_COUNT_CHUNK_OK = "ok"
+
+
 @dataclass(frozen=True)
 class _CountMatrixHeader:
     id_col: str
@@ -70,17 +75,26 @@ def _validate_count_values(
 ) -> bool | None:
     saw_negative = False
     for chunk in pd.read_csv(count_matrix, sep=sep, engine="python", chunksize=20000):
-        try:
-            counts = chunk[species_cols].to_numpy(dtype=float)
-        except ValueError:
-            print("ERROR: count matrix contains non-numeric count values")
+        status = _count_chunk_status(chunk, species_cols)
+        if status == _COUNT_CHUNK_INVALID:
             return None
-        if not np.isfinite(counts).all():
-            print("ERROR: count matrix contains NaN or infinite values")
-            return None
-        if (counts < 0).any():
+        if status == _COUNT_CHUNK_NEGATIVE:
             saw_negative = True
     return saw_negative
+
+
+def _count_chunk_status(chunk: pd.DataFrame, species_cols: list[str]) -> str:
+    try:
+        counts = chunk[species_cols].to_numpy(dtype=float)
+    except ValueError:
+        print("ERROR: count matrix contains non-numeric count values")
+        return _COUNT_CHUNK_INVALID
+    if not np.isfinite(counts).all():
+        print("ERROR: count matrix contains NaN or infinite values")
+        return _COUNT_CHUNK_INVALID
+    if (counts < 0).any():
+        return _COUNT_CHUNK_NEGATIVE
+    return _COUNT_CHUNK_OK
 
 
 def _print_phenotype_species_check(
