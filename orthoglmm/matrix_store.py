@@ -277,26 +277,27 @@ class MatrixStore:
             self._part_cache.popitem(last=False)
         return part
 
-    def _cache_counts_from_record(self, rec: pd.Series) -> np.ndarray:
+    def _cache_counts_from_record(self, rec: pd.Series | dict) -> np.ndarray:
         if (
             self._manifest is not None
             and self._manifest.get("layout") == "sparse_parquet"
         ):
             return self._sparse_cache_counts_from_record(rec)
         manifest_species = list(self._manifest.get("species", []))  # type: ignore[union-attr]
+        manifest_species_set = set(manifest_species)
         values = []
         for species in self.species_list:
-            if species in rec.index:
+            if species in rec:
                 values.append(float(rec[species]))
-            elif species in manifest_species:
+            elif species in manifest_species_set:
                 values.append(float(rec[species]))
             else:
                 values.append(0.0)
         return np.asarray(values, dtype=float)
 
-    def _matrix_row_from_cache_record(self, rec: pd.Series) -> MatrixRow:
+    def _matrix_row_from_cache_record(self, rec: pd.Series | dict) -> MatrixRow:
         metadata_cols = list(self._manifest.get("metadata_columns", []))  # type: ignore[union-attr]
-        meta = {col: rec[col] for col in metadata_cols if col in rec.index}
+        meta = {col: rec[col] for col in metadata_cols if col in rec}
         meta.setdefault("feature_id", str(rec["feature_id"]))
         meta.setdefault("feature_type", self.default_feature_type)
         meta.setdefault("parent_orthogroup_id", str(rec["feature_id"]))
@@ -307,7 +308,7 @@ class MatrixStore:
             row_index=int(rec["row_index"]),
         )
 
-    def _sparse_cache_counts_from_record(self, rec: pd.Series) -> np.ndarray:
+    def _sparse_cache_counts_from_record(self, rec: pd.Series | dict) -> np.ndarray:
         manifest_species = [str(x) for x in self._manifest.get("species", [])]  # type: ignore[union-attr]
         source = np.zeros(len(manifest_species), dtype=float)
         idxs = rec.get("species_indices", [])
@@ -346,7 +347,7 @@ class MatrixStore:
                 df = df.loc[df["feature_id"].astype(str).isin(wanted_ids)]
             if df.empty:
                 continue
-            for _, rec in df.iterrows():
+            for rec in df.to_dict("records"):
                 yield self._matrix_row_from_cache_record(rec)
 
 
@@ -410,12 +411,14 @@ def _attach_metadata_columns(
     meta_df = pd.DataFrame([metadata.get(str(row_id), {}) for row_id in ids])
     if meta_df.empty:
         return
+    seen_metadata_columns = set(metadata_columns)
     for col in meta_df.columns:
         if col == "feature_id":
             continue
         out[col] = meta_df[col].to_numpy()
-        if col not in metadata_columns:
+        if col not in seen_metadata_columns:
             metadata_columns.append(str(col))
+            seen_metadata_columns.add(str(col))
 
 
 def _index_rows_for_part(
