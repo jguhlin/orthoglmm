@@ -28,6 +28,10 @@ class ReverseScoreContext:
 
 
 _REVERSE_SCORE_CONTEXT_CACHE: dict[tuple, ReverseScoreContext] = {}
+_REVERSE_SCORE_NOTE = (
+    "reverse-regression tier-1 score screen; "
+    "effect is standardized trait~feature score coefficient"
+)
 
 
 def _normal_two_sided_p(z_score: float) -> float:
@@ -520,6 +524,35 @@ def solve_reverse_score(
     se = float(math.sqrt(max(denom_var, 1e-12)) / max(info, 1e-12))
     z_score = float(score / math.sqrt(denom_var))
     p_value = _normal_two_sided_p(z_score)
+    return _successful_reverse_score_result(
+        beta=beta,
+        se=se,
+        z_score=z_score,
+        p_value=p_value,
+        spa_p=spa_p,
+        spa_status=spa_status,
+        spa_iterations=spa_iterations,
+        ctx=ctx,
+        feature_family=feature_family,
+        n_input=n_input,
+        n_solver=n_solver,
+    )
+
+
+def _successful_reverse_score_result(
+    *,
+    beta: float,
+    se: float,
+    z_score: float,
+    p_value: float,
+    spa_p: float,
+    spa_status: str,
+    spa_iterations: int,
+    ctx: ReverseScoreContext,
+    feature_family: str | None,
+    n_input: int,
+    n_solver: int,
+) -> dict:
     return {
         "beta": beta,
         "se_beta": se,
@@ -535,10 +568,7 @@ def solve_reverse_score(
         "hessian_ok": True,
         "method": "reverse_score",
         "error": None,
-        "note": (
-            "reverse-regression tier-1 score screen; "
-            "effect is standardized trait~feature score coefficient"
-        ),
+        "note": _REVERSE_SCORE_NOTE,
         "solver_method": "reverse_score",
         "solver_iterations": 0,
         "solver_condition": "screen_score",
@@ -730,44 +760,18 @@ def solve_reverse_score_batch(
                     0,
                 )
             family = families[int(feature_index)]
-            results[int(feature_index)] = {
-                "beta": beta,
-                "se_beta": se,
-                "z_beta": z_score,
-                "wald_p": p_value,
-                "p_value": p_value,
-                "sigma_phylo": 0.0,
-                "converged": True,
-                "success": True,
-                "max_grad": 0.0,
-                "n_iter": 0,
-                "fun": 0.0,
-                "hessian_ok": True,
-                "method": "reverse_score",
-                "error": None,
-                "note": (
-                    "reverse-regression tier-1 score screen; "
-                    "effect is standardized trait~feature score coefficient"
-                ),
-                "solver_method": "reverse_score",
-                "solver_iterations": 0,
-                "solver_condition": "screen_score",
-                "score_p_spa": spa_p,
-                "score_spa_status": spa_status,
-                "score_spa_iterations": int(spa_iterations),
-                "family_fit": ctx.trait_family,
-                "feature_family": family,
-                "screen_backend": "reverse_score",
-                "screen_trait_family": ctx.trait_family,
-                "screen_feature_family": family,
-                "screen_statistic": "covariate_adjusted_score",
-                "screen_feature_standardized": True,
-                "n_eff": float(ctx.y.size),
-                "rho_used": float("nan"),
-                "rho_blend": float("nan"),
-                "n_input_observations": int(n_input),
-                "n_solver_observations": int(n_solver),
-                "n_solver_dropped_nonfinite": int(n_input - n_solver),
-            }
+            results[int(feature_index)] = _successful_reverse_score_result(
+                beta=beta,
+                se=se,
+                z_score=z_score,
+                p_value=p_value,
+                spa_p=spa_p,
+                spa_status=spa_status,
+                spa_iterations=spa_iterations,
+                ctx=ctx,
+                feature_family=family,
+                n_input=n_input,
+                n_solver=n_solver,
+            )
 
     return [result for result in results if result is not None]
