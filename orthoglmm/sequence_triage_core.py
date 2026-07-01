@@ -8,7 +8,7 @@ import glob
 import hashlib
 import re
 import warnings
-from typing import Sequence
+from typing import Callable, Sequence
 
 import dendropy
 import numpy as np
@@ -546,13 +546,7 @@ def _terminal_branch_lengths(leaf_map: dict[str, object]) -> dict[str, float]:
 def species_terminal_branch_lengths(
     species_tree: dendropy.Tree, species_list: Sequence[str]
 ) -> dict[str, float]:
-    species_set = set(species_list)
-    out = {sp: float("nan") for sp in species_list}
-    for leaf in species_tree.leaf_node_iter():
-        label = normalize_species_label(_leaf_label(leaf))
-        if label in species_set:
-            out[label] = _finite_edge_length(leaf)
-    return out
+    return _species_leaf_length_map(species_tree, species_list, _finite_edge_length)
 
 
 def _root_to_tip_length(node: object) -> float:
@@ -590,12 +584,20 @@ def _finite_float_or_nan(value: object) -> float:
 def species_root_to_tip_lengths(
     species_tree: dendropy.Tree, species_list: Sequence[str]
 ) -> dict[str, float]:
+    return _species_leaf_length_map(species_tree, species_list, _root_to_tip_length)
+
+
+def _species_leaf_length_map(
+    species_tree: dendropy.Tree,
+    species_list: Sequence[str],
+    length_fn: Callable[[object], float],
+) -> dict[str, float]:
     species_set = set(species_list)
     out = {sp: float("nan") for sp in species_list}
     for leaf in species_tree.leaf_node_iter():
         label = normalize_species_label(_leaf_label(leaf))
         if label in species_set:
-            out[label] = _root_to_tip_length(leaf)
+            out[label] = length_fn(leaf)
     return out
 
 
