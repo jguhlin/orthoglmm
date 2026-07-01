@@ -22,6 +22,7 @@ from orthoglmm.solver_pql import (  # noqa: E402
     _pql_loss,
 )
 from orthoglmm.solver_utils import (  # noqa: E402
+    NUMERICAL_LINEAR_ALGEBRA_ERRORS,
     _calculate_neff_from_cholesky,
     _safe_covariates,
     _safe_mask,
@@ -303,7 +304,7 @@ def _estimate_raw_neff(L_raw: Array, n_raw: int) -> float:
         return _calculate_neff_from_cholesky(
             jnp.linalg.cholesky(L_raw + 1e-4 * jnp.eye(n_raw))
         )
-    except Exception:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         return float(n_raw)
 
 
