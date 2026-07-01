@@ -8,6 +8,7 @@ import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 
 import numpy as np
 
@@ -19,6 +20,12 @@ from orthoglmm.statistics import (
     two_sided_p_from_z,
     uniform_ks,
 )
+
+CalibratorCurve: TypeAlias = tuple[list[float], list[float]]
+_JSON_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
+_PLOT_WRITE_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+_NUMERIC_CONVERSION_ERRORS = (TypeError, ValueError, OverflowError)
+_CALIBRATED_NULL_ERRORS = _JSON_READ_ERRORS + _NUMERIC_CONVERSION_ERRORS
 
 
 @dataclass(frozen=True)
@@ -77,7 +84,7 @@ def _save_plot(x: np.ndarray, y: np.ndarray, title: str, outfile: Path) -> None:
     outfile.parent.mkdir(parents=True, exist_ok=True)
     try:
         _write_plot_image(x, y, title, outfile)
-    except Exception as e:
+    except _PLOT_WRITE_ERRORS as e:
         _write_plot_fallback_csv(x, y, outfile, e)
 
 
@@ -248,7 +255,7 @@ def _load_null_z_scores(null_dir: str | Path) -> list[float]:
 def _read_null_json(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text())
-    except Exception as exc:
+    except _JSON_READ_ERRORS as exc:
         warnings.warn(
             f"Skipping unreadable null JSON {path}: {exc}",
             RuntimeWarning,
@@ -262,7 +269,7 @@ def _presence_null_z_score(obj: dict, path: Path) -> float | None:
         return None
     try:
         return float(z)
-    except Exception as exc:
+    except _NUMERIC_CONVERSION_ERRORS as exc:
         warnings.warn(
             f"Skipping non-numeric null z-score in {path}: {z!r} ({exc})",
             RuntimeWarning,
@@ -282,7 +289,7 @@ def _eval_stepwise_iso(zv: float, xs: list[float], ys: list[float]) -> float:
     return float(p)
 
 
-def _load_presence_calibrator(path: str | Path) -> tuple[list[float], list[float]]:
+def _load_presence_calibrator(path: str | Path) -> CalibratorCurve:
     with open(path, "r") as fh:
         cal = json.load(fh)
     pres_map = cal.get("presence") or {}
@@ -304,7 +311,7 @@ def _plot_null_suite(
     _plot_raw_null_presence(z_arr, outdir)
 
     if null_calibrator and os.path.exists(null_calibrator):
-        _plot_calibrated_null_presence(z_arr, null_calibrator, outdir)
+        _plot_calibrated_null_presence_from_path(z_arr, null_calibrator, outdir)
 
 
 def _plot_raw_null_presence(z_arr: np.ndarray, outdir: Path) -> None:
@@ -315,23 +322,39 @@ def _plot_raw_null_presence(z_arr: np.ndarray, outdir: Path) -> None:
 
 
 def _plot_calibrated_null_presence(
+    z_arr: np.ndarray, calibrator: CalibratorCurve, outdir: Path
+) -> None:
+    p_iso = _calibrated_null_presence_pvalues_from_curve(z_arr, calibrator)
+    x, y = _qq_data(p_iso)
+    ttl = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
+    _save_plot(x, y, ttl, outdir / "qq_null_presence_iso.png")
+
+
+def _plot_calibrated_null_presence_from_path(
     z_arr: np.ndarray, null_calibrator: str | Path, outdir: Path
 ) -> None:
     try:
-        p_iso = _calibrated_null_presence_pvalues(z_arr, null_calibrator)
-        x, y = _qq_data(p_iso)
-        ttl = "QQ – null presence (calibrated iso)" + _qc_suffix_from_p(p_iso)
-        _save_plot(x, y, ttl, outdir / "qq_null_presence_iso.png")
-    except Exception as exc:
+        calibrator = _load_presence_calibrator(null_calibrator)
+        _plot_calibrated_null_presence(z_arr, calibrator, outdir)
+    except _CALIBRATED_NULL_ERRORS as exc:
         warnings.warn(
-            f"Could not generate calibrated null QQ plot: {exc}", RuntimeWarning
+            f"Could not generate calibrated null QQ plot: {exc}",
+            RuntimeWarning,
         )
 
 
 def _calibrated_null_presence_pvalues(
     z_arr: np.ndarray, null_calibrator: str | Path
 ) -> np.ndarray:
-    xs, ys = _load_presence_calibrator(null_calibrator)
+    return _calibrated_null_presence_pvalues_from_curve(
+        z_arr, _load_presence_calibrator(null_calibrator)
+    )
+
+
+def _calibrated_null_presence_pvalues_from_curve(
+    z_arr: np.ndarray, calibrator: CalibratorCurve
+) -> np.ndarray:
+    xs, ys = calibrator
     return np.array([_eval_stepwise_iso(z, xs, ys) for z in z_arr], dtype=float)
 
 
