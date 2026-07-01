@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from orthoglmm.solver_fit import _estimate_raw_neff, prepare_fit_inputs
+from orthoglmm.solver_fit import FitInputRequest, _estimate_raw_neff, prepare_fit_inputs
 from orthoglmm.solver_types import SolverOptions
 
 
@@ -28,14 +28,16 @@ def test_estimate_raw_neff_handles_numerical_failures_without_swallowing_interru
 
 def test_prepare_fit_inputs_standardizes_and_builds_empty_covariate_matrix():
     prepared = prepare_fit_inputs(
-        np.array([1.0, 2.0, 3.0, 4.0]),
-        np.array([0.0, 1.0, 0.0, 1.0]),
-        np.eye(4),
-        offset=None,
-        covariates=None,
-        weights=None,
-        mask=np.ones(4),
-        opts=SolverOptions(standardize=True, compact_if_neff_lt=0.0),
+        FitInputRequest(
+            x_pheno=np.array([1.0, 2.0, 3.0, 4.0]),
+            y=np.array([0.0, 1.0, 0.0, 1.0]),
+            L_phylo=np.eye(4),
+            offset=None,
+            covariates=None,
+            weights=None,
+            mask=np.ones(4),
+            opts=SolverOptions(standardize=True, compact_if_neff_lt=0.0),
+        )
     )
 
     assert prepared.x.shape == (4,)

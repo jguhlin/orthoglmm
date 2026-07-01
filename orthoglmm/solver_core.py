@@ -15,6 +15,7 @@ from orthoglmm.solver_finalize import (  # noqa: E402
     finalize_solver_result,
 )
 from orthoglmm.solver_fit import (  # noqa: E402
+    FitInputRequest,
     initialize_fit_state,
     prepare_fit_inputs,
     run_pql_outer_loop,
@@ -41,14 +42,16 @@ def fit_glmm_laplace(
 
     opts = options or SolverOptions()
     prepared = prepare_fit_inputs(
-        x_pheno,
-        y,
-        L_phylo,
-        offset=offset,
-        covariates=covariates,
-        weights=weights,
-        mask=mask,
-        opts=opts,
+        FitInputRequest(
+            x_pheno=x_pheno,
+            y=y,
+            L_phylo=L_phylo,
+            offset=offset,
+            covariates=covariates,
+            weights=weights,
+            mask=mask,
+            opts=opts,
+        )
     )
     initial = initialize_fit_state(prepared, family, opts)
     pql_fit = run_pql_outer_loop(prepared, initial, family, opts)

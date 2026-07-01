@@ -70,38 +70,76 @@ class PqlFitState:
     dynamic_args: tuple
 
 
-def prepare_fit_inputs(
-    x_pheno: Array | np.ndarray,
-    y: Array | np.ndarray,
-    L_phylo: Array | np.ndarray,
-    *,
-    offset: Array | np.ndarray | None,
-    covariates: Array | np.ndarray | None,
-    weights: Array | np.ndarray | None,
-    mask: Array | np.ndarray | None,
-    opts,
-) -> PreparedFitInputs:
+@dataclass(frozen=True)
+class FitInputRequest:
+    x_pheno: Array | np.ndarray
+    y: Array | np.ndarray
+    L_phylo: Array | np.ndarray
+    offset: Array | np.ndarray | None
+    covariates: Array | np.ndarray | None
+    weights: Array | np.ndarray | None
+    mask: Array | np.ndarray | None
+    opts: object
+
+
+@dataclass(frozen=True)
+class CompactFitInputRequest:
+    x_raw: Array
+    y_raw: Array
+    L_raw: Array
+    offset_arr: Array
+    mask_arr: Array
+    cov_arr: Array | None
+    weights_arr: Array
+    compact_if_neff_lt: float
+
+
+@dataclass(frozen=True)
+class PqlTargetRequest:
+    prepared: PreparedFitInputs
+    initial: InitialFitState
+    opts: object
+    y_target: Array
+    weights_target: Array
+    family: WorkingFamily
+
+
+@dataclass(frozen=True)
+class WorkingResponseRequest:
+    prepared: PreparedFitInputs
+    params: Array
+    original_family: Family
+    iter_idx: int
+    total_iters: int
+    prev_working_y: np.ndarray | None
+    outer_tol: float
+
+
+def prepare_fit_inputs(request: FitInputRequest) -> PreparedFitInputs:
     """Validate, optionally compact, and standardize arrays for a solver fit."""
 
-    x_raw = jnp.asarray(x_pheno, dtype=jnp.float64)
-    y_raw = jnp.asarray(y, dtype=jnp.float64)
-    L_raw = jnp.asarray(L_phylo, dtype=jnp.float64)
+    opts = request.opts
+    x_raw = jnp.asarray(request.x_pheno, dtype=jnp.float64)
+    y_raw = jnp.asarray(request.y, dtype=jnp.float64)
+    L_raw = jnp.asarray(request.L_phylo, dtype=jnp.float64)
     n_raw = x_raw.shape[0]
 
-    offset_arr = _safe_offset(offset, n_raw)
-    mask_arr = _safe_mask(mask, n_raw)
-    cov_arr, _n_cov = _safe_covariates(covariates, n_raw)
-    weights_arr = _safe_weights(weights, n_raw)
+    offset_arr = _safe_offset(request.offset, n_raw)
+    mask_arr = _safe_mask(request.mask, n_raw)
+    cov_arr, _n_cov = _safe_covariates(request.covariates, n_raw)
+    weights_arr = _safe_weights(request.weights, n_raw)
 
     x, y_arr, L, offset_arr, mask_arr, cov_used, weights_used = _maybe_compact_inputs(
-        x_raw=x_raw,
-        y_raw=y_raw,
-        L_raw=L_raw,
-        offset_arr=offset_arr,
-        mask_arr=mask_arr,
-        cov_arr=cov_arr,
-        weights_arr=weights_arr,
-        compact_if_neff_lt=float(opts.compact_if_neff_lt or 0.0),
+        CompactFitInputRequest(
+            x_raw=x_raw,
+            y_raw=y_raw,
+            L_raw=L_raw,
+            offset_arr=offset_arr,
+            mask_arr=mask_arr,
+            cov_arr=cov_arr,
+            weights_arr=weights_arr,
+            compact_if_neff_lt=float(opts.compact_if_neff_lt or 0.0),
+        )
     )
 
     n = x.shape[0]
@@ -182,24 +220,30 @@ def run_pql_outer_loop(
     prev_working_y = None
 
     for iter_idx in range(total_iters):
-        loss_fn = build_pql_loss(
-            prepared, initial, opts, current_y, current_weights, current_family
+        target = PqlTargetRequest(
+            prepared=prepared,
+            initial=initial,
+            opts=opts,
+            y_target=current_y,
+            weights_target=current_weights,
+            family=current_family,
         )
-        dynamic_args = dynamic_loss_args(
-            prepared, initial, opts, current_y, current_weights, current_family
-        )
+        loss_fn = build_pql_loss(target)
+        dynamic_args = dynamic_loss_args(target)
         params, result, _loss_fn_final = run_pql_optimizer(
             opts, params, loss_fn, dynamic_args
         )
         dynamic_args_final = dynamic_args
         working_update = _next_bernoulli_working_response(
-            prepared=prepared,
-            params=params,
-            original_family=family,
-            iter_idx=iter_idx,
-            total_iters=total_iters,
-            prev_working_y=prev_working_y,
-            outer_tol=float(opts.pql_outer_tol),
+            WorkingResponseRequest(
+                prepared=prepared,
+                params=params,
+                original_family=family,
+                iter_idx=iter_idx,
+                total_iters=total_iters,
+                prev_working_y=prev_working_y,
+                outer_tol=float(opts.pql_outer_tol),
+            )
         )
         if working_update is None:
             break
@@ -215,87 +259,73 @@ def run_pql_outer_loop(
     )
 
 
-def build_pql_loss(
-    prepared: PreparedFitInputs,
-    initial: InitialFitState,
-    opts,
-    y_target,
-    weights_target,
-    family: WorkingFamily,
-):
+def build_pql_loss(request: PqlTargetRequest):
+    prepared = request.prepared
+    initial = request.initial
+    opts = request.opts
     return functools.partial(
         _pql_loss,
         x_pheno=prepared.x,
-        y=jnp.asarray(y_target, dtype=jnp.float64),
+        y=jnp.asarray(request.y_target, dtype=jnp.float64),
         L_phylo=prepared.L,
         offset=prepared.offset,
         mask=prepared.mask,
         covariates=prepared.covariates_dynamic,
-        weights=jnp.asarray(weights_target, dtype=jnp.float64),
+        weights=jnp.asarray(request.weights_target, dtype=jnp.float64),
         ridge_lambda=opts.ridge_lambda,
         ridge_lambda_cov=initial.ridge_lambda_cov,
         focal_ridge_lambda=initial.focal_ridge_lambda,
-        family=family,
+        family=request.family,
         clamp_small_sigma=opts.clamp_small_sigma,
     )
 
 
-def dynamic_loss_args(
-    prepared: PreparedFitInputs,
-    initial: InitialFitState,
-    opts,
-    y_target,
-    weights_target,
-    family: WorkingFamily,
-) -> tuple:
+def dynamic_loss_args(request: PqlTargetRequest) -> tuple:
+    prepared = request.prepared
+    initial = request.initial
+    opts = request.opts
     return (
         prepared.x,
-        jnp.asarray(y_target, dtype=jnp.float64),
+        jnp.asarray(request.y_target, dtype=jnp.float64),
         prepared.L,
         prepared.offset,
         prepared.mask,
         prepared.covariates_dynamic,
-        jnp.asarray(weights_target, dtype=jnp.float64),
+        jnp.asarray(request.weights_target, dtype=jnp.float64),
         float(opts.ridge_lambda),
         float(initial.ridge_lambda_cov),
         float(initial.focal_ridge_lambda),
-        family,
+        request.family,
         bool(opts.clamp_small_sigma),
     )
 
 
 def _maybe_compact_inputs(
-    *,
-    x_raw: Array,
-    y_raw: Array,
-    L_raw: Array,
-    offset_arr: Array,
-    mask_arr: Array,
-    cov_arr: Array | None,
-    weights_arr: Array,
-    compact_if_neff_lt: float,
+    request: CompactFitInputRequest,
 ) -> tuple[Array, Array, Array, Array, Array, Array | None, Array]:
-    x = x_raw
-    y_arr = y_raw
-    L = L_raw
-    cov_used = cov_arr
-    weights_used = weights_arr
-    if compact_if_neff_lt <= 0:
+    x = request.x_raw
+    y_arr = request.y_raw
+    L = request.L_raw
+    offset_arr = request.offset_arr
+    mask_arr = request.mask_arr
+    cov_used = request.cov_arr
+    weights_used = request.weights_arr
+    if request.compact_if_neff_lt <= 0:
         return x, y_arr, L, offset_arr, mask_arr, cov_used, weights_used
 
     idx = jnp.where(mask_arr > 0)[0]
-    neff_est = _estimate_raw_neff(L_raw, x_raw.shape[0])
-    if neff_est >= compact_if_neff_lt or idx.size <= 0:
+    neff_est = _estimate_raw_neff(request.L_raw, request.x_raw.shape[0])
+    if neff_est >= request.compact_if_neff_lt or idx.size <= 0:
         return x, y_arr, L, offset_arr, mask_arr, cov_used, weights_used
 
-    x = x_raw[idx]
-    y_arr = y_raw[idx]
-    L = L_raw[jnp.ix_(idx, idx)]
+    x = request.x_raw[idx]
+    y_arr = request.y_raw[idx]
+    L = request.L_raw[jnp.ix_(idx, idx)]
     offset_arr = offset_arr[idx]
     mask_arr = jnp.ones_like(x)
-    weights_used = weights_arr[idx]
-    if cov_arr is not None:
-        cov_used = cov_arr[idx]
+    weights_used = request.weights_arr[idx]
+    if request.cov_arr is not None:
+        cov_used = request.cov_arr[idx]
     return x, y_arr, L, offset_arr, mask_arr, cov_used, weights_used
 
 
@@ -347,19 +377,16 @@ def _focal_ridge_lambda(family: Family, opts) -> float:
 
 
 def _next_bernoulli_working_response(
-    *,
-    prepared: PreparedFitInputs,
-    params: Array,
-    original_family: Family,
-    iter_idx: int,
-    total_iters: int,
-    prev_working_y,
-    outer_tol: float,
+    request: WorkingResponseRequest,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    if original_family != "bernoulli" or (iter_idx + 1) >= total_iters:
+    prepared = request.prepared
+    if (
+        request.original_family != "bernoulli"
+        or (request.iter_idx + 1) >= request.total_iters
+    ):
         return None
     eta = _linear_predictor(
-        params,
+        request.params,
         LinearPredictorInput(
             x_pheno=prepared.x,
             offset=prepared.offset,
@@ -373,7 +400,7 @@ def _next_bernoulli_working_response(
     w_pql = jnp.clip(mu * (1.0 - mu), 1e-3, 0.25)
     z = eta + (jnp.asarray(prepared.y) - mu) / w_pql
     z_np = np.asarray(z, dtype=float)
-    if _working_response_converged(z_np, prev_working_y, outer_tol):
+    if _working_response_converged(z_np, request.prev_working_y, request.outer_tol):
         return None
     weights_np = np.asarray(prepared.weights * w_pql, dtype=float)
     return z_np, weights_np, z_np
