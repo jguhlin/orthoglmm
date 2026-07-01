@@ -13,6 +13,7 @@ from orthoglmm.calibrate_state import (
     pool_key_for_solver_task,
     solver_apply_expected_hashes,
     solver_compatibility_payload,
+    solver_execution_settings,
     solver_settings_payload,
     task_allowed_by_pool_plan,
 )
@@ -114,6 +115,16 @@ def test_solver_settings_payload_context_matches_legacy_keywords():
     assert from_context["selected_by_mode"] is None
     assert from_context["clade_blocks"] == [[0, 1]]
     assert from_context["selected_predictor_fingerprint"]
+
+
+def test_solver_execution_settings_are_shared_with_settings_payload():
+    args = _args()
+    state = _hybrid_state()
+
+    payload = solver_settings_payload(_settings_context(args, state, "hybrid"))
+    settings = solver_execution_settings(args, state)
+
+    assert settings == {key: payload[key] for key in settings}
 
 
 def test_solver_settings_payload_rejects_mixed_or_incomplete_call_styles():

@@ -6,7 +6,7 @@ from collections import Counter
 
 import numpy as np
 
-from orthoglmm.calibrate_state import _array_sha256
+from orthoglmm.calibrate_state import _array_sha256, solver_execution_settings
 from orthoglmm.provenance import hash_jsonable
 
 
@@ -99,20 +99,8 @@ def solver_null_response_signature(
             }
         ),
         "response_transform": "mode_response_raw",
-        "solver_settings": {
-            "ridge_lambda": args.ridge_lambda,
-            "neff_threshold": args.neff_threshold,
-            "rho_blend": args.rho_blend,
-            "solver_backend": getattr(args, "solver_backend", "auto"),
-            "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
-            "pql_iterations": int(getattr(args, "pql_iterations", 3)),
-            "solver_maxiter": int(getattr(args, "solver_maxiter", 1000)),
-            "firth_policy": str(getattr(args, "firth_policy", "always")),
-            "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
-            "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
-            "pad_length": int(state["pad_length"]),
-            "bridge_scale": args.bridge_scale,
-            "bridge_r2_disable": args.bridge_r2_disable,
-        },
+        "solver_settings": solver_execution_settings(
+            args, state, pad_length=int(state["pad_length"])
+        ),
     }
     return hash_jsonable(payload)

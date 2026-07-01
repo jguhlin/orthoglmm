@@ -120,7 +120,7 @@ def solver_settings_payload(
     args = context.args
     state = context.state
     selected_for_hash = selected_ogs_for_settings_hash(state)
-    return {
+    payload = {
         "version": 2,
         "calibration_backend": "solver_permutation",
         "resolved_scheme": context.resolved_scheme,
@@ -138,9 +138,28 @@ def solver_settings_payload(
         "clade_blocks": clade_blocks_payload(context.clade_blocks),
         "clade_blocks_target": args.clade_blocks,
         "seed": args.seed,
-        "rho_blend": args.rho_blend,
+        "selected_ogs": state.get("selected_ogs"),
+        "selected_by_mode": state.get("selected_by_mode"),
+        "selected_predictor_fingerprint": selected_predictor_fingerprint(
+            context.predictor_map, selected_for_hash
+        ),
+    }
+    payload.update(solver_execution_settings(args, state))
+    return payload
+
+
+def solver_execution_settings(
+    args: object,
+    state: dict,
+    *,
+    pad_length: object | None = None,
+) -> dict[str, object]:
+    if pad_length is None:
+        pad_length = state["pad_length"]
+    return {
         "ridge_lambda": args.ridge_lambda,
         "neff_threshold": args.neff_threshold,
+        "rho_blend": args.rho_blend,
         "solver_backend": getattr(args, "solver_backend", "auto"),
         "max_pql_dim": int(getattr(args, "max_pql_dim", 512)),
         "pql_iterations": int(getattr(args, "pql_iterations", 3)),
@@ -148,14 +167,9 @@ def solver_settings_payload(
         "firth_policy": str(getattr(args, "firth_policy", "always")),
         "firth_max_iter": int(getattr(args, "firth_max_iter", 25)),
         "firth_tol": float(getattr(args, "firth_tol", 1e-5)),
-        "pad_length": state["pad_length"],
+        "pad_length": pad_length,
         "bridge_scale": args.bridge_scale,
         "bridge_r2_disable": args.bridge_r2_disable,
-        "selected_ogs": state.get("selected_ogs"),
-        "selected_by_mode": state.get("selected_by_mode"),
-        "selected_predictor_fingerprint": selected_predictor_fingerprint(
-            context.predictor_map, selected_for_hash
-        ),
     }
 
 
