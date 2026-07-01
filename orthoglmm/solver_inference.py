@@ -39,28 +39,6 @@ class FirthCorrection:
     status: str | None
 
 
-@dataclass
-class FirthRefitRequest:
-    family: str
-    opts: object
-    alpha_hat: float
-    beta_hat: float
-    se_beta: float
-    z_beta: float
-    wald_p: float
-    hessian_ok: bool
-    max_grad: float
-    x: object
-    y: object
-    mask: object
-    warm: object
-    best_np: np.ndarray
-    n_cov: int
-    covariates: object
-    offset: object
-    weights: object
-
-
 def _binary_like(values: np.ndarray) -> bool:
     vals = np.unique(np.asarray(values, dtype=float)[np.isfinite(values)])
     return bool(vals.size <= 2 and np.all(np.isin(vals, [0.0, 1.0])))
@@ -185,99 +163,84 @@ def fixed_effect_stats(
     return alpha_hat, beta_hat, se_beta, z_beta, wald_p
 
 
-def apply_firth_refit(request: FirthRefitRequest) -> FirthCorrection:
-    should_firth, status = _firth_decision(request)
-    if not should_firth:
-        return _firth_correction_from_request(request, status)
-    try:
-        firth_res = _run_firth_initializations(
-            _firth_beta_seeds(request),
-            x=request.x,
-            y=request.y,
-            covariates=request.covariates,
-            offset=np.asarray(request.offset, dtype=np.float64),
-            weights=request.weights,
-            mask=request.mask,
-            opts=request.opts,
-        )
-        return _firth_correction_from_result(request, firth_res, status)
-    except _FIRTH_REFIT_ERRORS:
-        return _firth_correction_from_request(request, "firth_error")
-
-
-def _firth_decision(request: FirthRefitRequest) -> tuple[bool, str | None]:
-    policy = _firth_policy(request.family, request.opts)
-    if request.family != "bernoulli" or policy == "never":
-        return False, None
-    if policy == "always":
-        return True, None
-
-    should_firth = needs_firth_refit(
-        x=np.asarray(request.x, dtype=float),
-        y=np.asarray(request.y, dtype=float),
-        mask=np.asarray(request.mask, dtype=float),
-        beta_hat=request.beta_hat,
-        se_beta=request.se_beta,
-        z_beta=request.z_beta,
-        hessian_ok=request.hessian_ok,
-        max_grad=request.max_grad,
-        grad_tol=float(request.opts.grad_tol),
-    )
-    return should_firth, None if should_firth else "firth_skipped_auto"
-
-
-def _firth_policy(family: str, opts) -> str:
-    policy = str(getattr(opts, "firth_policy", "always") or "always").lower()
+def apply_firth_refit(
+    *,
+    family: str,
+    opts,
+    alpha_hat: float,
+    beta_hat: float,
+    se_beta: float,
+    z_beta: float,
+    wald_p: float,
+    hessian_ok: bool,
+    max_grad: float,
+    x,
+    y,
+    mask,
+    warm,
+    best_np: np.ndarray,
+    n_cov: int,
+    covariates,
+    offset,
+    weights,
+) -> FirthCorrection:
+    status = None
+    firth_policy = str(getattr(opts, "firth_policy", "always") or "always").lower()
     if not bool(getattr(opts, "use_firth", True)):
-        policy = "never"
-    if family == "bernoulli" and policy not in {"always", "auto", "never"}:
-        raise ValueError(f"Unsupported firth_policy: {policy}")
-    return policy
+        firth_policy = "never"
+    if family == "bernoulli" and firth_policy not in {"always", "auto", "never"}:
+        raise ValueError(f"Unsupported firth_policy: {firth_policy}")
 
+    should_firth = bool(firth_policy == "always")
+    if firth_policy == "auto" and family == "bernoulli":
+        should_firth = needs_firth_refit(
+            x=np.asarray(x, dtype=float),
+            y=np.asarray(y, dtype=float),
+            mask=np.asarray(mask, dtype=float),
+            beta_hat=beta_hat,
+            se_beta=se_beta,
+            z_beta=z_beta,
+            hessian_ok=hessian_ok,
+            max_grad=max_grad,
+            grad_tol=float(opts.grad_tol),
+        )
+        if not should_firth:
+            status = "firth_skipped_auto"
+    if not (should_firth and family == "bernoulli"):
+        return FirthCorrection(
+            alpha_hat, beta_hat, se_beta, z_beta, wald_p, max_grad, status
+        )
 
-def _firth_beta_seeds(request: FirthRefitRequest) -> list[np.ndarray]:
-    cov_zero = np.zeros(request.n_cov, dtype=np.float64)
-    warm_seed = np.concatenate(
-        [np.asarray(request.warm[0:2], dtype=np.float64), cov_zero]
-    )
-    best_seed = np.asarray(request.best_np[: 2 + request.n_cov], dtype=np.float64)
-    best_seed = np.clip(np.nan_to_num(best_seed, nan=0.0), -10.0, 10.0)
-    return [best_seed, warm_seed, np.zeros_like(best_seed)]
-
-
-def _firth_correction_from_request(
-    request: FirthRefitRequest, status: str | None
-) -> FirthCorrection:
-    return FirthCorrection(
-        request.alpha_hat,
-        request.beta_hat,
-        request.se_beta,
-        request.z_beta,
-        request.wald_p,
-        request.max_grad,
-        status,
-    )
-
-
-def _firth_correction_from_result(
-    request: FirthRefitRequest,
-    firth_res,
-    status: str | None,
-) -> FirthCorrection:
-    if not (firth_res and firth_res.get("success") and firth_res.get("cov") is not None):
-        if firth_res is not None:
+    try:
+        offset_total = np.asarray(offset, dtype=np.float64)
+        cov_zero = np.zeros(n_cov, dtype=np.float64)
+        warm_seed = np.concatenate([np.asarray(warm[0:2], dtype=np.float64), cov_zero])
+        best_seed = np.asarray(best_np[: 2 + n_cov], dtype=np.float64)
+        best_seed = np.clip(np.nan_to_num(best_seed, nan=0.0), -10.0, 10.0)
+        firth_res = _run_firth_initializations(
+            [best_seed, warm_seed, np.zeros_like(best_seed)],
+            x=x,
+            y=y,
+            covariates=covariates,
+            offset=offset_total,
+            weights=weights,
+            mask=mask,
+            opts=opts,
+        )
+        if firth_res and firth_res.get("success") and firth_res.get("cov") is not None:
+            alpha_hat, beta_hat, se_beta, z_beta, wald_p, status = _accept_firth_result(
+                firth_res,
+                alpha_hat=alpha_hat,
+                beta_hat=beta_hat,
+                se_beta=se_beta,
+                z_beta=z_beta,
+                wald_p=wald_p,
+            )
+            max_grad = max(max_grad, float(firth_res.get("grad_norm", 0.0)))
+        elif firth_res is not None:
             status = "firth_failed"
-        return _firth_correction_from_request(request, status)
-
-    alpha_hat, beta_hat, se_beta, z_beta, wald_p, status = _accept_firth_result(
-        firth_res,
-        alpha_hat=request.alpha_hat,
-        beta_hat=request.beta_hat,
-        se_beta=request.se_beta,
-        z_beta=request.z_beta,
-        wald_p=request.wald_p,
-    )
-    max_grad = max(request.max_grad, float(firth_res.get("grad_norm", 0.0)))
+    except _FIRTH_REFIT_ERRORS:
+        status = "firth_error"
     return FirthCorrection(
         alpha_hat, beta_hat, se_beta, z_beta, wald_p, max_grad, status
     )
