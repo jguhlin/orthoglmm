@@ -1,7 +1,6 @@
 """Unit tests for elastic phylogenetic kernel."""
 
 import tempfile
-import warnings
 from pathlib import Path
 
 import numpy as np

@@ -11,8 +11,7 @@ overfitting and keep the tree close to its original form.
 
 from __future__ import annotations
 
-import warnings
-from typing import Tuple, Dict, Optional, Literal
+from typing import Tuple, Dict, Optional
 
 import numpy as np
 import dendropy
@@ -63,62 +62,82 @@ def tree_to_edge_list(
     (parent→child and child→parent) to ensure symmetry in the resulting
     covariance matrix.
     """
+    tree = _load_tree(tree_newick, preserve_underscores=preserve_underscores)
+    node_to_idx, node_obj_to_idx = _index_tree_nodes(tree)
+    if not node_to_idx:
+        raise ValueError("Tree has no nodes with labels")
+
+    edge_records = _bidirectional_edge_records(tree, node_obj_to_idx)
+    if not edge_records:
+        raise ValueError("No edges extracted from tree")
+    rows, cols, base_lengths = _edge_record_arrays(edge_records)
+    return rows, cols, base_lengths, node_to_idx
+
+
+def _load_tree(tree_newick: str, *, preserve_underscores: bool) -> dendropy.Tree:
     try:
-        tree = dendropy.Tree.get(
+        return dendropy.Tree.get(
             path=tree_newick,
             schema="newick",
             preserve_underscores=preserve_underscores,
             rooting="force-rooted",
         )
-    except Exception as e:
-        raise ValueError(f"Failed to parse tree from {tree_newick}: {e}")
+    except Exception as exc:
+        raise ValueError(f"Failed to parse tree from {tree_newick}: {exc}") from exc
 
-    # Assign indices to all nodes via postorder traversal
-    node_to_idx = {}
-    node_obj_to_idx = {}
+
+def _index_tree_nodes(tree: dendropy.Tree) -> tuple[dict[str, int], dict[int, int]]:
+    node_to_idx: dict[str, int] = {}
+    node_obj_to_idx: dict[int, int] = {}
     for idx, node in enumerate(tree.postorder_node_iter()):
-        # For internal nodes without labels, generate an ID
-        label = _get_node_label(node)
-        if label is None:
-            label = f"internal_{idx}"
+        label = _get_node_label(node) or f"internal_{idx}"
         node_to_idx[label] = idx
         node_obj_to_idx[id(node)] = idx
+    return node_to_idx, node_obj_to_idx
 
-    n_nodes = len(node_to_idx)
-    if n_nodes == 0:
-        raise ValueError("Tree has no nodes with labels")
 
-    # Extract edges (bidirectional for symmetry)
-    rows_list = []
-    cols_list = []
-    lengths_list = []
-
+def _bidirectional_edge_records(
+    tree: dendropy.Tree, node_obj_to_idx: dict[int, int]
+) -> list[tuple[int, int, float]]:
+    records: list[tuple[int, int, float]] = []
     for edge in tree.postorder_edge_iter():
-        parent = edge.tail_node
-        child = edge.head_node
-        if parent is None or child is None or parent is child:
-            continue
-        parent_idx = node_obj_to_idx.get(id(parent))
-        child_idx = node_obj_to_idx.get(id(child))
-        if parent_idx is None or child_idx is None:
-            continue
+        record = _edge_record(edge, node_obj_to_idx)
+        if record is not None:
+            records.extend(_bidirectional_record(record))
+    return records
 
-        # Get branch length
-        length = edge.length if edge.length is not None else 0.0
 
-        # Add both directions for symmetry
-        rows_list.extend([parent_idx, child_idx])
-        cols_list.extend([child_idx, parent_idx])
-        lengths_list.extend([length, length])
+def _edge_record(
+    edge: dendropy.Edge, node_obj_to_idx: dict[int, int]
+) -> tuple[int, int, float] | None:
+    parent = edge.tail_node
+    child = edge.head_node
+    if parent is None or child is None or parent is child:
+        return None
+    parent_idx = node_obj_to_idx.get(id(parent))
+    child_idx = node_obj_to_idx.get(id(child))
+    if parent_idx is None or child_idx is None:
+        return None
+    length = edge.length if edge.length is not None else 0.0
+    return parent_idx, child_idx, float(length)
 
-    if not rows_list:
-        raise ValueError("No edges extracted from tree")
 
-    rows = np.array(rows_list, dtype=np.int32)
-    cols = np.array(cols_list, dtype=np.int32)
-    base_lengths = np.array(lengths_list, dtype=np.float64)
+def _bidirectional_record(
+    record: tuple[int, int, float],
+) -> list[tuple[int, int, float]]:
+    parent_idx, child_idx, length = record
+    return [(parent_idx, child_idx, length), (child_idx, parent_idx, length)]
 
-    return rows, cols, base_lengths, node_to_idx
+
+def _edge_record_arrays(
+    records: list[tuple[int, int, float]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rows, cols, lengths = zip(*records)
+    return (
+        np.array(rows, dtype=np.int32),
+        np.array(cols, dtype=np.int32),
+        np.array(lengths, dtype=np.float64),
+    )
 
 
 def _get_node_label(node) -> Optional[str]:
@@ -177,7 +196,6 @@ def elastic_covariance_from_edges(
     rows_np = np.asarray(rows, dtype=np.int32)
     cols_np = np.asarray(cols, dtype=np.int32)
 
-    # Convert inputs to JAX arrays
     rows_j = jnp.asarray(rows, dtype=jnp.int32)
     cols_j = jnp.asarray(cols, dtype=jnp.int32)
     base_lengths_j = jnp.asarray(base_lengths, dtype=jnp.float64)
@@ -185,28 +203,50 @@ def elastic_covariance_from_edges(
 
     # Number of nodes is static metadata from the tree, not a traced value.
     n_nodes = int(max(np.max(rows_np), np.max(cols_np))) + 1
-
-    if (
-        rows_j.shape[0] % 2 != 0
-        or cols_j.shape[0] % 2 != 0
-        or base_lengths_j.shape[0] % 2 != 0
-    ):
-        raise ValueError(
-            "Bidirectional edge representation must have an even number of rows"
-        )
+    _validate_bidirectional_edge_shapes(rows_j, cols_j, base_lengths_j)
 
     # tree_to_edge_list emits [parent->child, child->parent] for each branch.
     # Collapse each pair so the branch scaling stays symmetric even if the caller
     # perturbs only one side of a directed pair.
     parent_idx = rows_np[0::2]
     child_idx = cols_np[0::2]
-    branch_lengths = base_lengths_j[0::2]
-    pair_scalars = 0.5 * (log_scalars[0::2] + log_scalars[1::2])
-    stretched_lengths = branch_lengths * jnp.exp(pair_scalars)
+    stretched_lengths = _stretched_pair_lengths(base_lengths_j, log_scalars)
 
     # Brownian-motion covariance on a rooted tree is M diag(l) M^T, where M is
     # the root-to-node branch-incidence matrix and l are branch lengths.
-    n_branches = parent_idx.shape[0]
+    path_matrix = _path_incidence_matrix(n_nodes, parent_idx, child_idx)
+    M = jnp.asarray(path_matrix, dtype=jnp.float64)
+    cov = (M * stretched_lengths[None, :]) @ M.T
+    cov = cov + jitter * jnp.eye(n_nodes, dtype=jnp.float64)
+    return cov
+
+
+def _validate_bidirectional_edge_shapes(
+    rows: jax.Array, cols: jax.Array, base_lengths: jax.Array
+) -> None:
+    if (
+        rows.shape[0] % 2 == 0
+        and cols.shape[0] % 2 == 0
+        and base_lengths.shape[0] % 2 == 0
+    ):
+        return
+    raise ValueError(
+        "Bidirectional edge representation must have an even number of rows"
+    )
+
+
+def _stretched_pair_lengths(
+    base_lengths: jax.Array, log_scalars: jax.Array
+) -> jax.Array:
+    branch_lengths = base_lengths[0::2]
+    pair_scalars = 0.5 * (log_scalars[0::2] + log_scalars[1::2])
+    return branch_lengths * jnp.exp(pair_scalars)
+
+
+def _path_incidence_matrix(
+    n_nodes: int, parent_idx: np.ndarray, child_idx: np.ndarray
+) -> np.ndarray:
+    n_branches = int(parent_idx.shape[0])
     children_by_parent: dict[int, list[int]] = {}
     branch_for_child: dict[int, int] = {}
     child_nodes = set()
@@ -231,11 +271,7 @@ def elastic_covariance_from_edges(
             path_matrix[child] = parent_path.copy()
             path_matrix[child, branch_for_child[child]] = 1.0
             stack.append(child)
-
-    M = jnp.asarray(path_matrix, dtype=jnp.float64)
-    cov = (M * stretched_lengths[None, :]) @ M.T
-    cov = cov + jitter * jnp.eye(n_nodes, dtype=jnp.float64)
-    return cov
+    return path_matrix
 
 
 def _matrix_pseudoinverse(mat: jax.Array, tol: float = 1e-10) -> jax.Array:
