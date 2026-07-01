@@ -40,6 +40,17 @@ def test_build_firth_design_padded_keeps_all_rows():
     np.testing.assert_allclose(X, np.array([[1.0, 0.0, 2.0], [1.0, 1.0, 3.0]]))
 
 
+def test_build_firth_design_handles_missing_covariates():
+    X, n_cov = _build_firth_design(
+        jnp.array([0.0, 1.0, 2.0]),
+        None,
+        jnp.array([1.0, 1.0, 1.0]),
+    )
+
+    assert n_cov == 0
+    np.testing.assert_allclose(X, np.array([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]]))
+
+
 def test_firth_dynamic_loss_matches_core_loss():
     X = jnp.array([[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])
     y = jnp.array([0.0, 1.0, 1.0])

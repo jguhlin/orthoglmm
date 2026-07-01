@@ -123,18 +123,12 @@ def _build_firth_design(
     if n_valid < 3:
         return np.empty((0, 0), dtype=np.float64), 0
 
+    cov_cols, n_cov = _firth_covariate_columns(covariates, mask_np)
     cols: list[np.ndarray] = [
         np.ones(n_valid, dtype=np.float64),
         np.asarray(x, dtype=np.float64)[mask_np],
+        *cov_cols,
     ]
-    n_cov = 0
-    if covariates is not None:
-        cov_np = np.asarray(covariates, dtype=np.float64)
-        if cov_np.ndim == 1:
-            cov_np = cov_np.reshape(-1, 1)
-        n_cov = int(cov_np.shape[1])
-        for j in range(n_cov):
-            cols.append(cov_np[:, j][mask_np])
     X = np.column_stack(cols)
     return X, n_cov
 
@@ -142,19 +136,27 @@ def _build_firth_design(
 def _build_firth_design_padded(
     x: Array, covariates: Optional[Array]
 ) -> tuple[np.ndarray, int]:
+    cov_cols, n_cov = _firth_covariate_columns(covariates)
     cols: list[np.ndarray] = [
         np.ones(len(x), dtype=np.float64),
         np.asarray(x, dtype=np.float64),
+        *cov_cols,
     ]
-    n_cov = 0
+    return np.column_stack(cols), n_cov
+
+
+def _firth_covariate_columns(
+    covariates: Optional[Array], mask: np.ndarray | None = None
+) -> tuple[list[np.ndarray], int]:
     if covariates is not None:
         cov_np = np.asarray(covariates, dtype=np.float64)
         if cov_np.ndim == 1:
             cov_np = cov_np.reshape(-1, 1)
         n_cov = int(cov_np.shape[1])
-        for j in range(n_cov):
-            cols.append(cov_np[:, j])
-    return np.column_stack(cols), n_cov
+        if mask is None:
+            return [cov_np[:, j] for j in range(n_cov)], n_cov
+        return [cov_np[:, j][mask] for j in range(n_cov)], n_cov
+    return [], 0
 
 
 def _firth_loss(
