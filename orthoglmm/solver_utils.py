@@ -166,7 +166,7 @@ def get_bridge_weights(
     return np.asarray(weights, dtype=np.float64)
 
 
-def _safe_vector(values: Optional[Array], n: int, *, name: str, fill: float) -> Array:
+def _safe_vector(values: Optional[Array], n: int, name: str, fill: float) -> Array:
     if values is None:
         return jnp.full((n,), fill, dtype=jnp.float64)
     arr = jnp.asarray(values, dtype=jnp.float64)
@@ -176,15 +176,15 @@ def _safe_vector(values: Optional[Array], n: int, *, name: str, fill: float) -> 
 
 
 def _safe_offset(offset: Optional[Array], n: int) -> Array:
-    return _safe_vector(offset, n, name="offset", fill=0.0)
+    return _safe_vector(offset, n, "offset", 0.0)
 
 
 def _safe_mask(mask: Optional[Array], n: int) -> Array:
-    return _safe_vector(mask, n, name="mask", fill=1.0)
+    return _safe_vector(mask, n, "mask", 1.0)
 
 
 def _safe_weights(weights: Optional[Array], n: int) -> Array:
-    return _safe_vector(weights, n, name="weights", fill=1.0)
+    return _safe_vector(weights, n, "weights", 1.0)
 
 
 def _safe_covariates(
