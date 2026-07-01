@@ -76,6 +76,22 @@ class ElasticPreparedInputs:
     focal_lambda_base: float
 
 
+@dataclass(frozen=True)
+class ElasticLossConfig:
+    x: Array
+    y: Array
+    offset: Array | None
+    mask: Array
+    covariates: Array | None
+    weights: Array
+    ridge_lambda_cov: float
+    focal_ridge_lambda: float
+    family: Family
+    clamp_small_sigma: bool
+    elastic_kernel: object
+    branch_penalty_weight: float
+
+
 def _required_elastic_arg(name: str, value):
     if value is None:
         raise TypeError(f"missing required argument: {name}")
@@ -263,179 +279,17 @@ def fit_glmm_laplace_elastic(
     return _fit_glmm_laplace_elastic_call(call)
 
 
-def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResult:
-    if ElasticPhyloKernel is None:
-        raise ImportError(
-            "ElasticPhyloKernel not available. "
-            "Ensure orthoglmm.elastic_phylo can be imported."
-        )
-
-    prepared = _prepare_elastic_inputs(call)
+def _elastic_result_from_fit(
+    prepared: ElasticPreparedInputs,
+    best: Array,
+    res,
+    loss_fn_final,
+) -> ElasticSolverResult:
     opts = prepared.opts
     elastic_kernel = prepared.elastic_kernel
     branch_penalty_weight = prepared.branch_penalty_weight
-    family = prepared.family
-    x = prepared.x
-    y_arr = prepared.y
-    offset_arr = prepared.offset
-    mask_arr = prepared.mask
-    cov_used = prepared.covariates
-    weights_used = prepared.weights
     n_cov_used = prepared.n_covariates
     n_branches = prepared.n_branches
-    init_params = prepared.init_params
-    ridge_lambda_cov = prepared.ridge_lambda_cov
-    focal_lambda_base = prepared.focal_lambda_base
-
-    def _pql_loss_elastic(
-        params,
-        x_pheno_local,
-        y_local,
-        L_phylo,
-        offset_local,
-        mask_local,
-        covariates_local,
-        weights_local,
-        ridge_lambda_local,
-        ridge_lambda_cov_local,
-        focal_ridge_lambda_local,
-        family_local,
-        clamp_small_sigma_local,
-        elastic_kernel_local,
-        branch_penalty_weight_local,
-    ):
-        """PQL loss with elastic phylogenetic covariance."""
-        n_cov_l = int(covariates_local.shape[1]) if covariates_local is not None else 0
-        n_branch_l = elastic_kernel_local.n_branches
-
-        alpha = params[0]
-        beta = params[1]
-        gamma = params[2 : 2 + n_cov_l] if n_cov_l > 0 else jnp.array([])
-        log_sigma = params[2 + n_cov_l]
-        log_branch_scalars = params[2 + n_cov_l + 1 : 2 + n_cov_l + 1 + n_branch_l]
-        u_raw = params[2 + n_cov_l + 1 + n_branch_l :]
-
-        P_elastic = elastic_kernel_local.compute_covariance(log_branch_scalars)
-        L_elastic = jnp.linalg.cholesky(P_elastic + 1e-6 * jnp.eye(P_elastic.shape[0]))
-
-        sigma = jnp.exp(log_sigma)
-        if clamp_small_sigma_local:
-            sigma = jnp.maximum(sigma, 0.01)
-
-        u = sigma * (L_elastic @ u_raw)
-
-        alpha_local = params[0]
-        beta_local = params[1]
-        cov_term_local = 0.0
-        if n_cov_l > 0:
-            gamma_local = params[2 : 2 + n_cov_l]
-            cov_term_local = jnp.dot(covariates_local, gamma_local)
-        eta_fixed = alpha_local + beta_local * x_pheno_local + cov_term_local
-        if offset_local is not None:
-            eta_fixed = eta_fixed + offset_local
-
-        eta = eta_fixed + u
-
-        ll = _log_likelihood(y_local, eta, family_local, mask_local, weights_local)
-        prior_u = -0.5 * jnp.sum(u_raw**2)
-        prior_branch = -elastic_kernel_local.branch_penalty(
-            log_branch_scalars, weight=branch_penalty_weight_local
-        )
-        prior_alpha = -0.0 * alpha**2
-        prior_beta = -0.5 * focal_ridge_lambda_local * beta**2
-        prior_gamma = (
-            -0.5 * ridge_lambda_cov_local * jnp.sum(gamma**2) if n_cov_l > 0 else 0.0
-        )
-        prior_sigma = -((log_sigma + 2.0) ** 2)
-        log_prior = (
-            prior_u
-            + prior_branch
-            + prior_alpha
-            + prior_beta
-            + prior_gamma
-            + prior_sigma
-        )
-        return -(ll + log_prior)
-
-    def _build_loss_elastic(y_target, w_target, fam):
-        return functools.partial(
-            _pql_loss_elastic,
-            x_pheno_local=x,
-            y_local=jnp.asarray(y_target, dtype=jnp.float64),
-            L_phylo=None,
-            offset_local=offset_arr,
-            mask_local=mask_arr,
-            covariates_local=cov_used,
-            weights_local=jnp.asarray(w_target, dtype=jnp.float64),
-            ridge_lambda_local=opts.ridge_lambda,
-            ridge_lambda_cov_local=ridge_lambda_cov,
-            focal_ridge_lambda_local=focal_lambda_base,
-            family_local=fam,
-            clamp_small_sigma_local=opts.clamp_small_sigma,
-            elastic_kernel_local=elastic_kernel,
-            branch_penalty_weight_local=branch_penalty_weight,
-        )
-
-    def _run_solver_elastic(init_params_local, loss_fn_local):
-        loss_fn_jit = jit(loss_fn_local)
-
-        use_newton = bool(opts.use_newton)
-        if use_newton:
-
-            @jit
-            def newton_step(params, damping):
-                g = jax.grad(loss_fn_jit)(params)
-                H = jax.hessian(loss_fn_jit)(params)
-                H_damp = H + damping * jnp.eye(H.shape[0])
-                L_H = jnp.linalg.cholesky(H_damp)
-                step = jsp.linalg.cho_solve((L_H, True), -g)
-                return params + step, jnp.max(jnp.abs(g))
-
-            params_local = init_params_local
-            damping = 1.0
-            nit = 0
-            success = False
-            for i in range(max(1, opts.maxiter)):
-                nit = i + 1
-                try:
-                    new_params, max_g = newton_step(params_local, damping)
-                    loss_prev = loss_fn_jit(params_local)
-                    loss_new = loss_fn_jit(new_params)
-                    if loss_new < loss_prev:
-                        params_local = new_params
-                        damping = jnp.maximum(1e-4, damping * 0.5)
-                        if float(max_g) < opts.grad_tol:
-                            success = True
-                            break
-                    else:
-                        damping = damping * 5.0
-                except Exception:
-                    damping = damping * 10.0
-                    continue
-            best_local = params_local
-            res_local = types.SimpleNamespace(
-                success=success,
-                nit=nit,
-                fun=float(loss_fn_local(best_local)),
-                message="newton",
-            )
-        else:
-            res_local = optimize.minimize(
-                loss_fn_jit,
-                init_params_local,
-                method="BFGS",
-                tol=opts.tol,
-                options={"maxiter": opts.maxiter},
-            )
-            best_local = res_local.x
-        return best_local, res_local, loss_fn_local, loss_fn_jit
-
-    loss_fn = _build_loss_elastic(y_arr, weights_used, family)
-    params, res, loss_fn_final, loss_fn_final_jit = _run_solver_elastic(
-        init_params, loss_fn
-    )
-
-    best = params
     success = bool(getattr(res, "success", False))
     best_np = np.asarray(best, dtype=np.float64)
 
@@ -451,20 +305,8 @@ def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResu
     grad_best = jax.grad(loss_fn_final)(best)
     log_sigma_idx = 2 + n_cov_used
     max_grad_fixed = float(jnp.max(jnp.abs(grad_best[: log_sigma_idx + 1])))
-    max_grad = max_grad_fixed
     converged = bool(success or (max_grad_fixed < opts.grad_tol))
-
-    hessian_ok = True
-    try:
-        H = jax.hessian(loss_fn_final)(best)
-        H_reg = H + opts.hessian_jitter * jnp.eye(H.shape[0])
-        L_H = jnp.linalg.cholesky(H_reg)
-        e_beta = jnp.zeros((H.shape[0],), dtype=H.dtype).at[1].set(1.0)
-        beta_col = jsp.linalg.cho_solve((L_H, True), e_beta)
-        var_beta = float(beta_col[1])
-    except Exception:
-        hessian_ok = False
-        var_beta = float("nan")
+    hessian_ok, var_beta = _elastic_beta_variance(best, loss_fn_final, opts)
 
     alpha_hat = float(best_np[0])
     beta_hat = float(best_np[1])
@@ -504,7 +346,7 @@ def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResu
         neff=None,
         success=success,
         converged=converged,
-        max_grad=max_grad,
+        max_grad=max_grad_fixed,
         n_iter=int(getattr(res, "nit", 0)),
         hessian_ok=hessian_ok,
         fun=float(res.fun),
@@ -514,3 +356,167 @@ def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResu
         branch_penalty=branch_penalty_val,
         branch_summary=branch_summary,
     )
+
+
+def _elastic_beta_variance(best: Array, loss_fn, opts: SolverOptions) -> tuple[bool, float]:
+    try:
+        H = jax.hessian(loss_fn)(best)
+        H_reg = H + opts.hessian_jitter * jnp.eye(H.shape[0])
+        L_H = jnp.linalg.cholesky(H_reg)
+        e_beta = jnp.zeros((H.shape[0],), dtype=H.dtype).at[1].set(1.0)
+        beta_col = jsp.linalg.cho_solve((L_H, True), e_beta)
+        return True, float(beta_col[1])
+    except Exception:
+        return False, float("nan")
+
+
+def _pql_loss_elastic(params, config: ElasticLossConfig):
+    """PQL loss with elastic phylogenetic covariance."""
+
+    covariates = config.covariates
+    n_cov = int(covariates.shape[1]) if covariates is not None else 0
+    n_branch = config.elastic_kernel.n_branches
+
+    alpha = params[0]
+    beta = params[1]
+    gamma = params[2 : 2 + n_cov] if n_cov > 0 else jnp.array([])
+    log_sigma = params[2 + n_cov]
+    log_branch_scalars = params[2 + n_cov + 1 : 2 + n_cov + 1 + n_branch]
+    u_raw = params[2 + n_cov + 1 + n_branch :]
+
+    P_elastic = config.elastic_kernel.compute_covariance(log_branch_scalars)
+    L_elastic = jnp.linalg.cholesky(P_elastic + 1e-6 * jnp.eye(P_elastic.shape[0]))
+
+    sigma = jnp.exp(log_sigma)
+    if config.clamp_small_sigma:
+        sigma = jnp.maximum(sigma, 0.01)
+    u = sigma * (L_elastic @ u_raw)
+
+    cov_term = 0.0
+    if n_cov > 0:
+        cov_term = jnp.dot(covariates, gamma)
+    eta_fixed = alpha + beta * config.x + cov_term
+    if config.offset is not None:
+        eta_fixed = eta_fixed + config.offset
+
+    eta = eta_fixed + u
+    ll = _log_likelihood(
+        config.y, eta, config.family, config.mask, config.weights
+    )
+    prior_u = -0.5 * jnp.sum(u_raw**2)
+    prior_branch = -config.elastic_kernel.branch_penalty(
+        log_branch_scalars, weight=config.branch_penalty_weight
+    )
+    prior_alpha = -0.0 * alpha**2
+    prior_beta = -0.5 * config.focal_ridge_lambda * beta**2
+    prior_gamma = (
+        -0.5 * config.ridge_lambda_cov * jnp.sum(gamma**2)
+        if n_cov > 0
+        else 0.0
+    )
+    prior_sigma = -((log_sigma + 2.0) ** 2)
+    return -(
+        ll
+        + prior_u
+        + prior_branch
+        + prior_alpha
+        + prior_beta
+        + prior_gamma
+        + prior_sigma
+    )
+
+
+def _build_loss_elastic(prepared: ElasticPreparedInputs):
+    config = ElasticLossConfig(
+        x=prepared.x,
+        y=jnp.asarray(prepared.y, dtype=jnp.float64),
+        offset=prepared.offset,
+        mask=prepared.mask,
+        covariates=prepared.covariates,
+        weights=jnp.asarray(prepared.weights, dtype=jnp.float64),
+        ridge_lambda_cov=prepared.ridge_lambda_cov,
+        focal_ridge_lambda=prepared.focal_lambda_base,
+        family=prepared.family,
+        clamp_small_sigma=prepared.opts.clamp_small_sigma,
+        elastic_kernel=prepared.elastic_kernel,
+        branch_penalty_weight=prepared.branch_penalty_weight,
+    )
+    return functools.partial(_pql_loss_elastic, config=config)
+
+
+def _run_solver_elastic(init_params, loss_fn, opts: SolverOptions):
+    loss_fn_jit = jit(loss_fn)
+
+    if bool(opts.use_newton):
+        return _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts)
+
+    res = optimize.minimize(
+        loss_fn_jit,
+        init_params,
+        method="BFGS",
+        tol=opts.tol,
+        options={"maxiter": opts.maxiter},
+    )
+    return res.x, res, loss_fn
+
+
+def _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts: SolverOptions):
+    @jit
+    def newton_step(params, damping):
+        g = jax.grad(loss_fn_jit)(params)
+        H = jax.hessian(loss_fn_jit)(params)
+        H_damp = H + damping * jnp.eye(H.shape[0])
+        L_H = jnp.linalg.cholesky(H_damp)
+        step = jsp.linalg.cho_solve((L_H, True), -g)
+        return params + step, jnp.max(jnp.abs(g))
+
+    params = init_params
+    damping = 1.0
+    nit = 0
+    success = False
+    for i in range(max(1, opts.maxiter)):
+        nit = i + 1
+        params, damping, step_converged = _elastic_newton_iteration(
+            newton_step, loss_fn_jit, params, damping, opts
+        )
+        if step_converged:
+            success = True
+            break
+    res = types.SimpleNamespace(
+        success=success,
+        nit=nit,
+        fun=float(loss_fn(params)),
+        message="newton",
+    )
+    return params, res, loss_fn
+
+
+def _elastic_newton_iteration(
+    newton_step, loss_fn_jit, params, damping, opts: SolverOptions
+):
+    try:
+        new_params, max_g = newton_step(params, damping)
+        loss_prev = loss_fn_jit(params)
+        loss_new = loss_fn_jit(new_params)
+    except Exception:
+        return params, damping * 10.0, False
+    if loss_new >= loss_prev:
+        return params, damping * 5.0, False
+    next_damping = jnp.maximum(1e-4, damping * 0.5)
+    return new_params, next_damping, bool(float(max_g) < opts.grad_tol)
+
+
+def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResult:
+    if ElasticPhyloKernel is None:
+        raise ImportError(
+            "ElasticPhyloKernel not available. "
+            "Ensure orthoglmm.elastic_phylo can be imported."
+        )
+
+    prepared = _prepare_elastic_inputs(call)
+    init_params = prepared.init_params
+    loss_fn = _build_loss_elastic(prepared)
+    params, res, loss_fn_final = _run_solver_elastic(
+        init_params, loss_fn, prepared.opts
+    )
+    return _elastic_result_from_fit(prepared, params, res, loss_fn_final)
