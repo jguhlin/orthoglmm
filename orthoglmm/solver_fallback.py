@@ -32,6 +32,13 @@ class FallbackInputs(NamedTuple):
     diag: dict
 
 
+class _FallbackArrays(NamedTuple):
+    x: np.ndarray
+    y: np.ndarray
+    covariates: Optional[np.ndarray]
+    sample_weight: Optional[np.ndarray]
+
+
 def _warm_start(x_np: np.ndarray, y_np: np.ndarray, family: Family) -> np.ndarray:
     """Cheap GLM warm-start for the focal intercept/slope."""
 
@@ -155,7 +162,7 @@ def _finite_fallback_inputs(
     if sw is not None:
         mask &= np.isfinite(sw)
 
-    return _filtered_fallback_inputs(x_arr, y_arr, cov_np, sw, mask)
+    return _filtered_fallback_inputs(_FallbackArrays(x_arr, y_arr, cov_np, sw), mask)
 
 
 def _normalize_fallback_covariates(
@@ -185,20 +192,19 @@ def _normalize_fallback_weights(
 
 
 def _filtered_fallback_inputs(
-    x_arr: np.ndarray,
-    y_arr: np.ndarray,
-    cov_np: Optional[np.ndarray],
-    sw: Optional[np.ndarray],
+    arrays: _FallbackArrays,
     mask: np.ndarray,
 ) -> FallbackInputs:
-    diag = _fallback_input_diag(int(x_arr.shape[0]), mask)
+    diag = _fallback_input_diag(int(arrays.x.shape[0]), mask)
     if np.all(mask):
-        return FallbackInputs(x_arr, y_arr, cov_np, sw, diag)
+        return FallbackInputs(
+            arrays.x, arrays.y, arrays.covariates, arrays.sample_weight, diag
+        )
     return FallbackInputs(
-        x_arr[mask],
-        y_arr[mask],
-        None if cov_np is None else cov_np[mask],
-        None if sw is None else sw[mask],
+        arrays.x[mask],
+        arrays.y[mask],
+        None if arrays.covariates is None else arrays.covariates[mask],
+        None if arrays.sample_weight is None else arrays.sample_weight[mask],
         diag,
     )
 
