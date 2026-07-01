@@ -360,38 +360,8 @@ def _load_prep_bundle(prep_path: str) -> dict:
     return _pipeline_load_prep_bundle(prep_path)
 
 
-def _stream_feature_solver_metadata(
-    args: argparse.Namespace,
-    species_list: list[str],
-    candidate_ids: set[str],
-    *,
-    presence_bins: int,
-    copy_bins: int,
-) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
-    return _package_stream_feature_solver_metadata(
-        args,
-        species_list,
-        candidate_ids,
-        presence_bins=presence_bins,
-        copy_bins=copy_bins,
-    )
-
-
-def _stream_count_solver_metadata(
-    args: argparse.Namespace,
-    species_list: list[str],
-    candidate_ids: set[str],
-    *,
-    presence_bins: int,
-    copy_bins: int,
-) -> tuple[dict[str, dict[str, dict]], dict[str, object], list[dict[str, object]]]:
-    return _package_stream_count_solver_metadata(
-        args,
-        species_list,
-        candidate_ids,
-        presence_bins=presence_bins,
-        copy_bins=copy_bins,
-    )
+_stream_feature_solver_metadata = _package_stream_feature_solver_metadata
+_stream_count_solver_metadata = _package_stream_count_solver_metadata
 
 
 _SOLVER_DESIGN_CACHE: dict[
