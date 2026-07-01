@@ -10,13 +10,16 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-from orthoglmm.solver_finalize import finalize_solver_result
-from orthoglmm.solver_fit import (
+from orthoglmm.solver_finalize import (  # noqa: E402
+    SolverFinalizationRequest,
+    finalize_solver_result,
+)
+from orthoglmm.solver_fit import (  # noqa: E402
     initialize_fit_state,
     prepare_fit_inputs,
     run_pql_outer_loop,
 )
-from orthoglmm.solver_types import SolverOptions, SolverResult
+from orthoglmm.solver_types import SolverOptions, SolverResult  # noqa: E402
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
@@ -50,9 +53,11 @@ def fit_glmm_laplace(
     initial = initialize_fit_state(prepared, family, opts)
     pql_fit = run_pql_outer_loop(prepared, initial, family, opts)
     return finalize_solver_result(
-        prepared=prepared,
-        initial=initial,
-        pql_fit=pql_fit,
-        family=family,
-        opts=opts,
+        SolverFinalizationRequest(
+            prepared=prepared,
+            initial=initial,
+            pql_fit=pql_fit,
+            family=family,
+            opts=opts,
+        )
     )

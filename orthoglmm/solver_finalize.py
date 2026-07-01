@@ -61,16 +61,21 @@ class _FirthEffectRequest:
     effects: _FinalEffects
 
 
-def finalize_solver_result(
-    *,
-    prepared: PreparedFitInputs,
-    initial: InitialFitState,
-    pql_fit: PqlFitState,
-    family: Family,
-    opts: SolverOptions,
-) -> SolverResult:
+@dataclass(frozen=True)
+class SolverFinalizationRequest:
+    prepared: PreparedFitInputs
+    initial: InitialFitState
+    pql_fit: PqlFitState
+    family: Family
+    opts: SolverOptions
+
+
+def finalize_solver_result(request: SolverFinalizationRequest) -> SolverResult:
     """Compute uncertainty, optional Firth correction, and public result fields."""
 
+    prepared = request.prepared
+    pql_fit = request.pql_fit
+    opts = request.opts
     best = pql_fit.params
     res = pql_fit.optimizer_result
     success = bool(getattr(res, "success", False))
@@ -95,10 +100,10 @@ def finalize_solver_result(
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
     effects = _apply_firth_to_effects(
         _FirthEffectRequest(
-            family=family,
+            family=request.family,
             opts=opts,
             prepared=prepared,
-            initial=initial,
+            initial=request.initial,
             best_np=best_np,
             hessian_ok=hessian_ok,
             effects=_FinalEffects(

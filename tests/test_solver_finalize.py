@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from orthoglmm.solver_finalize import (
+    SolverFinalizationRequest,
     _safe_neff,
     _solver_message,
     finalize_solver_result,
@@ -107,11 +108,13 @@ def test_finalize_solver_result_forwards_prepared_state_to_firth(monkeypatch):
     )
 
     result = finalize_solver_result(
-        family="bernoulli",
-        opts=SolverOptions(),
-        prepared=prepared,
-        initial=initial,
-        pql_fit=pql_fit,
+        SolverFinalizationRequest(
+            family="bernoulli",
+            opts=SolverOptions(),
+            prepared=prepared,
+            initial=initial,
+            pql_fit=pql_fit,
+        )
     )
 
     assert result.alpha == 2.0
