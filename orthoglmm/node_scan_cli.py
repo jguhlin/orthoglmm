@@ -100,6 +100,79 @@ NODE_SCAN_DEFAULTS = {
     "observed_summary": None,
 }
 
+NODE_SCAN_ALLOWED_ARGS = (
+    set(NODE_SCAN_CONFIG_ARG_NAMES)
+    | set(NODE_SCAN_RUN_ARG_NAMES)
+    | NODE_SCAN_CONTROL_ARGS
+)
+
+NODE_SCAN_TOML_TEMPLATE = """# OrthoGLMM internal-node scan config.
+# Run with:
+# pixi run node-scan --config node_scan.toml --dry-run
+# pixi run node-scan --config node_scan.toml
+
+[inputs]
+prep_npz = "runs/trait/prep.npz"
+orthofinder_results = "Results_May11"
+species_tree = "inputs/species_tree.nwk"
+
+[outputs]
+outdir = "node_scan"
+
+[scan]
+node_null_task = "full"
+node_null_perms = 200
+min_clade_size = 3
+min_out_size = 10
+min_total_positives = 2
+run_stepwise = true
+
+[performance]
+workers = 8
+worker_threads = 1
+pad_length = 89
+node_prefilter_topk = 128
+node_screen_topk = 16
+node_screen_pad_nodes = 128
+node_solver_backend = "auto"
+node_use_firth = true
+node_pql_iterations = 3
+node_solver_maxiter = 1000
+node_max_pql_dim = 512
+"""
+
+NODE_SCAN_YAML_TEMPLATE = """# OrthoGLMM internal-node scan config.
+# Run with:
+# pixi run node-scan --config node_scan.yaml --dry-run
+# pixi run node-scan --config node_scan.yaml
+
+inputs:
+  prep_npz: runs/trait/prep.npz
+  orthofinder_results: Results_May11
+  species_tree: inputs/species_tree.nwk
+outputs:
+  outdir: node_scan
+scan:
+  node_null_task: full
+  node_null_perms: 200
+  min_clade_size: 3
+  min_out_size: 10
+  min_total_positives: 2
+  run_stepwise: true
+performance:
+  workers: 8
+  worker_threads: 1
+  pad_length: 89
+  node_prefilter_topk: 128
+  node_screen_topk: 16
+  node_screen_pad_nodes: 128
+  node_solver_backend: auto
+  node_use_firth: true
+  node_pql_iterations: 3
+  node_solver_maxiter: 1000
+  node_max_pql_dim: 512
+"""
+
 
 def node_scan_config_from_args(args: argparse.Namespace):
     from orthoglmm.node_scan import NodeScanConfig
@@ -138,71 +211,42 @@ def node_scan_config_from_args(args: argparse.Namespace):
 def node_scan_template(path: str | Path) -> str:
     suffix = Path(path).suffix.lower()
     if suffix == ".toml":
-        return """# OrthoGLMM internal-node scan config.
-# Run with:
-# pixi run node-scan --config node_scan.toml --dry-run
-# pixi run node-scan --config node_scan.toml
+        return NODE_SCAN_TOML_TEMPLATE
+    return NODE_SCAN_YAML_TEMPLATE
 
-[inputs]
-prep_npz = "runs/trait/prep.npz"
-orthofinder_results = "Results_May11"
-species_tree = "inputs/species_tree.nwk"
 
-[outputs]
-outdir = "node_scan"
+def _first_matching_tree_pattern(root: Path) -> Path | None:
+    tree_patterns = [
+        root / "Resolved_Gene_Trees" / "OG*_tree.txt",
+        root / "Resolved_Gene_Trees" / "*_tree.txt",
+        root / "Gene_Trees" / "OG*_tree.txt",
+        root / "Gene_Trees" / "*_tree.txt",
+    ]
+    for pattern in tree_patterns:
+        if glob.glob(str(pattern)):
+            return pattern
+    return None
 
-[scan]
-node_null_task = "full"
-node_null_perms = 200
-min_clade_size = 3
-min_out_size = 10
-min_total_positives = 2
-run_stepwise = true
 
-[performance]
-workers = 8
-worker_threads = 1
-pad_length = 89
-node_prefilter_topk = 128
-node_screen_topk = 16
-node_screen_pad_nodes = 128
-node_solver_backend = "auto"
-node_use_firth = true
-node_pql_iterations = 3
-node_solver_maxiter = 1000
-node_max_pql_dim = 512
-"""
-    return """# OrthoGLMM internal-node scan config.
-# Run with:
-# pixi run node-scan --config node_scan.yaml --dry-run
-# pixi run node-scan --config node_scan.yaml
+def _combined_tree_files(root: Path) -> list[str]:
+    monoliths = [
+        root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
+        root / "Gene_Trees" / "Gene_Trees.txt",
+    ]
+    return [str(path) for path in monoliths if path.exists()]
 
-inputs:
-  prep_npz: runs/trait/prep.npz
-  orthofinder_results: Results_May11
-  species_tree: inputs/species_tree.nwk
-outputs:
-  outdir: node_scan
-scan:
-  node_null_task: full
-  node_null_perms: 200
-  min_clade_size: 3
-  min_out_size: 10
-  min_total_positives: 2
-  run_stepwise: true
-performance:
-  workers: 8
-  worker_threads: 1
-  pad_length: 89
-  node_prefilter_topk: 128
-  node_screen_topk: 16
-  node_screen_pad_nodes: 128
-  node_solver_backend: auto
-  node_use_firth: true
-  node_pql_iterations: 3
-  node_solver_maxiter: 1000
-  node_max_pql_dim: 512
-"""
+
+def _missing_gene_tree_message(root: Path) -> str:
+    found = _combined_tree_files(root)
+    extra = (
+        f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
+        if found
+        else ""
+    )
+    return (
+        f"Could not discover per-OG gene trees under --orthofinder-results {root}."
+        + extra
+    )
 
 
 def discover_node_scan_orthofinder_paths(args: argparse.Namespace) -> None:
@@ -212,30 +256,25 @@ def discover_node_scan_orthofinder_paths(args: argparse.Namespace) -> None:
     if getattr(args, "gene_tree_glob", None) or getattr(args, "gene_tree_list", None):
         return
     root = Path(root_value)
-    tree_patterns = [
-        root / "Resolved_Gene_Trees" / "OG*_tree.txt",
-        root / "Resolved_Gene_Trees" / "*_tree.txt",
-        root / "Gene_Trees" / "OG*_tree.txt",
-        root / "Gene_Trees" / "*_tree.txt",
-    ]
-    for pattern in tree_patterns:
-        if glob.glob(str(pattern)):
-            args.gene_tree_glob = str(pattern)
-            return
-    monoliths = [
-        root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
-        root / "Gene_Trees" / "Gene_Trees.txt",
-    ]
-    found = [str(path) for path in monoliths if path.exists()]
-    extra = (
-        f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
-        if found
-        else ""
-    )
-    raise SystemExit(
-        f"Could not discover per-OG gene trees under --orthofinder-results {root}."
-        + extra
-    )
+    pattern = _first_matching_tree_pattern(root)
+    if pattern is not None:
+        args.gene_tree_glob = str(pattern)
+        return
+    raise SystemExit(_missing_gene_tree_message(root))
+
+
+def _node_scan_output_stem(args: argparse.Namespace) -> str:
+    task = getattr(args, "node_null_task", None) or "full"
+    shard_index = int(getattr(args, "node_null_shard_index", 0) or 0)
+    if task == "fit":
+        return f"node_fit_{shard_index}"
+    if task == "fit-nulls":
+        return f"node_null_{shard_index}"
+    if task == "apply":
+        return "node_scan_applied"
+    if int(getattr(args, "node_null_perms", 200) or 0) == 0:
+        return "node_observed"
+    return "node_scan"
 
 
 def apply_node_scan_outdir(args: argparse.Namespace) -> None:
@@ -243,61 +282,77 @@ def apply_node_scan_outdir(args: argparse.Namespace) -> None:
     if outdir_value is None or getattr(args, "out_prefix", None) is not None:
         return
     outdir = Path(outdir_value)
-    task = getattr(args, "node_null_task", None) or "full"
-    if task == "fit":
-        stem = f"node_fit_{int(getattr(args, 'node_null_shard_index', 0) or 0)}"
-    elif task == "fit-nulls":
-        stem = f"node_null_{int(getattr(args, 'node_null_shard_index', 0) or 0)}"
-    elif task == "apply":
-        stem = "node_scan_applied"
-    elif int(getattr(args, "node_null_perms", 200) or 0) == 0:
-        stem = "node_observed"
-    else:
-        stem = "node_scan"
-    args.out_prefix = str(outdir / stem)
+    args.out_prefix = str(outdir / _node_scan_output_stem(args))
 
 
 def resolved_node_scan_config(args: argparse.Namespace) -> dict[str, object]:
-    keys = sorted(
-        set(NODE_SCAN_CONFIG_ARG_NAMES)
-        | set(NODE_SCAN_RUN_ARG_NAMES)
-        | NODE_SCAN_CONTROL_ARGS
-    )
+    keys = sorted(NODE_SCAN_ALLOWED_ARGS)
     return {key: getattr(args, key, None) for key in keys}
 
 
-def prepare_node_scan_args(args: argparse.Namespace) -> None:
-    if args.write_config_template:
-        path = Path(args.write_config_template)
-        path.write_text(node_scan_template(path), encoding="utf-8")
-        raise SystemExit(0)
+def _write_node_scan_template_if_requested(args: argparse.Namespace) -> None:
+    template_path = getattr(args, "write_config_template", None)
+    if not template_path:
+        return
+    path = Path(template_path)
+    path.write_text(node_scan_template(path), encoding="utf-8")
+    raise SystemExit(0)
 
-    if args.config:
-        config = load_config_file(args.config)
-        allowed = (
-            set(NODE_SCAN_CONFIG_ARG_NAMES)
-            | set(NODE_SCAN_RUN_ARG_NAMES)
-            | NODE_SCAN_CONTROL_ARGS
-        )
-        unknown = sorted(set(config) - allowed)
-        if unknown:
-            raise SystemExit(f"Unknown node-scan config keys: {unknown}")
-        for name, value in config.items():
-            if getattr(args, name, None) is None:
-                setattr(args, name, value)
-            elif (
-                name in {"run_stepwise", "dry_run"}
-                and value
-                and not getattr(args, name)
-            ):
-                setattr(args, name, bool(value))
 
+def _merge_node_scan_config(args: argparse.Namespace) -> None:
+    config_path = getattr(args, "config", None)
+    if not config_path:
+        return
+
+    config = load_config_file(config_path)
+    unknown = sorted(set(config) - NODE_SCAN_ALLOWED_ARGS)
+    if unknown:
+        raise SystemExit(f"Unknown node-scan config keys: {unknown}")
+    for name, value in config.items():
+        _merge_node_scan_config_value(args, name, value)
+
+
+def _merge_node_scan_config_value(
+    args: argparse.Namespace, name: str, value: object
+) -> None:
+    current_value = getattr(args, name, None)
+    if current_value is None:
+        setattr(args, name, value)
+        return
+    if name in {"run_stepwise", "dry_run"} and value and not current_value:
+        setattr(args, name, bool(value))
+
+
+def _apply_node_scan_defaults(args: argparse.Namespace) -> None:
     for name, value in NODE_SCAN_DEFAULTS.items():
         if getattr(args, name, None) is None:
             setattr(args, name, value)
 
+
+def prepare_node_scan_args(args: argparse.Namespace) -> None:
+    _write_node_scan_template_if_requested(args)
+    _merge_node_scan_config(args)
+    _apply_node_scan_defaults(args)
     discover_node_scan_orthofinder_paths(args)
     apply_node_scan_outdir(args)
+
+
+def _validate_node_scan_apply_args(args: argparse.Namespace) -> None:
+    if not args.observed_summary or not args.node_null_input:
+        raise SystemExit(
+            "--node-null-task apply requires --observed-summary and at least one --node-null-input"
+        )
+
+
+def _missing_node_scan_run_inputs(args: argparse.Namespace) -> list[str]:
+    missing = []
+    if not args.prep_npz:
+        missing.append("--prep-npz")
+    if not args.species_tree:
+        missing.append("--species-tree")
+    if not (args.gene_tree_glob or args.gene_tree_list):
+        missing.append("a gene-tree input")
+    return missing
 
 
 def validate_node_scan_args(args: argparse.Namespace) -> None:
@@ -306,16 +361,9 @@ def validate_node_scan_args(args: argparse.Namespace) -> None:
             "--node-scan requires --out-prefix or --outdir via CLI or --config"
         )
     if args.node_null_task == "apply":
-        if not args.observed_summary or not args.node_null_input:
-            raise SystemExit(
-                "--node-null-task apply requires --observed-summary and at least one --node-null-input"
-            )
+        _validate_node_scan_apply_args(args)
         return
-    if (
-        not args.prep_npz
-        or not args.species_tree
-        or not (args.gene_tree_glob or args.gene_tree_list)
-    ):
+    if _missing_node_scan_run_inputs(args):
         raise SystemExit(
             f"--node-null-task {args.node_null_task} requires --prep-npz, --species-tree, and a gene-tree input"
         )
