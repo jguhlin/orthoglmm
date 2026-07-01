@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from orthoglmm.solver_fallback import (
+    RidgeFallbackRequest,
     _finite_fallback_inputs,
     _ridge_se_from_weights,
     _ridge_logistic_beta_se,
@@ -60,6 +61,19 @@ def test_solve_ridge_fallback_gaussian_matches_penalized_normal_equations():
     assert out["beta"] == pytest.approx(float(coef[1]), abs=1e-12)
     assert out["method"] == "fallback_ridge"
     assert out["success"] is True
+
+
+def test_solve_ridge_fallback_request_matches_keyword_api():
+    x = np.array([0.0, 1.0, 2.0, 3.0])
+    y = np.array([1.0, 2.0, 3.0, 4.0])
+
+    by_keyword = solve_ridge_fallback(x, y, family="gaussian", ridge_lambda=0.5)
+    by_request = solve_ridge_fallback(
+        RidgeFallbackRequest(x_pheno=x, y=y, family="gaussian", ridge_lambda=0.5)
+    )
+
+    assert by_request["beta"] == pytest.approx(by_keyword["beta"])
+    assert by_request["se_beta"] == pytest.approx(by_keyword["se_beta"])
 
 
 def test_ridge_se_from_weights_matches_explicit_penalized_inverse():

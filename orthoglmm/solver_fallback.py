@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal, NamedTuple, Optional
 
 import numpy as np
@@ -36,6 +37,16 @@ class FallbackInputs(NamedTuple):
     covariates: Optional[np.ndarray]
     sample_weight: Optional[np.ndarray]
     diag: dict
+
+
+@dataclass(frozen=True)
+class RidgeFallbackRequest:
+    x_pheno: np.ndarray
+    y: np.ndarray
+    family: Family = "bernoulli"
+    ridge_lambda: float = 0.25
+    covariates: Optional[np.ndarray] = None
+    sample_weight: Optional[np.ndarray] = None
 
 
 class _FallbackArrays(NamedTuple):
@@ -286,23 +297,42 @@ FallbackSolve = tuple[float, float, int] | dict
 
 
 def solve_ridge_fallback(
-    x_pheno: np.ndarray,
-    y: np.ndarray,
-    *,
-    family: Family = "bernoulli",
-    ridge_lambda: float = 0.25,
-    covariates: Optional[np.ndarray] = None,
-    sample_weight: Optional[np.ndarray] = None,
+    x_pheno: np.ndarray | RidgeFallbackRequest,
+    y: np.ndarray | None = None,
+    **options,
 ) -> dict:
     """Simple ridge GLM fallback without phylogeny."""
 
-    x_arr = np.asarray(x_pheno, dtype=float).reshape(-1)
-    y_arr = np.asarray(y, dtype=float).reshape(-1)
+    if isinstance(x_pheno, RidgeFallbackRequest):
+        if y is not None or options:
+            raise TypeError("RidgeFallbackRequest cannot be combined with arguments")
+        return _solve_ridge_fallback_request(x_pheno)
+    if y is None:
+        raise TypeError("missing required argument: y")
+    request = RidgeFallbackRequest(
+        x_pheno=x_pheno,
+        y=y,
+        family=options.pop("family", "bernoulli"),
+        ridge_lambda=options.pop("ridge_lambda", 0.25),
+        covariates=options.pop("covariates", None),
+        sample_weight=options.pop("sample_weight", None),
+    )
+    if options:
+        names = ", ".join(sorted(options))
+        raise TypeError(f"unexpected keyword argument(s): {names}")
+    return _solve_ridge_fallback_request(request)
+
+
+def _solve_ridge_fallback_request(request: RidgeFallbackRequest) -> dict:
+    x_arr = np.asarray(request.x_pheno, dtype=float).reshape(-1)
+    y_arr = np.asarray(request.y, dtype=float).reshape(-1)
     if x_arr.shape[0] != y_arr.shape[0]:
         raise ValueError(
             f"x_pheno length {x_arr.shape[0]} != y length {y_arr.shape[0]}"
         )
-    inputs = _finite_fallback_inputs(x_arr, y_arr, covariates, sample_weight)
+    inputs = _finite_fallback_inputs(
+        x_arr, y_arr, request.covariates, request.sample_weight
+    )
     if inputs.x.size < 3:
         return _failed_fallback_result(
             "fewer than three finite observations after filtering",
@@ -310,7 +340,9 @@ def solve_ridge_fallback(
         )
 
     X_feat = _fallback_feature_matrix(inputs.x, inputs.covariates)
-    solved = _solve_fallback_coefficients(family, X_feat, inputs, ridge_lambda)
+    solved = _solve_fallback_coefficients(
+        request.family, X_feat, inputs, request.ridge_lambda
+    )
     if isinstance(solved, dict):
         return solved
     beta, se, n_iter = solved
