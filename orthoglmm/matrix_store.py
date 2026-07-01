@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 
 from orthoglmm.feature_matrix import (
-    _normalise_feature_metadata,
     feature_chunk_bounds,
+    load_feature_metadata_subset,
 )
 from orthoglmm.pipeline_io import align_count_matrix_dataframe
 
@@ -37,37 +37,6 @@ def count_text_matrix_rows(matrix_path: str | Path) -> int:
         except StopIteration:
             return 0
         return sum(1 for _line in fh)
-
-
-def _metadata_subset_by_id(
-    metadata_path: str | Path | None,
-    row_ids: Iterable[str],
-    *,
-    chunksize: int,
-    default_feature_type: str = "orthogroup",
-) -> dict[str, dict]:
-    ids = [str(x) for x in row_ids]
-    if not ids:
-        return {}
-    if metadata_path is None:
-        meta = _normalise_feature_metadata(ids, None)
-        meta["feature_type"] = meta["feature_type"].fillna(default_feature_type)
-        return meta.set_index("feature_id").to_dict("index")
-
-    wanted = set(ids)
-    pieces: list[pd.DataFrame] = []
-    for chunk in pd.read_csv(
-        metadata_path, sep="\t", engine="python", chunksize=max(1, int(chunksize))
-    ):
-        if "feature_id" not in chunk.columns:
-            chunk = chunk.rename(columns={chunk.columns[0]: "feature_id"})
-        mask = chunk["feature_id"].astype(str).isin(wanted)
-        if mask.any():
-            pieces.append(chunk.loc[mask].copy())
-    meta_df = pd.concat(pieces, ignore_index=True) if pieces else None
-    meta = _normalise_feature_metadata(ids, meta_df)
-    meta["feature_type"] = meta["feature_type"].fillna(default_feature_type)
-    return meta.set_index("feature_id").to_dict("index")
 
 
 def iter_text_matrix_rows(
@@ -111,7 +80,7 @@ def iter_text_matrix_rows(
 
         ids, counts = align_count_matrix_dataframe(sub, species_list)
         _validate_count_values(counts)
-        metadata = _metadata_subset_by_id(
+        metadata = load_feature_metadata_subset(
             metadata_path,
             ids,
             chunksize=chunksize,
@@ -491,7 +460,7 @@ def build_matrix_cache(
     ):
         ids, counts = align_count_matrix_dataframe(chunk, species_list)
         _validate_count_values(counts)
-        metadata = _metadata_subset_by_id(
+        metadata = load_feature_metadata_subset(
             metadata_path,
             ids,
             chunksize=chunksize,

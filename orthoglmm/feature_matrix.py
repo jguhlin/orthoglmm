@@ -167,12 +167,14 @@ def _metadata_subset_by_id(
     feature_ids: Iterable[str],
     *,
     chunksize: int,
+    default_feature_type: str = "orthogroup",
 ) -> dict[str, dict]:
     ids = [str(x) for x in feature_ids]
     if not ids:
         return {}
     if metadata_path is None:
         meta = _normalise_feature_metadata(ids, None)
+        meta["feature_type"] = meta["feature_type"].fillna(default_feature_type)
         return meta.set_index("feature_id").to_dict("index")
 
     wanted = set(ids)
@@ -189,6 +191,7 @@ def _metadata_subset_by_id(
             pieces.append(chunk.loc[mask].copy())
     meta_df = pd.concat(pieces, ignore_index=True) if pieces else None
     meta = _normalise_feature_metadata(ids, meta_df)
+    meta["feature_type"] = meta["feature_type"].fillna(default_feature_type)
     return meta.set_index("feature_id").to_dict("index")
 
 
@@ -197,10 +200,16 @@ def load_feature_metadata_subset(
     feature_ids: Iterable[str],
     *,
     chunksize: int = 20000,
+    default_feature_type: str = "orthogroup",
 ) -> dict[str, dict]:
     """Load normalized metadata for a requested feature-id subset."""
 
-    return _metadata_subset_by_id(metadata_path, feature_ids, chunksize=chunksize)
+    return _metadata_subset_by_id(
+        metadata_path,
+        feature_ids,
+        chunksize=chunksize,
+        default_feature_type=default_feature_type,
+    )
 
 
 def iter_feature_matrix_rows(
