@@ -5,9 +5,11 @@ import numpy as np
 import pandas as pd
 
 from orthoglmm.calibrate_results import (
+    calibration_feature_paths,
     calibration_result_provenance_fields,
     calibration_status_series,
     effect_direction_series,
+    model_family_series,
     optional_numeric_array_hash,
     path_hash_payload,
     result_testable_mask,
@@ -141,6 +143,62 @@ def test_provenance_fields_hash_arrays_and_feature_inputs(tmp_path: Path):
     assert optional_numeric_array_hash(np.array([])) == "empty"
     assert path_hash_payload([feature_matrix])[0]["sha256"]
     assert path_hash_payload([tmp_path / "missing.tsv"])[0]["sha256"] is None
+
+
+def test_calibration_feature_paths_follow_input_precedence(tmp_path: Path):
+    feature_matrix = tmp_path / "features.tsv"
+    feature_metadata = tmp_path / "features_meta.tsv"
+    count_matrix = tmp_path / "counts.tsv"
+    solver_meta = tmp_path / "solver_meta.tsv"
+    gene_tree_list = tmp_path / "trees.txt"
+    glob_tree = tmp_path / "OG1.tree"
+    for path in [feature_matrix, feature_metadata, count_matrix, solver_meta, gene_tree_list, glob_tree]:
+        path.write_text("x\n", encoding="utf-8")
+
+    assert calibration_feature_paths(
+        _args(
+            tmp_path,
+            feature_matrix=str(feature_matrix),
+            feature_metadata=str(feature_metadata),
+            count_matrix=str(count_matrix),
+        )
+    ) == [feature_matrix, feature_metadata]
+    assert calibration_feature_paths(_args(tmp_path, count_matrix=str(count_matrix))) == [
+        count_matrix
+    ]
+    assert calibration_feature_paths(_args(tmp_path, solver_meta=str(solver_meta))) == [
+        solver_meta
+    ]
+    assert calibration_feature_paths(
+        _args(tmp_path, gene_tree_list=str(gene_tree_list))
+    ) == [gene_tree_list]
+    assert calibration_feature_paths(
+        _args(tmp_path, gene_tree_glob=str(tmp_path / "*.tree"))
+    ) == [glob_tree]
+
+
+def test_model_family_series_classifies_known_test_modes():
+    df = pd.DataFrame(
+        {
+            "test_mode": [
+                "presence_absence",
+                "copy_number",
+                "xenolog_count",
+                "other",
+            ]
+        }
+    )
+
+    assert model_family_series(df).tolist() == [
+        "bernoulli",
+        "poisson",
+        "poisson",
+        "unknown",
+    ]
+    assert model_family_series(pd.DataFrame(index=[0, 1])).tolist() == [
+        "unknown",
+        "unknown",
+    ]
 
 
 def test_standardize_v1_result_columns_adds_schema_defaults(tmp_path: Path):

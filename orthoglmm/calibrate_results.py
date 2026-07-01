@@ -54,10 +54,10 @@ def effect_direction_series(effect: pd.Series, z_score: pd.Series) -> pd.Series:
 
 def orthoglmm_version() -> str | None:
     try:
-        from importlib.metadata import version
+        from importlib.metadata import PackageNotFoundError, version
 
         return version("orthoglmm")
-    except Exception:
+    except PackageNotFoundError:
         return None
 
 
@@ -88,26 +88,8 @@ def path_hash_payload(paths: list[Path]) -> list[dict[str, str | None]]:
     ]
 
 
-def calibration_result_provenance_fields(args, prep: dict) -> dict[str, object]:
-    solver_inputs = expand_paths(getattr(args, "solver_null_input", None) or [])
-    task_manifest_hash = (
-        hash_jsonable(path_hash_payload(solver_inputs)) if solver_inputs else ""
-    )
-    if getattr(args, "feature_matrix", None):
-        feature_paths = [Path(args.feature_matrix)]
-        if getattr(args, "feature_metadata", None):
-            feature_paths.append(Path(args.feature_metadata))
-    elif getattr(args, "count_matrix", None):
-        feature_paths = [Path(args.count_matrix)]
-    elif getattr(args, "solver_meta", None):
-        feature_paths = [Path(args.solver_meta)]
-    elif getattr(args, "gene_tree_list", None):
-        feature_paths = [Path(args.gene_tree_list)]
-    elif getattr(args, "gene_tree_glob", None):
-        feature_paths = expand_paths([args.gene_tree_glob])
-    else:
-        feature_paths = []
-    settings_payload = {
+def calibration_settings_payload(args) -> dict[str, object]:
+    return {
         "calibration_backend": args.calibration_backend,
         "n_null": getattr(args, "n_null", None),
         "null_batch_size": getattr(args, "null_batch_size", None),
@@ -134,17 +116,39 @@ def calibration_result_provenance_fields(args, prep: dict) -> dict[str, object]:
         "pad_length": getattr(args, "pad_length", None),
         "seed": getattr(args, "seed", None),
     }
+
+
+def calibration_feature_paths(args) -> list[Path]:
+    if getattr(args, "feature_matrix", None):
+        feature_paths = [Path(args.feature_matrix)]
+        if getattr(args, "feature_metadata", None):
+            feature_paths.append(Path(args.feature_metadata))
+        return feature_paths
+    for attr in ["count_matrix", "solver_meta", "gene_tree_list"]:
+        value = getattr(args, attr, None)
+        if value:
+            return [Path(value)]
+    if getattr(args, "gene_tree_glob", None):
+        return expand_paths([args.gene_tree_glob])
+    return []
+
+
+def optional_path_hash(paths: list[Path]) -> str:
+    return hash_jsonable(path_hash_payload(paths)) if paths else ""
+
+
+def calibration_result_provenance_fields(args, prep: dict) -> dict[str, object]:
+    solver_inputs = expand_paths(getattr(args, "solver_null_input", None) or [])
+    feature_paths = calibration_feature_paths(args)
     phenotype = np.asarray(prep.get("phenotype", []), dtype=float)
     return {
-        "settings_hash": hash_jsonable(settings_payload),
-        "task_manifest_hash": task_manifest_hash,
+        "settings_hash": hash_jsonable(calibration_settings_payload(args)),
+        "task_manifest_hash": optional_path_hash(solver_inputs),
         "tree_hash": optional_numeric_array_hash(prep.get("phylo_cov")),
         "trait_hash": optional_numeric_array_hash(phenotype),
         "covariate_hash": optional_numeric_array_hash(prep.get("covariates")),
         "species_mask_hash": optional_numeric_array_hash(np.isfinite(phenotype)),
-        "feature_matrix_hash": (
-            hash_jsonable(path_hash_payload(feature_paths)) if feature_paths else ""
-        ),
+        "feature_matrix_hash": optional_path_hash(feature_paths),
         "n_chunks": int(getattr(args, "solver_null_n_chunks", 1)),
         "chunk_index": "",
         "worker_count": int(getattr(args, "solver_null_workers", 1)),
@@ -198,19 +202,38 @@ def ensure_v1_identity_columns(
     beta: pd.Series,
     z_score: pd.Series,
 ) -> None:
-    if "feature_id" not in out.columns:
-        out["feature_id"] = out.get("orthogroup_id", pd.Series("", index=out.index))
-    if "feature_type" not in out.columns:
-        out["feature_type"] = "orthogroup"
-    if "trait" not in out.columns:
-        out["trait"] = getattr(args, "trait_name", None) or ""
-    if "model_family" not in out.columns:
-        mode = (
-            out["test_mode"].astype(str)
-            if "test_mode" in out.columns
-            else pd.Series("", index=out.index)
-        )
-        out["model_family"] = np.select(
+    _ensure_missing_columns(
+        out,
+        {
+            "feature_id": out.get("orthogroup_id", pd.Series("", index=out.index)),
+            "feature_type": "orthogroup",
+            "trait": getattr(args, "trait_name", None) or "",
+            "model_family": model_family_series(out),
+            "effect": beta,
+            "direction": lambda: effect_direction_series(
+                safe_numeric_series(out, "effect"), z_score
+            ),
+            "wald_p": lambda: safe_numeric_series(out, "p_value"),
+        },
+    )
+    out["empirical_p"] = out["p_val_calibrated"]
+    out["empirical_q"] = out["fdr"]
+
+
+def _ensure_missing_columns(out: pd.DataFrame, defaults: dict[str, object]) -> None:
+    for column, value in defaults.items():
+        if column not in out.columns:
+            out[column] = value() if callable(value) else value
+
+
+def model_family_series(out: pd.DataFrame) -> pd.Series:
+    mode = (
+        out["test_mode"].astype(str)
+        if "test_mode" in out.columns
+        else pd.Series("", index=out.index)
+    )
+    return pd.Series(
+        np.select(
             [
                 mode.str.contains("presence", case=False, na=False),
                 mode.str.contains(
@@ -219,17 +242,9 @@ def ensure_v1_identity_columns(
             ],
             ["bernoulli", "poisson"],
             default="unknown",
-        )
-    if "effect" not in out.columns:
-        out["effect"] = beta
-    if "direction" not in out.columns:
-        out["direction"] = effect_direction_series(
-            safe_numeric_series(out, "effect"), z_score
-        )
-    if "wald_p" not in out.columns:
-        out["wald_p"] = safe_numeric_series(out, "p_value")
-    out["empirical_p"] = out["p_val_calibrated"]
-    out["empirical_q"] = out["fdr"]
+        ),
+        index=out.index,
+    )
 
 
 def ensure_v1_trait_and_null_counts(out: pd.DataFrame, *, args, prep: dict) -> None:
