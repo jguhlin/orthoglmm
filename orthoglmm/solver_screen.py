@@ -27,6 +27,63 @@ class ReverseScoreContext:
     ridge_lambda: float
 
 
+@dataclass(frozen=True)
+class ReverseScoreSampleShape:
+    n_input: int
+    n_solver: int
+
+
+@dataclass(frozen=True)
+class BatchInvalidFeatureRequest:
+    results: list[dict | None]
+    raw_constant: np.ndarray
+    weighted_bad: np.ndarray
+    families: Sequence[str | None]
+    sample: ReverseScoreSampleShape
+
+
+@dataclass(frozen=True)
+class BatchValidResultContext:
+    score_context: ReverseScoreContext
+    design: np.ndarray
+    families: Sequence[str | None]
+    sample: ReverseScoreSampleShape
+
+
+@dataclass(frozen=True)
+class BatchValidResultsRequest:
+    results: list[dict | None]
+    valid_idx: np.ndarray
+    z_centered: np.ndarray
+    z_sd: np.ndarray
+    context: BatchValidResultContext
+
+
+@dataclass(frozen=True)
+class BatchFeatureResultRequest:
+    local_index: int
+    feature_index: int
+    info: np.ndarray
+    denom_var: np.ndarray
+    score: np.ndarray
+    z_adjusted: np.ndarray
+    context: BatchValidResultContext
+
+
+@dataclass(frozen=True)
+class ReverseScoreSuccessRequest:
+    beta: float
+    se: float
+    z_score: float
+    p_value: float
+    spa_p: float
+    spa_status: str
+    spa_iterations: int
+    score_context: ReverseScoreContext
+    feature_family: str | None
+    sample: ReverseScoreSampleShape
+
+
 _REVERSE_SCORE_CONTEXT_CACHE: dict[tuple, ReverseScoreContext] = {}
 _REVERSE_SCORE_NOTE = (
     "reverse-regression tier-1 score screen; "
@@ -588,40 +645,30 @@ def solve_reverse_score(
     z_score = float(score / math.sqrt(denom_var))
     p_value = _normal_two_sided_p(z_score)
     return _successful_reverse_score_result(
-        beta=beta,
-        se=se,
-        z_score=z_score,
-        p_value=p_value,
-        spa_p=spa_p,
-        spa_status=spa_status,
-        spa_iterations=spa_iterations,
-        ctx=ctx,
-        feature_family=feature_family,
-        n_input=n_input,
-        n_solver=n_solver,
+        ReverseScoreSuccessRequest(
+            beta=beta,
+            se=se,
+            z_score=z_score,
+            p_value=p_value,
+            spa_p=spa_p,
+            spa_status=spa_status,
+            spa_iterations=spa_iterations,
+            score_context=ctx,
+            feature_family=feature_family,
+            sample=ReverseScoreSampleShape(n_input=n_input, n_solver=n_solver),
+        )
     )
 
 
-def _successful_reverse_score_result(
-    *,
-    beta: float,
-    se: float,
-    z_score: float,
-    p_value: float,
-    spa_p: float,
-    spa_status: str,
-    spa_iterations: int,
-    ctx: ReverseScoreContext,
-    feature_family: str | None,
-    n_input: int,
-    n_solver: int,
-) -> dict:
+def _successful_reverse_score_result(request: ReverseScoreSuccessRequest) -> dict:
+    ctx = request.score_context
+    sample = request.sample
     return {
-        "beta": beta,
-        "se_beta": se,
-        "z_beta": z_score,
-        "wald_p": p_value,
-        "p_value": p_value,
+        "beta": request.beta,
+        "se_beta": request.se,
+        "z_beta": request.z_score,
+        "wald_p": request.p_value,
+        "p_value": request.p_value,
         "sigma_phylo": 0.0,
         "converged": True,
         "success": True,
@@ -635,22 +682,22 @@ def _successful_reverse_score_result(
         "solver_method": "reverse_score",
         "solver_iterations": 0,
         "solver_condition": "screen_score",
-        "score_p_spa": spa_p,
-        "score_spa_status": spa_status,
-        "score_spa_iterations": int(spa_iterations),
+        "score_p_spa": request.spa_p,
+        "score_spa_status": request.spa_status,
+        "score_spa_iterations": int(request.spa_iterations),
         "family_fit": ctx.trait_family,
-        "feature_family": feature_family,
+        "feature_family": request.feature_family,
         "screen_backend": "reverse_score",
         "screen_trait_family": ctx.trait_family,
-        "screen_feature_family": feature_family,
+        "screen_feature_family": request.feature_family,
         "screen_statistic": "covariate_adjusted_score",
         "screen_feature_standardized": True,
         "n_eff": float(ctx.y.size),
         "rho_used": float("nan"),
         "rho_blend": float("nan"),
-        "n_input_observations": int(n_input),
-        "n_solver_observations": int(n_solver),
-        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+        "n_input_observations": int(sample.n_input),
+        "n_solver_observations": int(sample.n_solver),
+        "n_solver_dropped_nonfinite": int(sample.n_input - sample.n_solver),
     }
 
 
@@ -714,34 +761,27 @@ def _batch_feature_standardization(
     return z_centered, z_sd, raw_constant, weighted_bad
 
 
-def _mark_invalid_batch_features(
-    results: list[dict | None],
-    *,
-    raw_constant: np.ndarray,
-    weighted_bad: np.ndarray,
-    families: Sequence[str | None],
-    n_input: int,
-    n_solver: int,
-) -> np.ndarray:
-    for index in np.flatnonzero(raw_constant):
-        family = families[int(index)]
-        results[int(index)] = _not_testable_reverse_score(
+def _mark_invalid_batch_features(request: BatchInvalidFeatureRequest) -> np.ndarray:
+    sample = request.sample
+    for index in np.flatnonzero(request.raw_constant):
+        family = request.families[int(index)]
+        request.results[int(index)] = _not_testable_reverse_score(
             "feature is constant after filtering",
             condition="not_testable_constant_feature",
-            n_input=n_input,
-            n_solver=n_solver,
+            n_input=sample.n_input,
+            n_solver=sample.n_solver,
             feature_family=family,
         )
-    for index in np.flatnonzero(~raw_constant & weighted_bad):
-        family = families[int(index)]
-        results[int(index)] = _not_testable_reverse_score(
+    for index in np.flatnonzero(~request.raw_constant & request.weighted_bad):
+        family = request.families[int(index)]
+        request.results[int(index)] = _not_testable_reverse_score(
             "feature has zero weighted variance after filtering",
             condition="not_testable_zero_variance",
-            n_input=n_input,
-            n_solver=n_solver,
+            n_input=sample.n_input,
+            n_solver=sample.n_solver,
             feature_family=family,
         )
-    return np.flatnonzero(~(raw_constant | weighted_bad))
+    return np.flatnonzero(~(request.raw_constant | request.weighted_bad))
 
 
 def _batch_projected_scores(
@@ -768,78 +808,64 @@ def _reverse_score_spa_for_context(
     return float("nan"), "not_applicable_trait_family", 0
 
 
-def _fill_valid_batch_results(
-    results: list[dict | None],
-    *,
-    valid_idx: np.ndarray,
-    z_centered: np.ndarray,
-    z_sd: np.ndarray,
-    ctx: ReverseScoreContext,
-    design: np.ndarray,
-    families: Sequence[str | None],
-    n_input: int,
-    n_solver: int,
-) -> None:
-    if not valid_idx.size:
+def _fill_valid_batch_results(request: BatchValidResultsRequest) -> None:
+    if not request.valid_idx.size:
         return
-    z = z_centered[valid_idx] / z_sd[valid_idx, None]
-    z_adjusted, info, denom_var, score = _batch_projected_scores(z, ctx, design)
-    for local_index, feature_index in enumerate(valid_idx):
-        results[int(feature_index)] = _batch_result_for_valid_feature(
-            local_index=local_index,
-            feature_index=int(feature_index),
-            info=info,
-            denom_var=denom_var,
-            score=score,
-            z_adjusted=z_adjusted,
-            ctx=ctx,
-            families=families,
-            n_input=n_input,
-            n_solver=n_solver,
+    context = request.context
+    z = (
+        request.z_centered[request.valid_idx]
+        / request.z_sd[request.valid_idx, None]
+    )
+    z_adjusted, info, denom_var, score = _batch_projected_scores(
+        z, context.score_context, context.design
+    )
+    for local_index, feature_index in enumerate(request.valid_idx):
+        request.results[int(feature_index)] = _batch_result_for_valid_feature(
+            BatchFeatureResultRequest(
+                local_index=local_index,
+                feature_index=int(feature_index),
+                info=info,
+                denom_var=denom_var,
+                score=score,
+                z_adjusted=z_adjusted,
+                context=context,
+            )
         )
 
 
-def _batch_result_for_valid_feature(
-    *,
-    local_index: int,
-    feature_index: int,
-    info: np.ndarray,
-    denom_var: np.ndarray,
-    score: np.ndarray,
-    z_adjusted: np.ndarray,
-    ctx: ReverseScoreContext,
-    families: Sequence[str | None],
-    n_input: int,
-    n_solver: int,
-) -> dict:
-    info_i = float(info[local_index])
-    denom_i = float(denom_var[local_index])
+def _batch_result_for_valid_feature(request: BatchFeatureResultRequest) -> dict:
+    context = request.context
+    ctx = context.score_context
+    sample = context.sample
+    info_i = float(request.info[request.local_index])
+    denom_i = float(request.denom_var[request.local_index])
     if not np.isfinite(denom_i) or denom_i <= 0:
         return _failed_reverse_score(
             "non-positive score information",
-            n_input=n_input,
-            n_solver=n_solver,
+            n_input=sample.n_input,
+            n_solver=sample.n_solver,
         )
-    score_i = float(score[local_index])
+    score_i = float(request.score[request.local_index])
     beta = float(score_i / max(info_i, 1e-12))
     se = float(math.sqrt(max(denom_i, 1e-12)) / max(info_i, 1e-12))
     z_score = float(score_i / math.sqrt(denom_i))
     p_value = _normal_two_sided_p(z_score)
     spa_p, spa_status, spa_iterations = _reverse_score_spa_for_context(
-        ctx, score_i, z_adjusted[local_index]
+        ctx, score_i, request.z_adjusted[request.local_index]
     )
     return _successful_reverse_score_result(
-        beta=beta,
-        se=se,
-        z_score=z_score,
-        p_value=p_value,
-        spa_p=spa_p,
-        spa_status=spa_status,
-        spa_iterations=spa_iterations,
-        ctx=ctx,
-        feature_family=families[feature_index],
-        n_input=n_input,
-        n_solver=n_solver,
+        ReverseScoreSuccessRequest(
+            beta=beta,
+            se=se,
+            z_score=z_score,
+            p_value=p_value,
+            spa_p=spa_p,
+            spa_status=spa_status,
+            spa_iterations=spa_iterations,
+            score_context=ctx,
+            feature_family=context.families[request.feature_index],
+            sample=sample,
+        )
     )
 
 
@@ -934,24 +960,30 @@ def solve_reverse_score_batch(
         z_raw, weights
     )
     results: list[dict | None] = [None] * n_features
-    valid_idx = _mark_invalid_batch_features(
-        results,
-        raw_constant=raw_constant,
-        weighted_bad=weighted_bad,
-        families=families,
-        n_input=n_input,
-        n_solver=n_solver,
-    )
-    _fill_valid_batch_results(
-        results,
-        valid_idx=valid_idx,
-        z_centered=z_centered,
-        z_sd=z_sd,
-        ctx=ctx,
+    sample = ReverseScoreSampleShape(n_input=n_input, n_solver=n_solver)
+    batch_context = BatchValidResultContext(
+        score_context=ctx,
         design=design,
         families=families,
-        n_input=n_input,
-        n_solver=n_solver,
+        sample=sample,
+    )
+    valid_idx = _mark_invalid_batch_features(
+        BatchInvalidFeatureRequest(
+            results=results,
+            raw_constant=raw_constant,
+            weighted_bad=weighted_bad,
+            families=families,
+            sample=sample,
+        )
+    )
+    _fill_valid_batch_results(
+        BatchValidResultsRequest(
+            results=results,
+            valid_idx=valid_idx,
+            z_centered=z_centered,
+            z_sd=z_sd,
+            context=batch_context,
+        )
     )
 
     return [result for result in results if result is not None]
