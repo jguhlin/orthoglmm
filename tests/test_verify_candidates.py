@@ -1,5 +1,6 @@
 import importlib
 from collections import namedtuple
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 import types
@@ -10,6 +11,36 @@ import pytest
 
 
 vc = importlib.import_module("scripts.verify_candidates")
+
+
+@dataclass(frozen=True)
+class _TemporalConcordanceCase:
+    trait_map: dict[str, int]
+    gene_map: dict[str, int]
+    targets: list[str]
+    expected_score: float
+    expected_class: str
+
+
+def _assert_og_lookup_values(presence_lookup, copy_lookup) -> None:
+    assert presence_lookup["OG1"].loc["A"] == 1
+    assert presence_lookup["OG1"].loc["B"] == 0
+    assert copy_lookup["OG2"].loc["A"] == 1
+
+
+def _assert_temporal_concordance(
+    *,
+    tree: Path,
+    case: _TemporalConcordanceCase,
+) -> None:
+    score, temporal_class = vc.evaluate_temporal_concordance(
+        str(tree), case.trait_map, case.gene_map, case.targets
+    )
+    if np.isnan(case.expected_score):
+        assert np.isnan(score)
+    else:
+        assert score == case.expected_score
+    assert temporal_class == case.expected_class
 
 
 def test_load_trait_binary_and_missing(tmp_path: Path):
@@ -71,9 +102,7 @@ def test_load_genotypes_long_defaults_and_lookup_builder(tmp_path: Path):
         copy_col="copy_number",
     )
 
-    assert presence_lookup["OG1"].loc["A"] == 1
-    assert presence_lookup["OG1"].loc["B"] == 0
-    assert copy_lookup["OG2"].loc["A"] == 1
+    _assert_og_lookup_values(presence_lookup, copy_lookup)
 
 
 def test_load_genotypes_long_defaults_presence_and_copy(tmp_path: Path):
@@ -130,9 +159,7 @@ def test_load_candidate_lookups_from_genotypes(tmp_path: Path):
 
     presence_lookup, copy_lookup = vc.load_candidate_lookups(args, hits)
 
-    assert presence_lookup["OG1"].loc["A"] == 1
-    assert presence_lookup["OG1"].loc["B"] == 0
-    assert copy_lookup["OG2"].loc["A"] == 1
+    _assert_og_lookup_values(presence_lookup, copy_lookup)
 
 
 def test_build_lookup_from_gene_trees_handles_missing_and_bad_trees(
@@ -775,41 +802,52 @@ def test_temporal_concordance_classes(tmp_path: Path):
     tree.write_text("((A:1,B:1)AB:1,C:1)ROOT;")
     trait_map = {"A": 1, "B": 1, "C": 0}
 
-    no_target_score, no_target_class = vc.evaluate_temporal_concordance(
-        str(tree), trait_map, {"A": 1, "B": 1, "C": 0}, []
-    )
-    assert np.isnan(no_target_score)
-    assert no_target_class == "NA"
-
-    sync_score, sync_class = vc.evaluate_temporal_concordance(
-        str(tree), trait_map, {"A": 1, "B": 1, "C": 0}, ["AB"]
-    )
-    assert sync_score == 1.0
-    assert sync_class == "Synchronous"
-
-    cons_score, cons_class = vc.evaluate_temporal_concordance(
-        str(tree), trait_map, {"A": 1, "B": 0, "C": 0}, ["AB"]
-    )
-    assert cons_score == 0.5
-    assert cons_class == "Consolidation"
-
-    preadapt_score, preadapt_class = vc.evaluate_temporal_concordance(
-        str(tree), {"A": 1, "B": 0, "C": 0}, {"A": 1, "B": 1, "C": 0}, ["A"]
-    )
-    assert preadapt_score == 0.75
-    assert preadapt_class == "Pre-adaptation"
-
-    linked_score, linked_class = vc.evaluate_temporal_concordance(
-        str(tree), trait_map, {"A": 0, "B": 0, "C": 1}, ["AB"]
-    )
-    assert np.isnan(linked_score)
-    assert linked_class == "Clade-Linked"
-
-    missing_score, missing_class = vc.evaluate_temporal_concordance(
-        str(tree), trait_map, {"A": 0, "B": 0, "C": 0}, ["MISSING"]
-    )
-    assert np.isnan(missing_score)
-    assert missing_class == "Clade-Linked"
+    cases = [
+        _TemporalConcordanceCase(
+            trait_map=trait_map,
+            gene_map={"A": 1, "B": 1, "C": 0},
+            targets=[],
+            expected_score=float("nan"),
+            expected_class="NA",
+        ),
+        _TemporalConcordanceCase(
+            trait_map=trait_map,
+            gene_map={"A": 1, "B": 1, "C": 0},
+            targets=["AB"],
+            expected_score=1.0,
+            expected_class="Synchronous",
+        ),
+        _TemporalConcordanceCase(
+            trait_map=trait_map,
+            gene_map={"A": 1, "B": 0, "C": 0},
+            targets=["AB"],
+            expected_score=0.5,
+            expected_class="Consolidation",
+        ),
+        _TemporalConcordanceCase(
+            trait_map={"A": 1, "B": 0, "C": 0},
+            gene_map={"A": 1, "B": 1, "C": 0},
+            targets=["A"],
+            expected_score=0.75,
+            expected_class="Pre-adaptation",
+        ),
+        _TemporalConcordanceCase(
+            trait_map=trait_map,
+            gene_map={"A": 0, "B": 0, "C": 1},
+            targets=["AB"],
+            expected_score=float("nan"),
+            expected_class="Clade-Linked",
+        ),
+        _TemporalConcordanceCase(
+            trait_map=trait_map,
+            gene_map={"A": 0, "B": 0, "C": 0},
+            targets=["MISSING"],
+            expected_score=float("nan"),
+            expected_class="Clade-Linked",
+        ),
+    ]
+    for case in cases:
+        _assert_temporal_concordance(tree=tree, case=case)
 
 
 def test_compute_rf_importance_edges_and_success(monkeypatch):
