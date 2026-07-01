@@ -65,6 +65,13 @@ class _DuplicationContext:
 
 
 @dataclass(frozen=True)
+class _DuplicationEvent:
+    event_id: str
+    og_id: str
+    row: dict
+
+
+@dataclass(frozen=True)
 class OrthofinderFeatureOptions:
     include_orthogroups: bool = True
     include_hogs: bool = True
@@ -553,20 +560,20 @@ def _duplication_excess_by_species(
 
 def _duplication_metadata_row(
     *,
-    event_id: str,
-    og_id: str,
-    row: dict,
+    event: _DuplicationEvent,
     context: _DuplicationContext,
 ) -> dict[str, object]:
     columns = context.columns
     return {
-        "feature_id": event_id,
+        "feature_id": event.event_id,
         "feature_type": "duplication_event",
-        "parent_orthogroup_id": og_id,
-        "event_id": event_id,
-        "species_tree_node": row[columns.node_col] if columns.node_col else "",
-        "support": row[columns.support_col] if columns.support_col else "",
-        "event_type": row[columns.type_col] if columns.type_col else "",
+        "parent_orthogroup_id": event.og_id,
+        "event_id": event.event_id,
+        "species_tree_node": (
+            event.row[columns.node_col] if columns.node_col else ""
+        ),
+        "support": event.row[columns.support_col] if columns.support_col else "",
+        "event_type": event.row[columns.type_col] if columns.type_col else "",
         "source_file": str(context.path),
     }
 
@@ -629,15 +636,14 @@ def parse_duplications(
         if not any(excess.values()):
             continue
         event_id = f"DUP:{og_id}:{idx}"
+        event = _DuplicationEvent(event_id=event_id, og_id=og_id, row=row)
         out = {"feature_id": event_id, **excess}
         rows.append(out)
         for sp, val in excess.items():
             aggregate[og_id][sp] += int(val)
         meta_rows.append(
             _duplication_metadata_row(
-                event_id=event_id,
-                og_id=og_id,
-                row=row,
+                event=event,
                 context=context,
             )
         )
