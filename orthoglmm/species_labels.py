@@ -6,6 +6,12 @@ import re
 from collections.abc import Sequence
 
 
+def leaf_label(leaf) -> str:
+    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
+        return leaf.taxon.label
+    return getattr(leaf, "label", None) or ""
+
+
 def normalize_species_label(label: str) -> str:
     """Normalize common OrthoFinder/gene-tree leaf labels to species names."""
 

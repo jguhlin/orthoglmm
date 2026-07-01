@@ -8,13 +8,11 @@ from collections import Counter
 import jax.numpy as jnp
 
 from orthoglmm.reconciliation import reconcile_and_count_events
-from orthoglmm.species_labels import match_species_from_label, normalize_species_label
-
-
-def _leaf_label(leaf) -> str:
-    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
-        return leaf.taxon.label
-    return getattr(leaf, "label", None) or ""
+from orthoglmm.species_labels import (
+    leaf_label as _leaf_label,
+    match_species_from_label,
+    normalize_species_label,
+)
 
 
 def _iter_leaves_under(node):

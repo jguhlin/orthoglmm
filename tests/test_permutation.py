@@ -10,6 +10,7 @@ from orthoglmm.permutation import (
     derive_clade_blocks,
     permute_within_blocks,
 )
+from orthoglmm.species_labels import leaf_label
 
 
 class _LeafWithTaxon:
@@ -35,6 +36,7 @@ def test_normalize_species_label_handles_orthofinder_gene_labels():
 
 
 def test_leaf_label_prefers_taxon_label_and_falls_back_to_node_label():
+    assert _leaf_label is leaf_label
     assert _leaf_label(_LeafWithTaxon()) == "Taxon_label"
     assert _leaf_label(_LeafWithoutTaxon()) == "Node_label"
 

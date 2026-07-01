@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import glob
 import hashlib
 import re
 import warnings
@@ -14,9 +13,12 @@ import dendropy
 import numpy as np
 import pandas as pd
 
+from orthoglmm.gene_trees import iter_gene_tree_paths
+from orthoglmm.gene_trees import load_gene_tree as load_sequence_gene_tree
 from orthoglmm.matrix_store import MatrixStore
 from orthoglmm.node_scan import load_prep_npz
 from orthoglmm.species_labels import (
+    leaf_label as _leaf_label,
     match_species_from_label,
     normalize_species_label,
     strip_species_prefix_from_label,
@@ -103,37 +105,6 @@ class _CountMatrixOrthologyFailureRequest:
     relaxed_max_copy: int = 2
     relaxed_max_multicopy_species: int = 2
     relaxed_max_multicopy_fraction: float = 0.0
-
-
-def iter_gene_tree_paths(
-    *, glob_expr: str | None = None, list_file: str | None = None
-) -> list[Path]:
-    if list_file:
-        return [
-            Path(line.strip())
-            for line in Path(list_file).read_text().splitlines()
-            if line.strip()
-        ]
-    if glob_expr:
-        return [Path(p) for p in sorted(glob.glob(glob_expr))]
-    raise ValueError("Provide gene_tree_glob or gene_tree_list")
-
-
-def _leaf_label(leaf) -> str:
-    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
-        return leaf.taxon.label
-    return getattr(leaf, "label", None) or ""
-
-
-def load_sequence_gene_tree(path: str | Path) -> dendropy.Tree:
-    return dendropy.Tree.get(
-        path=str(path),
-        schema="newick",
-        preserve_underscores=True,
-        suppress_internal_node_taxa=True,
-        suppress_leaf_node_taxa=True,
-        rooting="force-rooted",
-    )
 
 
 def load_species_tree(path: str | Path) -> dendropy.Tree:

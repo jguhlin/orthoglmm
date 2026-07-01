@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import glob
 from typing import Sequence
 
 import dendropy
 import numpy as np
 
+from orthoglmm.gene_trees import iter_gene_tree_paths as _iter_gene_tree_paths
+from orthoglmm.gene_trees import load_gene_tree
 from orthoglmm.node_scan_types import GeneTreeScanData, NodeCandidate, NodeScanConfig
 from orthoglmm.pipeline_io import load_prep_bundle
-from orthoglmm.species_labels import match_species_from_label
+from orthoglmm.species_labels import leaf_label, match_species_from_label
 
 
 @dataclass(frozen=True)
@@ -27,39 +28,14 @@ class GeneTreeCarrierData:
     weights: np.ndarray | None
 
 
-def _leaf_label(leaf) -> str:
-    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
-        return leaf.taxon.label
-    return getattr(leaf, "label", None) or ""
-
-
 def iter_gene_tree_paths(
     *, glob_expr: str | None = None, list_file: str | None = None
 ) -> list[Path]:
-    if list_file:
-        return [
-            Path(line.strip())
-            for line in Path(list_file).read_text().splitlines()
-            if line.strip()
-        ]
-    if glob_expr:
-        return [Path(p) for p in sorted(glob.glob(glob_expr))]
-    raise ValueError("Provide gene_tree_glob or gene_tree_list")
+    return _iter_gene_tree_paths(glob_expr=glob_expr, list_file=list_file)
 
 
 def load_prep_npz(path: str | Path) -> dict:
     return load_prep_bundle(path)
-
-
-def load_gene_tree(path: str | Path) -> dendropy.Tree:
-    return dendropy.Tree.get(
-        path=str(path),
-        schema="newick",
-        preserve_underscores=True,
-        suppress_internal_node_taxa=True,
-        suppress_leaf_node_taxa=True,
-        rooting="force-rooted",
-    )
 
 
 def species_counts(
@@ -67,7 +43,7 @@ def species_counts(
 ) -> dict[str, int]:
     counts: dict[str, int] = {}
     for leaf in gene_tree.leaf_node_iter():
-        sp = match_species_from_label(_leaf_label(leaf), species_list)
+        sp = match_species_from_label(leaf_label(leaf), species_list)
         if sp is not None:
             counts[sp] = counts.get(sp, 0) + 1
     return counts
@@ -96,7 +72,7 @@ def build_node_candidates(
     node_id = 0
     for node in gene_tree.postorder_node_iter():
         if node.is_leaf():
-            sp = match_species_from_label(_leaf_label(node), carrier_species)
+            sp = match_species_from_label(leaf_label(node), carrier_species)
             node_species[node] = (
                 frozenset([sp]) if sp in species_to_idx else frozenset()
             )

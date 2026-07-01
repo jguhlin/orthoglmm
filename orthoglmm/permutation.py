@@ -6,6 +6,8 @@ import dendropy
 import jax.numpy as jnp
 import numpy as np
 
+from orthoglmm.species_labels import leaf_label as _leaf_label
+
 
 def _normalize_species_label(label: str) -> str:
     """Normalize a tree tip label to match Genus_species in species lists.
@@ -22,12 +24,6 @@ def _normalize_species_label(label: str) -> str:
             return f"{parts[0]}_{parts[1]}"
         return s
     return s
-
-
-def _leaf_label(leaf) -> str:
-    if getattr(leaf, "taxon", None) is not None and leaf.taxon.label is not None:
-        return leaf.taxon.label
-    return getattr(leaf, "label", None) or ""
 
 
 def _count_leaves(node) -> int:
