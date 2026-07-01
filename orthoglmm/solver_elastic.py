@@ -27,6 +27,7 @@ from orthoglmm.solver_types import (  # noqa: E402
     solver_effect_fields,
 )
 from orthoglmm.solver_utils import (  # noqa: E402
+    NUMERICAL_LINEAR_ALGEBRA_ERRORS,
     _safe_covariates,
     _safe_mask,
     _safe_offset,
@@ -36,7 +37,7 @@ from orthoglmm.solver_utils import (  # noqa: E402
 
 try:
     from orthoglmm.elastic_phylo import ElasticPhyloKernel
-except Exception:
+except ImportError:
     ElasticPhyloKernel = None  # Optional elastic support
 
 Array = jax.Array
@@ -91,6 +92,12 @@ class ElasticLossConfig:
     clamp_small_sigma: bool
     elastic_kernel: object
     branch_penalty_weight: float
+
+
+@dataclass(frozen=True)
+class ElasticNewtonState:
+    params: Array
+    damping: float
 
 
 def _required_elastic_arg(name: str, value):
@@ -166,7 +173,6 @@ def _initial_elastic_residuals(warm: np.ndarray, x: Array, y: Array, family: Fam
 
 
 def _elastic_initial_params(
-    *,
     warm: np.ndarray,
     covariates: Array | None,
     residuals: Array | np.ndarray,
@@ -234,10 +240,10 @@ def _prepare_elastic_inputs(call: ElasticSolverCall) -> ElasticPreparedInputs:
     )
     residuals = _initial_elastic_residuals(warm, x, y_raw, family)
     init_params = _elastic_initial_params(
-        warm=warm,
-        covariates=cov_used,
-        residuals=residuals,
-        log_branch_scalars_init=log_branch_scalars_init,
+        warm,
+        cov_used,
+        residuals,
+        log_branch_scalars_init,
     )
     _validate_elastic_dimension(init_params, opts)
 
@@ -347,7 +353,7 @@ def _elastic_beta_variance(best: Array, loss_fn, opts: SolverOptions) -> tuple[b
         e_beta = jnp.zeros((H.shape[0],), dtype=H.dtype).at[1].set(1.0)
         beta_col = jsp.linalg.cho_solve((L_H, True), e_beta)
         return True, float(beta_col[1])
-    except Exception:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         return False, float("nan")
 
 
@@ -458,7 +464,7 @@ def _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts: SolverOptions):
     for i in range(max(1, opts.maxiter)):
         nit = i + 1
         params, damping, step_converged = _elastic_newton_iteration(
-            newton_step, loss_fn_jit, params, damping, opts
+            newton_step, loss_fn_jit, ElasticNewtonState(params, damping), opts
         )
         if step_converged:
             success = True
@@ -473,13 +479,15 @@ def _run_newton_elastic(init_params, loss_fn, loss_fn_jit, opts: SolverOptions):
 
 
 def _elastic_newton_iteration(
-    newton_step, loss_fn_jit, params, damping, opts: SolverOptions
+    newton_step, loss_fn_jit, state: ElasticNewtonState, opts: SolverOptions
 ):
+    params = state.params
+    damping = state.damping
     try:
         new_params, max_g = newton_step(params, damping)
         loss_prev = loss_fn_jit(params)
         loss_new = loss_fn_jit(new_params)
-    except Exception:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         return params, damping * 10.0, False
     if loss_new >= loss_prev:
         return params, damping * 5.0, False

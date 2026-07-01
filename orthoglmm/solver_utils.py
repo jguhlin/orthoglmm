@@ -333,7 +333,7 @@ def calculate_neff_from_cov(P_cov: np.ndarray) -> float:
         P = jnp.asarray(P_cov, dtype=jnp.float64)
         L = jnp.linalg.cholesky(P + 1e-6 * jnp.eye(P.shape[0]))
         return _calculate_neff_from_cholesky(L)
-    except Exception:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         return float("nan")
 
 

@@ -117,3 +117,22 @@ def test_neff_and_rho_helpers_handle_identity_and_low_sample_guard():
     assert utils.calculate_neff_from_cov(identity) == pytest.approx(5.0, rel=1e-5)
     assert utils.find_optimal_rho(identity, target_neff=3.0) == 0.0
     assert utils.find_optimal_rho(np.eye(3), target_neff=5.0) == 1.0
+
+
+def test_calculate_neff_handles_numerical_failures_without_swallowing_interrupts(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        utils,
+        "_calculate_neff_from_cholesky",
+        lambda _chol: (_ for _ in ()).throw(ValueError("singular")),
+    )
+    assert np.isnan(utils.calculate_neff_from_cov(np.eye(2)))
+
+    monkeypatch.setattr(
+        utils,
+        "_calculate_neff_from_cholesky",
+        lambda _chol: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        utils.calculate_neff_from_cov(np.eye(2))
