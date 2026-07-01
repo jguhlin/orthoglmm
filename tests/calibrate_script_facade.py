@@ -11,15 +11,42 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
 
+from orthoglmm.calibrate_artifacts import (
+    build_calibrator_payload as package_build_calibrator_payload,
+    calibration_output_paths as package_calibration_output_paths,
+    calibration_provenance_outputs as package_calibration_provenance_outputs,
+    null_archive_payload as package_null_archive_payload,
+    read_result_table as package_read_result_table,
+    solver_fit_provenance_outputs as package_solver_fit_provenance_outputs,
+    solver_fit_provenance_path as package_solver_fit_provenance_path,
+    write_calibration_artifacts as package_write_calibration_artifacts,
+)
 from orthoglmm.calibrate_cli import build_parser as package_build_parser
+import orthoglmm.calibrate_config as package_calibrate_config
+from orthoglmm.calibrate_config import (
+    apply_auto_rho as package_apply_auto_rho,
+    calibration_input_paths as package_calibration_input_paths,
+    ensure_test_mode_column as package_ensure_test_mode_column,
+    solver_fit_input_paths as package_solver_fit_input_paths,
+    validate_solver_permutation_args as package_validate_solver_permutation_args,
+)
+from orthoglmm.calibrate_diagnostics import (
+    add_calibration_diagnostics as package_add_calibration_diagnostics,
+)
 from orthoglmm.calibrate_io import (
     SOLVER_NULL_COLUMNS as PACKAGE_SOLVER_NULL_COLUMNS,
+    expand_paths as package_expand_paths,
     file_sha256 as package_file_sha256,
     parse_solver_null_chunk_indices as package_parse_solver_null_chunk_indices,
     resolve_solver_null_chunk_indices as package_resolve_solver_null_chunk_indices,
+    solver_null_chunk_task_count as package_solver_null_chunk_task_count,
     solver_null_output_path as package_solver_null_output_path,
+    task_belongs_to_solver_null_chunk as package_task_belongs_to_solver_null_chunk,
     validate_completed_solver_null_chunk as package_validate_completed_solver_null_chunk,
+    validate_solver_null_chunk as package_validate_solver_null_chunk,
     write_json_atomic as package_write_json_atomic,
     write_solver_null_fit_metadata as package_write_solver_null_fit_metadata,
     write_solver_null_rows as package_write_solver_null_rows,
@@ -32,6 +59,12 @@ from orthoglmm.calibrate_pvals import (
     load_solver_null_pools_for_column as package_load_solver_null_pools_for_column,
     pool_for_calibration_row as package_pool_for_calibration_row,
     tail_extrapolated_p as package_tail_extrapolated_p,
+)
+from orthoglmm.calibrate_predictors import (
+    iter_predictor_batches as package_iter_predictor_batches,
+    load_predictor_map as package_load_predictor_map,
+    stream_count_solver_metadata as package_stream_count_solver_metadata,
+    stream_feature_solver_metadata as package_stream_feature_solver_metadata,
 )
 from orthoglmm.calibrate_results import (
     calibration_result_provenance_fields as package_calibration_result_provenance_fields,
@@ -68,6 +101,45 @@ from orthoglmm.calibrate_solver_fit_metadata import (
     solver_null_fit_metadata as package_solver_null_fit_metadata,
     solver_null_response_signature as package_solver_null_response_signature,
 )
+from orthoglmm.calibrate_solver_metadata import (
+    attach_solver_raw_p_metadata as package_attach_solver_raw_p_metadata,
+    build_solver_bin_metadata as package_build_solver_bin_metadata,
+    edge_bin as package_edge_bin,
+    feature_metadata_for_args as package_feature_metadata_for_args,
+    feature_matrix_paths_for_args as package_feature_matrix_paths_for_args,
+    mode_responses_for_predictor as package_mode_responses_for_predictor,
+    presence_bin_id as package_presence_bin_id,
+    quantile_edges as package_quantile_edges,
+    select_representatives_by_bin as package_select_representatives_by_bin,
+    select_solver_null_orthogroups as package_select_solver_null_orthogroups,
+    select_solver_null_orthogroups_from_meta as package_select_solver_null_orthogroups_from_meta,
+)
+from orthoglmm.calibrate_solver_nulls import (
+    clade_permutation_indices as package_clade_permutation_indices,
+    generate_solver_null_batch as package_generate_solver_null_batch,
+    generate_solver_response_permutation_indices as package_generate_solver_response_permutation_indices,
+    is_response_null_scheme as package_is_response_null_scheme,
+    permute_within_blocks as package_permute_within_blocks,
+    resolve_solver_null_binning as package_resolve_solver_null_binning,
+    resolve_solver_null_scheme as package_resolve_solver_null_scheme,
+)
+from orthoglmm.calibrate_solver_state import (
+    build_solver_state as package_build_solver_state,
+)
+from orthoglmm.calibrate_solver_tasks import (
+    collect_solver_null_pools as package_collect_solver_null_pools,
+    iter_solver_null_tasks as package_iter_solver_null_tasks,
+    selected_solver_og_count_for_mode as package_selected_solver_og_count_for_mode,
+    solver_null_pool_container as package_solver_null_pool_container,
+    solver_null_task_count as package_solver_null_task_count,
+    solver_null_tasks as package_solver_null_tasks,
+)
+from orthoglmm.calibrate_state import (
+    clade_blocks_payload as package_clade_blocks_payload,
+    selected_predictor_fingerprint as package_selected_predictor_fingerprint,
+)
+from orthoglmm.matrix_store import build_matrix_cache
+from orthoglmm.solver_runner import use_pc_fallback as package_use_pc_fallback
 _CALIBRATE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "calibrate.py"
 _REPO_ROOT = _CALIBRATE_PATH.parents[1]
 _SUBPROCESS_ENV = os.environ.copy()
@@ -78,7 +150,10 @@ _SUBPROCESS_ENV["PYTHONPATH"] = (
 _MODULE = importlib.import_module("scripts.calibrate")
 
 bh_fdr = _MODULE.bh_fdr
+lambda_gc_from_z = _MODULE.lambda_gc_from_z
+lambda_gc_tail90_from_chi2 = _MODULE.lambda_gc_tail90_from_chi2
 rank_top_candidates = _MODULE.rank_top_candidates
+uniform_ks = _MODULE.uniform_ks
 _build_solver_bin_metadata = _MODULE._build_solver_bin_metadata
 _select_representatives_by_bin = _MODULE._select_representatives_by_bin
 _solver_result_for_mode = _MODULE._solver_result_for_mode

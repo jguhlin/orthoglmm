@@ -41,14 +41,7 @@ def bh_fdr(pvals) -> np.ndarray:
         return out
 
     valid_p = p[valid]
-    order = np.argsort(valid_p)
-    ranked = valid_p[order]
-    m = ranked.size
-    adj = ranked * m / np.arange(1, m + 1)
-    adj = np.minimum.accumulate(adj[::-1])[::-1]
-    valid_out = np.empty_like(adj)
-    valid_out[order] = np.clip(adj, 0.0, 1.0)
-    out[valid] = valid_out
+    out[valid] = _rank_adjusted_values(valid_p)
     return out
 
 
@@ -87,16 +80,23 @@ def storey_qvalues(pvals, lam: float = 0.5) -> np.ndarray:
         return out
 
     valid_p = p[valid]
-    m = valid_p.size
     pi0 = min(1.0, max(0.0, float(np.mean(valid_p > lam) / (1.0 - lam))))
+    out[valid] = _rank_adjusted_values(valid_p, scale=pi0)
+    return out
+
+
+def _rank_adjusted_values(values, *, scale: float = 1.0) -> np.ndarray:
+    """Return monotone rank-adjusted values in original order."""
+
+    valid_p = _as_float_array(values)
     order = np.argsort(valid_p)
     ranked = valid_p[order]
-    q = pi0 * ranked * m / np.arange(1, m + 1)
+    m = ranked.size
+    q = float(scale) * ranked * m / np.arange(1, m + 1)
     q = np.minimum.accumulate(q[::-1])[::-1]
     valid_out = np.empty_like(q)
     valid_out[order] = np.clip(q, 0.0, 1.0)
-    out[valid] = valid_out
-    return out
+    return valid_out
 
 
 def lambda_gc_from_z(z_vals) -> float:

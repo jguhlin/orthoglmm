@@ -7,6 +7,7 @@ from statsmodels.stats.multitest import multipletests
 from orthoglmm import statistics as stat_helpers
 from orthoglmm.statistics import (
     _average_ranks,
+    _rank_adjusted_values,
     bh_fdr,
     bh_fdr_testable_neutral,
     covariance_to_correlation,
@@ -166,6 +167,24 @@ def test_bh_fdr_matches_statsmodels_and_preserves_invalid_values():
     assert np.array_equal(valid_p_mask(p), valid)
     assert np.array_equal(np.isnan(out), ~valid)
     np.testing.assert_allclose(out[valid], expected, rtol=0, atol=1e-12)
+
+
+def test_rank_adjusted_values_matches_explicit_monotone_formula():
+    values = np.array([0.2, 0.01, 1.0, 0.04], dtype=float)
+    scale = 0.75
+    order = np.argsort(values)
+    ranked = values[order]
+    adjusted = scale * ranked * ranked.size / np.arange(1, ranked.size + 1)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    expected = np.empty_like(adjusted)
+    expected[order] = np.clip(adjusted, 0.0, 1.0)
+
+    np.testing.assert_allclose(
+        _rank_adjusted_values(values, scale=scale),
+        expected,
+        rtol=0,
+        atol=1e-12,
+    )
 
 
 def test_bh_fdr_testable_neutral_excludes_untestable_rows_from_denominator():

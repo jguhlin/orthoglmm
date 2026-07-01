@@ -1,10 +1,8 @@
 """Calibration artifact and predictor script tests split from test_calibrate_script."""
 
-import test_calibrate_script as _base
+# ruff: noqa: F405
 
-for _name, _value in vars(_base).items():
-    if not _name.startswith(("__", "test_")):
-        globals()[_name] = _value
+from calibrate_script_facade import *  # noqa: F403
 
 
 def test_calibration_finalization_helpers_write_outputs_and_provenance_lists(
