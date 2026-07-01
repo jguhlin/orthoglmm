@@ -6,10 +6,10 @@ import json
 import os
 import re
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import chi2
 
 import pandas as pd
 
@@ -19,6 +19,14 @@ from orthoglmm.statistics import (
     two_sided_p_from_z,
     uniform_ks,
 )
+
+
+@dataclass(frozen=True)
+class PValuePlotSpec:
+    columns: tuple[str, ...]
+    title: str
+    outfile: Path
+    require_non_null: bool = True
 
 
 def _qq_data(pvals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -155,67 +163,72 @@ def _first_existing_column(df: pd.DataFrame, candidates: list[str]) -> str | Non
 def _plot_pvalue_column(
     df: pd.DataFrame,
     *,
-    columns: list[str],
-    title: str,
-    outfile: Path,
-    require_non_null: bool = True,
+    spec: PValuePlotSpec,
 ) -> None:
-    column = _first_existing_column(df, columns)
+    column = _first_existing_column(df, list(spec.columns))
     if column is None:
         return
-    if require_non_null and not df[column].notna().any():
+    if spec.require_non_null and not df[column].notna().any():
         return
     p = df[column].astype(float).values
     x, y = _qq_data(p)
-    _save_plot(x, y, title + _qc_suffix_from_p(p), outfile)
+    _save_plot(x, y, spec.title + _qc_suffix_from_p(p), spec.outfile)
 
 
 def _plot_summary_qq(df: pd.DataFrame, outdir: Path) -> None:
     test_col, test_map = _summary_test_mapping(df)
     for label, test_key in _summary_mode_groups(test_map):
         sub = df[df[test_col].isin(test_key)].copy()
-        _plot_pvalue_column(
-            sub,
-            columns=["bayes_p"],
+        for spec in _summary_plot_specs(label, outdir):
+            _plot_pvalue_column(sub, spec=spec)
+
+
+def _summary_plot_specs(label: str, outdir: Path) -> tuple[PValuePlotSpec, ...]:
+    return (
+        PValuePlotSpec(
+            columns=("bayes_p",),
             title=f"QQ – {label} (Bayesian two-sided)",
             outfile=outdir / f"qq_{label}_bayes.png",
-        )
-        _plot_pvalue_column(
-            sub,
-            columns=["p_empirical", "p_val_empirical"],
+        ),
+        PValuePlotSpec(
+            columns=("p_empirical", "p_val_empirical"),
             title=f"QQ – {label} (empirical perm)",
             outfile=outdir / f"qq_{label}_emp.png",
             require_non_null=False,
-        )
-        _plot_pvalue_column(
-            sub,
-            columns=["p_calibrated_iso", "p_val_calibrated"],
+        ),
+        PValuePlotSpec(
+            columns=("p_calibrated_iso", "p_val_calibrated"),
             title=f"QQ – {label} (calibrated iso)",
             outfile=outdir / f"qq_{label}_iso.png",
-        )
+        ),
+    )
 
 
 def _plot_node_qq(nodes_csv: str | None, outdir: Path) -> None:
     if not nodes_csv or not os.path.exists(nodes_csv):
         return
     nd = pd.read_csv(nodes_csv)
-    _plot_pvalue_column(
-        nd,
-        columns=["clade_bayes_p"],
-        title="QQ – nodes (Bayesian two-sided)",
-        outfile=outdir / "qq_nodes_bayes.png",
-    )
-    _plot_pvalue_column(
-        nd,
-        columns=["clade_p_empirical"],
-        title="QQ – nodes (empirical perm)",
-        outfile=outdir / "qq_nodes_emp.png",
-    )
-    _plot_pvalue_column(
-        nd,
-        columns=["clade_p_calibrated_iso"],
-        title="QQ – nodes (calibrated iso)",
-        outfile=outdir / "qq_nodes_iso.png",
+    for spec in _node_plot_specs(outdir):
+        _plot_pvalue_column(nd, spec=spec)
+
+
+def _node_plot_specs(outdir: Path) -> tuple[PValuePlotSpec, ...]:
+    return (
+        PValuePlotSpec(
+            columns=("clade_bayes_p",),
+            title="QQ – nodes (Bayesian two-sided)",
+            outfile=outdir / "qq_nodes_bayes.png",
+        ),
+        PValuePlotSpec(
+            columns=("clade_p_empirical",),
+            title="QQ – nodes (empirical perm)",
+            outfile=outdir / "qq_nodes_emp.png",
+        ),
+        PValuePlotSpec(
+            columns=("clade_p_calibrated_iso",),
+            title="QQ – nodes (calibrated iso)",
+            outfile=outdir / "qq_nodes_iso.png",
+        ),
     )
 
 

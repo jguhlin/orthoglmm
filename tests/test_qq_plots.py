@@ -65,27 +65,33 @@ def test_plot_pvalue_column_uses_first_available_column_and_non_null_gate(
 
     qq._plot_pvalue_column(
         df,
-        columns=["missing", "p_empirical"],
-        title="empty",
-        outfile=tmp_path / "empty.png",
+        spec=qq.PValuePlotSpec(
+            columns=("missing", "p_empirical"),
+            title="empty",
+            outfile=tmp_path / "empty.png",
+        ),
     )
     assert calls == []
 
     qq._plot_pvalue_column(
         df,
-        columns=["missing", "p_empirical"],
-        title="empirical",
-        outfile=tmp_path / "empirical.png",
-        require_non_null=False,
+        spec=qq.PValuePlotSpec(
+            columns=("missing", "p_empirical"),
+            title="empirical",
+            outfile=tmp_path / "empirical.png",
+            require_non_null=False,
+        ),
     )
     assert len(calls) == 1
     assert calls[0][3] == tmp_path / "empirical.png"
 
     qq._plot_pvalue_column(
         df,
-        columns=["p_calibrated"],
-        title="calibrated",
-        outfile=tmp_path / "calibrated.png",
+        spec=qq.PValuePlotSpec(
+            columns=("p_calibrated",),
+            title="calibrated",
+            outfile=tmp_path / "calibrated.png",
+        ),
     )
     assert len(calls) == 2
     assert "lambdaGC=" in calls[1][2]
