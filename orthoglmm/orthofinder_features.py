@@ -137,7 +137,7 @@ def build_gene_maps(
     gene_to_species: dict[str, str] = {}
     gene_to_og: dict[str, str] = {}
     species_cols = [sp for sp in species_list if sp in df.columns]
-    for _, row in df.iterrows():
+    for row in df.to_dict("records"):
         og_id = _standard_id(row[og_col])
         for species in species_cols:
             for gene in _split_genes(row[species]):
