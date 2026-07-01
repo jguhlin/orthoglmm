@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import glob
 import hashlib
 import re
+import warnings
 from typing import Sequence
 
 import dendropy
@@ -34,6 +36,16 @@ SEQUENCE_SIGNAL_ASSAYS = [
     ("path_rer", "path_rer_mannwhitney_p", "path_rer_fdr"),
     ("stem_rer", "stem_scan_p", "stem_scan_fdr"),
 ]
+
+
+@dataclass(frozen=True)
+class _StemScanConfig:
+    min_clade_size: int
+    min_out_size: int
+    min_positive_count: int
+    min_positive_fraction: float
+    null_perms: int
+    seed: int
 
 
 def iter_gene_tree_paths(
@@ -512,7 +524,15 @@ def _species_mrca_stem_length(
         return float("nan")
     try:
         node = species_tree.mrca(taxa=taxa)
-    except Exception:
+    except (AttributeError, LookupError, RuntimeError, ValueError) as exc:
+        species_label = ",".join(str(sp) for sp in species)
+        warnings.warn(
+            "Could not resolve species MRCA for "
+            f"{species_label}; emitting NaN stem length: "
+            f"{type(exc).__name__}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return float("nan")
     return _finite_edge_length(node)
 
@@ -959,10 +979,7 @@ def _stem_candidate_rows(
     sequence_lengths: dict[str, int] | None,
     relaxed_max_copy: int,
     rer_epsilon: float,
-    stem_min_clade_size: int,
-    stem_min_out_size: int,
-    stem_min_positive_count: int,
-    stem_min_positive_fraction: float,
+    config: _StemScanConfig,
 ) -> tuple[list[dict], np.ndarray, np.ndarray]:
     leaf_map = _representative_gene_leaf_map(
         gene_tree,
@@ -991,7 +1008,7 @@ def _stem_candidate_rows(
         desc = _selected_descendant_species(node, selected_label_to_species)
         n_in = len(desc)
         n_out = len(carrier_species) - n_in
-        if n_in < int(stem_min_clade_size) or n_out < int(stem_min_out_size):
+        if n_in < int(config.min_clade_size) or n_out < int(config.min_out_size):
             continue
         gene_edge_float = _finite_edge_length(node)
         species_edge = _species_mrca_stem_length(species_tree, taxon_by_species, desc)
@@ -1013,8 +1030,7 @@ def _stem_candidate_rows(
                 p_out=p_out,
                 positive_fraction=positive_fraction,
                 out_fraction=out_fraction,
-                stem_min_positive_count=stem_min_positive_count,
-                stem_min_positive_fraction=stem_min_positive_fraction,
+                config=config,
                 gene_edge_float=gene_edge_float,
                 species_edge=species_edge,
                 ratio=ratio,
@@ -1082,16 +1098,15 @@ def _stem_candidate_record(
     p_out: int,
     positive_fraction: float,
     out_fraction: float,
-    stem_min_positive_count: int,
-    stem_min_positive_fraction: float,
+    config: _StemScanConfig,
     gene_edge_float: float,
     species_edge: float,
     ratio: float,
 ) -> dict:
     enriched = bool(
-        p_in >= int(stem_min_positive_count)
+        p_in >= int(config.min_positive_count)
         and np.isfinite(positive_fraction)
-        and positive_fraction >= float(stem_min_positive_fraction)
+        and positive_fraction >= float(config.min_positive_fraction)
         and positive_fraction > out_fraction
     )
     return {
@@ -1122,16 +1137,11 @@ def _stem_scan_summary(
     length_sd_pass: bool,
     relaxed_max_copy: int,
     rer_epsilon: float,
-    stem_min_clade_size: int,
-    stem_min_out_size: int,
-    stem_min_positive_count: int,
-    stem_min_positive_fraction: float,
-    stem_null_perms: int,
-    stem_seed: int,
+    config: _StemScanConfig,
     diagnostics: list[str],
 ) -> tuple[dict, list[dict]]:
     summary = _empty_stem_summary()
-    summary["stem_null_perms"] = int(stem_null_perms)
+    summary["stem_null_perms"] = int(config.null_perms)
     if not orthology_pass:
         diagnostics.append("stem_rer_skipped_orthology_filter_failed")
         return summary, []
@@ -1150,10 +1160,7 @@ def _stem_scan_summary(
         sequence_lengths=sequence_lengths,
         relaxed_max_copy=relaxed_max_copy,
         rer_epsilon=rer_epsilon,
-        stem_min_clade_size=stem_min_clade_size,
-        stem_min_out_size=stem_min_out_size,
-        stem_min_positive_count=stem_min_positive_count,
-        stem_min_positive_fraction=stem_min_positive_fraction,
+        config=config,
     )
     summary["stem_n_candidates"] = len(rows)
     if not rows:
@@ -1168,6 +1175,39 @@ def _stem_scan_summary(
 
     best_idx = max(enriched_idx, key=lambda i: float(rows[i]["stem_ratio"]))
     best = rows[best_idx]
+    _set_best_stem_summary(summary, best)
+    if int(config.null_perms) <= 0:
+        summary["stem_scan_p_method"] = "not_run"
+        return summary, rows
+
+    carrier_species_count = int(masks.shape[0])
+    y = _stem_carrier_phenotype(
+        gene_tree,
+        species_list,
+        phenotype,
+        sequence_lengths,
+        relaxed_max_copy=relaxed_max_copy,
+    )
+    if y is None or y.shape[0] != carrier_species_count:
+        diagnostics.append("stem_rer_skipped_null_shape_mismatch")
+        return summary, rows
+
+    rng = np.random.default_rng(_stable_seed(og_id, int(config.seed)))
+    null_stats = _stem_label_shuffle_null_stats(
+        y=y,
+        masks=masks,
+        ratios=ratios,
+        config=config,
+        rng=rng,
+    )
+    summary["stem_scan_p"] = max_stat_empirical_p(
+        float(summary["stem_best_ratio"]), null_stats
+    )
+    summary["stem_scan_p_method"] = "label_shuffle"
+    return summary, rows
+
+
+def _set_best_stem_summary(summary: dict, best: dict) -> None:
     summary.update(
         {
             "stem_best_ratio": float(best["stem_ratio"]),
@@ -1179,61 +1219,86 @@ def _stem_scan_summary(
             "stem_best_species": str(best["stem_species"]),
         }
     )
-    if int(stem_null_perms) <= 0:
-        summary["stem_scan_p_method"] = "not_run"
-        return summary, rows
 
-    carrier_species_count = int(masks.shape[0])
-    carrier_y = []
+
+def _stem_carrier_phenotype(
+    gene_tree: dendropy.Tree,
+    species_list: Sequence[str],
+    phenotype: np.ndarray,
+    sequence_lengths: dict[str, int] | None,
+    *,
+    relaxed_max_copy: int,
+) -> np.ndarray | None:
     leaf_map = _representative_gene_leaf_map(
         gene_tree,
         species_list,
         sequence_lengths,
         relaxed_max_copy=relaxed_max_copy,
     )
-    carrier_species = [
-        sp for sp in species_list if leaf_map is not None and sp in leaf_map
-    ]
-    for sp in carrier_species:
-        carrier_y.append(float(phenotype[species_list.index(sp)]))
-    y = np.asarray(carrier_y, dtype=float)
-    if y.shape[0] != carrier_species_count:
-        diagnostics.append("stem_rer_skipped_null_shape_mismatch")
-        return summary, rows
+    if leaf_map is None:
+        return None
+    carrier_species = [sp for sp in species_list if sp in leaf_map]
+    return np.asarray(
+        [float(phenotype[species_list.index(sp)]) for sp in carrier_species],
+        dtype=float,
+    )
 
-    rng = np.random.default_rng(_stable_seed(og_id, int(stem_seed)))
-    null_stats = np.zeros(int(stem_null_perms), dtype=float)
+
+def _stem_label_shuffle_null_stats(
+    *,
+    y: np.ndarray,
+    masks: np.ndarray,
+    ratios: np.ndarray,
+    config: _StemScanConfig,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    null_stats = np.zeros(int(config.null_perms), dtype=float)
     masks_float = masks.astype(float)
     n_in_vec = masks_float.sum(axis=0)
     n_out_vec = float(masks.shape[0]) - n_in_vec
-    for b in range(int(stem_null_perms)):
-        y_perm = rng.permutation(y)
-        p_in_vec = y_perm @ masks_float
-        p_out_vec = float(np.sum(y_perm == 1.0)) - p_in_vec
-        frac_vec = np.divide(
-            p_in_vec, n_in_vec, out=np.full_like(p_in_vec, np.nan), where=n_in_vec > 0.0
+    for idx in range(int(config.null_perms)):
+        null_stats[idx] = _stem_label_shuffle_stat(
+            y_perm=rng.permutation(y),
+            masks_float=masks_float,
+            ratios=ratios,
+            n_in_vec=n_in_vec,
+            n_out_vec=n_out_vec,
+            config=config,
         )
-        out_frac_vec = np.divide(
-            p_out_vec,
-            n_out_vec,
-            out=np.full_like(p_out_vec, np.nan),
-            where=n_out_vec > 0.0,
-        )
-        qualified = (
-            (p_in_vec >= int(stem_min_positive_count))
-            & np.isfinite(frac_vec)
-            & (frac_vec >= float(stem_min_positive_fraction))
-            & (frac_vec > out_frac_vec)
-            & np.isfinite(ratios)
-        )
-        null_stats[b] = (
-            float(np.max(ratios[qualified])) if bool(np.any(qualified)) else 0.0
-        )
-    summary["stem_scan_p"] = max_stat_empirical_p(
-        float(summary["stem_best_ratio"]), null_stats
+    return null_stats
+
+
+def _stem_label_shuffle_stat(
+    *,
+    y_perm: np.ndarray,
+    masks_float: np.ndarray,
+    ratios: np.ndarray,
+    n_in_vec: np.ndarray,
+    n_out_vec: np.ndarray,
+    config: _StemScanConfig,
+) -> float:
+    p_in_vec = y_perm @ masks_float
+    p_out_vec = float(np.sum(y_perm == 1.0)) - p_in_vec
+    frac_vec = np.divide(
+        p_in_vec,
+        n_in_vec,
+        out=np.full_like(p_in_vec, np.nan),
+        where=n_in_vec > 0.0,
     )
-    summary["stem_scan_p_method"] = "label_shuffle"
-    return summary, rows
+    out_frac_vec = np.divide(
+        p_out_vec,
+        n_out_vec,
+        out=np.full_like(p_out_vec, np.nan),
+        where=n_out_vec > 0.0,
+    )
+    qualified = (
+        (p_in_vec >= int(config.min_positive_count))
+        & np.isfinite(frac_vec)
+        & (frac_vec >= float(config.min_positive_fraction))
+        & (frac_vec > out_frac_vec)
+        & np.isfinite(ratios)
+    )
+    return float(np.max(ratios[qualified])) if bool(np.any(qualified)) else 0.0
 
 
 def _initial_recommendation(
@@ -1372,6 +1437,14 @@ def triage_gene_tree(
             diagnostics=diagnostics,
         )
     )
+    stem_config = _StemScanConfig(
+        min_clade_size=int(stem_min_clade_size),
+        min_out_size=int(stem_min_out_size),
+        min_positive_count=int(stem_min_positive_count),
+        min_positive_fraction=float(stem_min_positive_fraction),
+        null_perms=int(stem_null_perms),
+        seed=int(stem_seed),
+    )
     stem_summary, stem_rows = _stem_scan_summary(
         og_id=og_id,
         gene_tree=gene_tree,
@@ -1383,12 +1456,7 @@ def triage_gene_tree(
         length_sd_pass=length_sd_pass,
         relaxed_max_copy=relaxed_max_copy,
         rer_epsilon=rer_epsilon,
-        stem_min_clade_size=stem_min_clade_size,
-        stem_min_out_size=stem_min_out_size,
-        stem_min_positive_count=stem_min_positive_count,
-        stem_min_positive_fraction=stem_min_positive_fraction,
-        stem_null_perms=stem_null_perms,
-        stem_seed=stem_seed,
+        config=stem_config,
         diagnostics=diagnostics,
     )
     if stem_clade_rows is not None:

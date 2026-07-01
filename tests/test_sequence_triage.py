@@ -229,7 +229,10 @@ def test_sequence_triage_private_helper_edge_paths():
             return Node(self.length)
 
     taxa = {"A": object(), "B": object()}
-    assert np.isnan(stg._species_mrca_stem_length(RaisingMrcaTree(), taxa, ["A", "B"]))
+    with pytest.warns(RuntimeWarning, match="Could not resolve species MRCA"):
+        assert np.isnan(
+            stg._species_mrca_stem_length(RaisingMrcaTree(), taxa, ["A", "B"])
+        )
     assert np.isnan(
         stg._species_mrca_stem_length(ReturningMrcaTree(None), taxa, ["A", "B"])
     )
