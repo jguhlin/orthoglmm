@@ -41,6 +41,24 @@ def test_finite_solver_inputs_filters_all_nonfinite_inputs():
     }
 
 
+def test_finite_solver_inputs_rejects_mismatched_optional_shapes():
+    base = {
+        "x": np.arange(3, dtype=float),
+        "y": np.arange(3, dtype=float),
+        "P_cov": np.eye(3),
+        "offset": None,
+        "covariates": None,
+        "weights": None,
+    }
+
+    with pytest.raises(ValueError, match="offset length 2 does not match n=3"):
+        _finite_solver_inputs(RawSolverInputs(**(base | {"offset": np.ones(2)})))
+    with pytest.raises(ValueError, match="covariates shape"):
+        _finite_solver_inputs(
+            RawSolverInputs(**(base | {"covariates": np.ones((2, 1))}))
+        )
+
+
 def test_solve_glmm_robust_reports_invalid_filtered_bernoulli_response():
     out = solve_glmm_robust(
         np.arange(5, dtype=float),

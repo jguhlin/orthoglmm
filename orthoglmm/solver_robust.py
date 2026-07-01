@@ -25,6 +25,8 @@ from orthoglmm.solver_utils import (  # noqa: E402
     SolverPaddingInput,
     TupleBackedDataclass,
     _array_content_cache_key,
+    _optional_covariate_matrix,
+    _optional_vector,
     _pad_inputs_for_solver,
     calculate_neff_from_cov,
     finite_input_diagnostics,
@@ -306,9 +308,10 @@ def _optional_observed_vector(
 ) -> tuple[np.ndarray | None, np.ndarray]:
     if values is None:
         return None, np.ones(n_input, dtype=bool)
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    if arr.shape[0] != n_input:
-        raise ValueError(f"{name} length {arr.shape[0]} does not match n={n_input}")
+    try:
+        arr = _optional_vector(values, n_input, float("nan"))
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("Vector", name)) from exc
     return arr, np.isfinite(arr)
 
 
@@ -317,11 +320,7 @@ def _optional_observed_covariates(
 ) -> tuple[np.ndarray | None, np.ndarray]:
     if covariates is None:
         return None, np.ones(n_input, dtype=bool)
-    cov_arr = np.asarray(covariates, dtype=np.float64)
-    if cov_arr.ndim == 1:
-        cov_arr = cov_arr.reshape(-1, 1)
-    if cov_arr.shape[0] != n_input:
-        raise ValueError(f"covariates shape {cov_arr.shape} does not match n={n_input}")
+    cov_arr = _optional_covariate_matrix(covariates, n_input)
     return cov_arr, np.all(np.isfinite(cov_arr), axis=1)
 
 
