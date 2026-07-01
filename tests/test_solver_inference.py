@@ -116,32 +116,26 @@ def test_beta_variance_from_hessian_uses_finite_difference_fallback(monkeypatch)
     assert var_beta == pytest.approx(1.0 / (4.0 + 1e-8), rel=1e-5)
 
 
+def _firth_binary_decision(y: np.ndarray) -> FirthRefitDecision:
+    return FirthRefitDecision(
+        x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+        y=y,
+        mask=np.ones(6),
+        beta_hat=1.0,
+        se_beta=0.5,
+        z_beta=2.0,
+        hessian_ok=True,
+        max_grad=0.0,
+        grad_tol=1e-3,
+    )
+
+
 def test_needs_firth_refit_detects_binary_separation_cell():
     separated = needs_firth_refit(
-        FirthRefitDecision(
-            x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            y=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            mask=np.ones(6),
-            beta_hat=1.0,
-            se_beta=0.5,
-            z_beta=2.0,
-            hessian_ok=True,
-            max_grad=0.0,
-            grad_tol=1e-3,
-        )
+        _firth_binary_decision(np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]))
     )
     balanced = needs_firth_refit(
-        FirthRefitDecision(
-            x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-            y=np.array([0.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
-            mask=np.ones(6),
-            beta_hat=1.0,
-            se_beta=0.5,
-            z_beta=2.0,
-            hessian_ok=True,
-            max_grad=0.0,
-            grad_tol=1e-3,
-        )
+        _firth_binary_decision(np.array([0.0, 1.0, 0.0, 0.0, 1.0, 1.0]))
     )
 
     assert separated is True
