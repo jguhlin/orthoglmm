@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal
 
 import numpy as np
 
@@ -141,6 +141,98 @@ class RidgePathRequest:
     solver_method: str
     solver_condition: str
     extra_fields: dict | None = None
+
+
+@dataclass(frozen=True)
+class PqlSuccessRequest:
+    robust: RobustInputs
+    result: object
+    options: SolverOptions
+    n_eff: float
+    rho_blend: float
+
+
+@dataclass(frozen=True)
+class PqlFitRequest:
+    robust: RobustInputs
+    padded: PaddedPqlInputs
+    blend_cache_key: tuple
+    options: SolverOptions
+    n_eff: float
+    rho_blend: float
+
+
+@dataclass(frozen=True)
+class BackendGuardRequest:
+    robust: RobustInputs
+    solver_backend: str
+    ridge_lambda: float
+    rho_blend: float
+    pql_dim_est: int
+    max_pql_dim: int
+
+
+@dataclass(frozen=True)
+class EarlyRidgeRequest:
+    robust: RobustInputs
+    ridge_lambda: float
+    n_eff: float
+    neff_threshold: float
+    rho_blend: float
+
+
+@dataclass(frozen=True)
+class PaddedDimensionGuardRequest:
+    robust: RobustInputs
+    ridge_lambda: float
+    n_eff: float
+    rho_blend: float
+    pql_dim: int
+    max_pql_dim: int
+
+
+@dataclass(frozen=True)
+class RobustSolveContext:
+    robust: RobustInputs
+    options: SolverOptions
+    solver_backend: str
+    ridge_lambda: float
+    neff_threshold: float
+    rho_blend: float
+    pad_to_n: int | None
+
+
+@dataclass(frozen=True)
+class RobustSolveCall:
+    x_pheno: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray | None
+    covariates: np.ndarray | None
+    weights: np.ndarray | None
+    family: Family
+    ridge_lambda: float
+    neff_threshold: float
+    max_iter: int | None
+    options: SolverOptions | None
+    rho_blend: float
+    pad_to_n: int | None
+    solver_backend: str
+
+
+@dataclass(frozen=True)
+class NullPermutationCall:
+    x_pheno: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    family: Family
+    ridge_lambda: float
+    rho_blend: float
+    neff_threshold: float
+    n_perms: int
+    chunk: int
+    seed: int
+    max_iter: int | None
 
 
 def _failed_solver_result(
@@ -460,14 +552,10 @@ def _prepare_padded_pql_inputs(
     )
 
 
-def _pql_success_result(
-    *,
-    robust: RobustInputs,
-    res_pql,
-    opts: SolverOptions,
-    n_eff: float,
-    rho_blend: float,
-) -> dict:
+def _pql_success_result(request: PqlSuccessRequest) -> dict:
+    robust = request.robust
+    res_pql = request.result
+    opts = request.options
     firth_used = "firth_refit" in (res_pql.message or "")
     solver_method = (
         "firth" if firth_used else ("pql_newton" if opts.use_newton else "pql_bfgs")
@@ -486,9 +574,9 @@ def _pql_success_result(
         "fun": res_pql.fun,
         "hessian_ok": res_pql.hessian_ok,
         "method": "jax_newton" if opts.use_newton else "jax_bfgs",
-        "n_eff": n_eff,
-        "rho_blend": rho_blend,
-        "rho_used": rho_blend,
+        "n_eff": request.n_eff,
+        "rho_blend": request.rho_blend,
+        "rho_used": request.rho_blend,
         "note": None,
         "solver_method": solver_method,
         "solver_iterations": int(res_pql.n_iter),
@@ -500,17 +588,10 @@ def _pql_success_result(
     return _attach_input_diagnostics(out, robust.input_diag)
 
 
-def _fit_pql_path(
-    *,
-    robust: RobustInputs,
-    padded: PaddedPqlInputs,
-    blend_cache_key: tuple,
-    opts: SolverOptions,
-    n_eff: float,
-    rho_blend: float,
-) -> tuple[dict | None, str]:
+def _fit_pql_path(request: PqlFitRequest) -> tuple[dict | None, str]:
+    padded = request.padded
     try:
-        L = _cached_cholesky_for_solver(padded.P_cov, blend_cache_key)
+        L = _cached_cholesky_for_solver(padded.P_cov, request.blend_cache_key)
         res_pql = fit_glmm_laplace(
             padded.x,
             padded.y,
@@ -519,8 +600,8 @@ def _fit_pql_path(
             covariates=padded.covariates,
             weights=padded.weights,
             mask=padded.mask,
-            family=robust.family_used,
-            options=opts,
+            family=request.robust.family_used,
+            options=request.options,
         )
     except Exception as exc:
         return None, f"JAX exception: {exc}"
@@ -528,11 +609,13 @@ def _fit_pql_path(
     if res_pql.converged and np.isfinite(res_pql.z_beta):
         return (
             _pql_success_result(
-                robust=robust,
-                res_pql=res_pql,
-                opts=opts,
-                n_eff=n_eff,
-                rho_blend=rho_blend,
+                PqlSuccessRequest(
+                    robust=request.robust,
+                    result=res_pql,
+                    options=request.options,
+                    n_eff=request.n_eff,
+                    rho_blend=request.rho_blend,
+                )
             ),
             "",
         )
@@ -563,29 +646,22 @@ def _invalid_input_result_or_none(robust: RobustInputs, requested_family: Family
     return None
 
 
-def _backend_guard_result_or_none(
-    *,
-    robust: RobustInputs,
-    solver_backend: str,
-    ridge_lambda: float,
-    rho_blend: float,
-    pql_dim_est: int,
-    max_pql_dim: int,
-) -> dict | None:
+def _backend_guard_result_or_none(request: BackendGuardRequest) -> dict | None:
+    solver_backend = request.solver_backend
     if solver_backend == "ridge":
         return _ridge_path_result(
             RidgePathRequest(
-                robust=robust,
-                ridge_lambda=ridge_lambda,
+                robust=request.robust,
+                ridge_lambda=request.ridge_lambda,
                 n_eff=float("nan"),
                 method="fallback_ridge_backend",
                 note="solver_backend=ridge; using non-phylogenetic ridge GLM.",
-                rho_blend=rho_blend,
+                rho_blend=request.rho_blend,
                 solver_method="ridge",
                 solver_condition="backend_ridge",
                 extra_fields={
-                    "pql_dim": pql_dim_est,
-                    "max_pql_dim": max_pql_dim,
+                    "pql_dim": request.pql_dim_est,
+                    "max_pql_dim": request.max_pql_dim,
                 },
             )
         )
@@ -593,8 +669,8 @@ def _backend_guard_result_or_none(
     use_pc_guard = (
         solver_backend == "pc_ridge"
         or solver_backend == "auto"
-        and max_pql_dim > 0
-        and pql_dim_est > max_pql_dim
+        and request.max_pql_dim > 0
+        and request.pql_dim_est > request.max_pql_dim
     )
     if not use_pc_guard:
         return None
@@ -604,21 +680,21 @@ def _backend_guard_result_or_none(
     )
     return _ridge_path_result(
         RidgePathRequest(
-            robust=robust,
-            ridge_lambda=ridge_lambda,
+            robust=request.robust,
+            ridge_lambda=request.ridge_lambda,
             n_eff=float("nan"),
             method="fallback_pc_ridge_large_n",
             note=(
-                f"PQL parameter dimension {pql_dim_est} exceeds "
-                f"max_pql_dim={max_pql_dim}; using calibrated scalable ridge/PC "
-                "backend."
+                f"PQL parameter dimension {request.pql_dim_est} exceeds "
+                f"max_pql_dim={request.max_pql_dim}; using calibrated scalable "
+                "ridge/PC backend."
             ),
-            rho_blend=rho_blend,
+            rho_blend=request.rho_blend,
             solver_method="pc_ridge",
             solver_condition=condition,
             extra_fields={
-                "pql_dim": pql_dim_est,
-                "max_pql_dim": max_pql_dim,
+                "pql_dim": request.pql_dim_est,
+                "max_pql_dim": request.max_pql_dim,
             },
         )
     )
@@ -635,43 +711,36 @@ def _validate_exact_pql_dimension(
         )
 
 
-def _early_ridge_result_or_none(
-    *,
-    robust: RobustInputs,
-    ridge_lambda: float,
-    n_eff: float,
-    neff_threshold: float,
-    rho_blend: float,
-) -> dict | None:
-    if rho_blend >= 0.85:
+def _early_ridge_result_or_none(request: EarlyRidgeRequest) -> dict | None:
+    if request.rho_blend >= 0.85:
         return _ridge_path_result(
             RidgePathRequest(
-                robust=robust,
-                ridge_lambda=ridge_lambda,
-                n_eff=float(len(robust.y)),
+                robust=request.robust,
+                ridge_lambda=request.ridge_lambda,
+                n_eff=float(len(request.robust.y)),
                 method="fallback_ridge_high_rho",
                 note=(
-                    f"rho_blend={rho_blend:.2f} >= 0.85; using ridge GLM "
-                    "(no random effect)."
+                    f"rho_blend={request.rho_blend:.2f} >= 0.85; "
+                    "using ridge GLM (no random effect)."
                 ),
-                rho_blend=rho_blend,
+                rho_blend=request.rho_blend,
                 solver_method="ridge",
                 solver_condition="high_rho",
             )
         )
 
-    if np.isfinite(n_eff) and n_eff < neff_threshold:
+    if np.isfinite(request.n_eff) and request.n_eff < request.neff_threshold:
         return _ridge_path_result(
             RidgePathRequest(
-                robust=robust,
-                ridge_lambda=ridge_lambda,
-                n_eff=n_eff,
+                robust=request.robust,
+                ridge_lambda=request.ridge_lambda,
+                n_eff=request.n_eff,
                 method="fallback_ridge_low_neff",
                 note=(
-                    f"Low n_eff={n_eff:.2f} < {neff_threshold}; "
-                    f"rho_blend={rho_blend}"
+                    f"Low n_eff={request.n_eff:.2f} < {request.neff_threshold}; "
+                    f"rho_blend={request.rho_blend}"
                 ),
-                rho_blend=rho_blend,
+                rho_blend=request.rho_blend,
                 solver_method="ridge",
                 solver_condition="low_neff",
             )
@@ -680,202 +749,298 @@ def _early_ridge_result_or_none(
 
 
 def _padded_dimension_guard_result_or_none(
-    *,
-    robust: RobustInputs,
-    ridge_lambda: float,
-    n_eff: float,
-    rho_blend: float,
-    pql_dim: int,
-    max_pql_dim: int,
+    request: PaddedDimensionGuardRequest,
 ) -> dict | None:
-    if max_pql_dim <= 0 or pql_dim <= max_pql_dim:
+    if request.max_pql_dim <= 0 or request.pql_dim <= request.max_pql_dim:
         return None
     return _ridge_path_result(
         RidgePathRequest(
-            robust=robust,
-            ridge_lambda=ridge_lambda,
-            n_eff=n_eff,
+            robust=request.robust,
+            ridge_lambda=request.ridge_lambda,
+            n_eff=request.n_eff,
             method="fallback_ridge_pql_dim_guard",
             note=(
-                f"PQL parameter dimension {pql_dim} exceeds "
-                f"max_pql_dim={max_pql_dim}; using ridge GLM."
+                f"PQL parameter dimension {request.pql_dim} exceeds "
+                f"max_pql_dim={request.max_pql_dim}; using ridge GLM."
             ),
-            rho_blend=rho_blend,
+            rho_blend=request.rho_blend,
             solver_method="ridge",
             solver_condition="pql_dim_guard",
             extra_fields={
-                "pql_dim": pql_dim,
-                "max_pql_dim": int(max_pql_dim),
+                "pql_dim": request.pql_dim,
+                "max_pql_dim": int(request.max_pql_dim),
             },
         )
     )
 
 
-def solve_glmm_robust(
-    x_pheno: np.ndarray,
-    y: np.ndarray,
-    P_cov: np.ndarray,
-    *,
-    offset: Optional[np.ndarray] = None,
-    covariates: Optional[np.ndarray] = None,
-    weights: Optional[np.ndarray] = None,
-    family: Family = "bernoulli",
-    ridge_lambda: float = 0.25,
-    neff_threshold: float = 15.0,
-    max_iter: int | None = None,
-    options: SolverOptions | None = None,
-    rho_blend: float = 0.0,
-    pad_to_n: Optional[int] = None,
-    solver_backend: str = "auto",
-) -> dict:
-    """Tiered solver: try full phylogenetic PQL, fall back to ridge GLM."""
-
-    opts, solver_backend, ridge_lambda = _configure_solver_options(
-        options=options,
-        ridge_lambda=ridge_lambda,
-        max_iter=max_iter,
-        solver_backend=solver_backend,
+def _build_solve_context(call: RobustSolveCall) -> RobustSolveContext:
+    opts, backend, ridge_lambda = _configure_solver_options(
+        options=call.options,
+        ridge_lambda=call.ridge_lambda,
+        max_iter=call.max_iter,
+        solver_backend=call.solver_backend,
     )
     robust = _prepare_robust_inputs(
         RobustPrepareInput(
-            x_pheno=x_pheno,
-            y=y,
-            P_cov=P_cov,
-            offset=offset,
-            covariates=covariates,
-            weights=weights,
-            family=family,
+            x_pheno=call.x_pheno,
+            y=call.y,
+            P_cov=call.P_cov,
+            offset=call.offset,
+            covariates=call.covariates,
+            weights=call.weights,
+            family=call.family,
             options=opts,
         )
     )
-
-    invalid_result = _invalid_input_result_or_none(robust, family)
-    if invalid_result is not None:
-        return invalid_result
-
-    rho_blend = float(max(0.0, min(1.0, rho_blend)))
-    pql_dim_est = _pql_dimension(robust.y.shape[0], robust.covariates, pad_to_n)
-    max_pql_dim = int(getattr(opts, "max_pql_dim", 0) or 0)
-
-    backend_guard = _backend_guard_result_or_none(
+    return RobustSolveContext(
         robust=robust,
-        solver_backend=solver_backend,
+        options=opts,
+        solver_backend=backend,
         ridge_lambda=ridge_lambda,
-        rho_blend=rho_blend,
-        pql_dim_est=pql_dim_est,
-        max_pql_dim=max_pql_dim,
-    )
-    if backend_guard is not None:
-        return backend_guard
-    _validate_exact_pql_dimension(solver_backend, pql_dim_est, max_pql_dim)
-
-    P_blend, n_eff, blend_cache_key = _cached_blended_covariance(
-        robust.P_cov, rho_blend, robust.family_used
+        neff_threshold=call.neff_threshold,
+        rho_blend=float(max(0.0, min(1.0, call.rho_blend))),
+        pad_to_n=call.pad_to_n,
     )
 
+
+def _pql_or_ridge_result(
+    context: RobustSolveContext,
+    *,
+    P_blend: np.ndarray,
+    n_eff: float,
+    blend_cache_key: tuple,
+) -> dict:
     early_ridge = _early_ridge_result_or_none(
-        robust=robust,
-        ridge_lambda=ridge_lambda,
-        n_eff=n_eff,
-        neff_threshold=neff_threshold,
-        rho_blend=rho_blend,
+        EarlyRidgeRequest(
+            robust=context.robust,
+            ridge_lambda=context.ridge_lambda,
+            n_eff=n_eff,
+            neff_threshold=context.neff_threshold,
+            rho_blend=context.rho_blend,
+        )
     )
     if early_ridge is not None:
         return early_ridge
 
-    padded = _prepare_padded_pql_inputs(robust, P_blend, pad_to_n)
-    pql_dim = padded.pql_dim
+    padded = _prepare_padded_pql_inputs(context.robust, P_blend, context.pad_to_n)
     padded_guard = _padded_dimension_guard_result_or_none(
-        robust=robust,
-        ridge_lambda=ridge_lambda,
-        n_eff=n_eff,
-        rho_blend=rho_blend,
-        pql_dim=pql_dim,
-        max_pql_dim=int(getattr(opts, "max_pql_dim", 0) or 0),
+        PaddedDimensionGuardRequest(
+            robust=context.robust,
+            ridge_lambda=context.ridge_lambda,
+            n_eff=n_eff,
+            rho_blend=context.rho_blend,
+            pql_dim=padded.pql_dim,
+            max_pql_dim=int(getattr(context.options, "max_pql_dim", 0) or 0),
+        )
     )
     if padded_guard is not None:
         return padded_guard
 
     pql_result, failure_reason = _fit_pql_path(
-        robust=robust,
-        padded=padded,
-        blend_cache_key=blend_cache_key,
-        opts=opts,
-        n_eff=n_eff,
-        rho_blend=rho_blend,
+        PqlFitRequest(
+            robust=context.robust,
+            padded=padded,
+            blend_cache_key=blend_cache_key,
+            options=context.options,
+            n_eff=n_eff,
+            rho_blend=context.rho_blend,
+        )
     )
     if pql_result is not None:
         return pql_result
 
     return _ridge_path_result(
         RidgePathRequest(
-            robust=robust,
-            ridge_lambda=ridge_lambda,
+            robust=context.robust,
+            ridge_lambda=context.ridge_lambda,
             n_eff=n_eff,
             method="fallback_ridge",
             note=f"PQL failed or did not converge; {failure_reason}",
-            rho_blend=rho_blend,
+            rho_blend=context.rho_blend,
             solver_method="ridge",
             solver_condition="pql_failure",
         )
     )
 
 
-def run_null_permutations(
+def _solve_valid_robust_context(context: RobustSolveContext) -> dict:
+    pql_dim_est = _pql_dimension(
+        context.robust.y.shape[0], context.robust.covariates, context.pad_to_n
+    )
+    max_pql_dim = int(getattr(context.options, "max_pql_dim", 0) or 0)
+
+    backend_guard = _backend_guard_result_or_none(
+        BackendGuardRequest(
+            robust=context.robust,
+            solver_backend=context.solver_backend,
+            ridge_lambda=context.ridge_lambda,
+            rho_blend=context.rho_blend,
+            pql_dim_est=pql_dim_est,
+            max_pql_dim=max_pql_dim,
+        )
+    )
+    if backend_guard is not None:
+        return backend_guard
+    _validate_exact_pql_dimension(context.solver_backend, pql_dim_est, max_pql_dim)
+
+    P_blend, n_eff, blend_cache_key = _cached_blended_covariance(
+        context.robust.P_cov, context.rho_blend, context.robust.family_used
+    )
+    return _pql_or_ridge_result(
+        context,
+        P_blend=P_blend,
+        n_eff=n_eff,
+        blend_cache_key=blend_cache_key,
+    )
+
+
+def _require_array_arg(name: str, value):
+    if value is None:
+        raise TypeError(f"missing required argument: {name}")
+    return value
+
+
+def _reject_unknown_options(options: dict) -> None:
+    if options:
+        names = ", ".join(sorted(options))
+        raise TypeError(f"unexpected keyword argument(s): {names}")
+
+
+def _solve_call_from_options(
     x_pheno: np.ndarray,
-    y: np.ndarray,
-    P_cov: np.ndarray,
-    *,
-    family: Family = "bernoulli",
-    ridge_lambda: float = 0.10,
-    rho_blend: float = 0.0,
-    neff_threshold: float = 15.0,
-    n_perms: int = 1000,
-    chunk: int = 128,
-    seed: int = 0,
-    max_iter: int | None = None,
-) -> np.ndarray:
-    """Compute null permutation z-scores quickly."""
+    y: np.ndarray | None,
+    P_cov: np.ndarray | None,
+    options: dict,
+) -> RobustSolveCall:
+    opts = dict(options)
+    call = RobustSolveCall(
+        x_pheno=x_pheno,
+        y=_require_array_arg("y", y),
+        P_cov=_require_array_arg("P_cov", P_cov),
+        offset=opts.pop("offset", None),
+        covariates=opts.pop("covariates", None),
+        weights=opts.pop("weights", None),
+        family=opts.pop("family", "bernoulli"),
+        ridge_lambda=opts.pop("ridge_lambda", 0.25),
+        neff_threshold=opts.pop("neff_threshold", 15.0),
+        max_iter=opts.pop("max_iter", None),
+        options=opts.pop("options", None),
+        rho_blend=opts.pop("rho_blend", 0.0),
+        pad_to_n=opts.pop("pad_to_n", None),
+        solver_backend=opts.pop("solver_backend", "auto"),
+    )
+    _reject_unknown_options(opts)
+    return call
 
-    x = jnp.asarray(x_pheno, dtype=jnp.float64)
-    y_arr = jnp.asarray(y, dtype=jnp.float64)
 
-    rho = float(max(0.0, min(1.0, rho_blend)))
-    P_blend = (1.0 - rho) * np.asarray(P_cov, float) + rho * np.eye(P_cov.shape[0])
+def _solve_glmm_robust_call(call: RobustSolveCall) -> dict:
+    context = _build_solve_context(call)
+    invalid_result = _invalid_input_result_or_none(context.robust, call.family)
+    if invalid_result is not None:
+        return invalid_result
+    return _solve_valid_robust_context(context)
+
+
+def solve_glmm_robust(
+    x_pheno: np.ndarray | RobustSolveCall,
+    y: np.ndarray | None = None,
+    P_cov: np.ndarray | None = None,
+    **options,
+) -> dict:
+    """Tiered solver: try full phylogenetic PQL, fall back to ridge GLM."""
+
+    if isinstance(x_pheno, RobustSolveCall):
+        if y is not None or P_cov is not None or options:
+            raise TypeError("RobustSolveCall cannot be combined with other arguments")
+        return _solve_glmm_robust_call(x_pheno)
+    return _solve_glmm_robust_call(_solve_call_from_options(x_pheno, y, P_cov, options))
+
+
+def _null_permutation_call_from_options(
+    x_pheno: np.ndarray,
+    y: np.ndarray | None,
+    P_cov: np.ndarray | None,
+    options: dict,
+) -> NullPermutationCall:
+    opts = dict(options)
+    call = NullPermutationCall(
+        x_pheno=x_pheno,
+        y=_require_array_arg("y", y),
+        P_cov=_require_array_arg("P_cov", P_cov),
+        family=opts.pop("family", "bernoulli"),
+        ridge_lambda=opts.pop("ridge_lambda", 0.10),
+        rho_blend=opts.pop("rho_blend", 0.0),
+        neff_threshold=opts.pop("neff_threshold", 15.0),
+        n_perms=opts.pop("n_perms", 1000),
+        chunk=opts.pop("chunk", 128),
+        seed=opts.pop("seed", 0),
+        max_iter=opts.pop("max_iter", None),
+    )
+    _reject_unknown_options(opts)
+    return call
+
+
+def _run_null_permutation_call(call: NullPermutationCall) -> np.ndarray:
+    x = jnp.asarray(call.x_pheno, dtype=jnp.float64)
+    y_arr = jnp.asarray(call.y, dtype=jnp.float64)
+
+    rho = float(max(0.0, min(1.0, call.rho_blend)))
+    P_blend = (1.0 - rho) * np.asarray(call.P_cov, float) + rho * np.eye(
+        call.P_cov.shape[0]
+    )
     n_eff = calculate_neff_from_cov(P_blend)
-    force_ridge = (rho >= 0.85) or (np.isfinite(n_eff) and n_eff < neff_threshold)
+    force_ridge = (rho >= 0.85) or (np.isfinite(n_eff) and n_eff < call.neff_threshold)
 
-    rng = jr.PRNGKey(seed)
+    rng = jr.PRNGKey(call.seed)
     z_all: list[np.ndarray] = []
 
     if force_ridge:
-        remaining = n_perms
+        remaining = call.n_perms
         while remaining > 0:
-            batch = min(chunk, remaining)
+            batch = min(call.chunk, remaining)
             rng, sub = jr.split(rng)
             keys = jr.split(sub, batch)
             y_batch = jax.vmap(lambda k: jr.permutation(k, y_arr))(keys)
             beta_b, se_b = jax.vmap(
-                lambda yy: _ridge_logistic_beta_se(x, yy, ridge_lambda)
+                lambda yy: _ridge_logistic_beta_se(x, yy, call.ridge_lambda)
             )(y_batch)
             z_batch = (beta_b / jnp.sqrt(se_b * se_b)).astype(np.float64)
             z_all.append(np.asarray(z_batch))
             remaining -= batch
-        return np.concatenate(z_all, axis=0)[:n_perms]
+        return np.concatenate(z_all, axis=0)[: call.n_perms]
 
     z_scores = []
-    for _ in range(n_perms):
+    for _ in range(call.n_perms):
         rng, sub = jr.split(rng)
         y_perm = np.asarray(jr.permutation(sub, y_arr))
         res = solve_glmm_robust(
             np.asarray(x),
             np.asarray(y_perm),
-            P_cov,
-            family=family,
-            ridge_lambda=ridge_lambda,
-            neff_threshold=neff_threshold,
-            max_iter=max_iter,
-            rho_blend=rho_blend,
+            call.P_cov,
+            family=call.family,
+            ridge_lambda=call.ridge_lambda,
+            neff_threshold=call.neff_threshold,
+            max_iter=call.max_iter,
+            rho_blend=call.rho_blend,
         )
         z_scores.append(float(res.get("z_beta", float("nan"))))
     return np.asarray(z_scores, dtype=float)
+
+
+def run_null_permutations(
+    x_pheno: np.ndarray | NullPermutationCall,
+    y: np.ndarray | None = None,
+    P_cov: np.ndarray | None = None,
+    **options,
+) -> np.ndarray:
+    """Compute null permutation z-scores quickly."""
+
+    if isinstance(x_pheno, NullPermutationCall):
+        if y is not None or P_cov is not None or options:
+            raise TypeError(
+                "NullPermutationCall cannot be combined with other arguments"
+            )
+        return _run_null_permutation_call(x_pheno)
+    call = _null_permutation_call_from_options(x_pheno, y, P_cov, options)
+    return _run_null_permutation_call(call)
