@@ -21,6 +21,7 @@ from orthoglmm.pipeline_io import (
     load_prep_bundle,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
+from orthoglmm.solver_io import write_solver_outputs
 from orthoglmm.solver_utils import assemble_design_matrix
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
 
@@ -232,18 +233,7 @@ def _write_elastic_outputs(all_rows: list[dict], args: argparse.Namespace) -> li
     if args.save_branch_scalars and all_rows:
         _write_branch_scalars(all_rows, out_csv)
 
-    fmt = args.out_format
-    written = []
-    if fmt in ("csv", "both"):
-        df.to_csv(out_csv, index=False)
-        written.append(str(out_csv))
-    if fmt in ("parquet", "both"):
-        pq_path = (
-            out_csv if out_csv.suffix == ".parquet" else out_csv.with_suffix(".parquet")
-        )
-        df.to_parquet(pq_path, index=False)
-        written.append(str(pq_path))
-    return written
+    return write_solver_outputs(df, out_csv, args.out_format)
 
 
 def _write_elastic_meta(
