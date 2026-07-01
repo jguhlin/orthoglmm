@@ -6,8 +6,8 @@ from collections import Counter
 
 import numpy as np
 
-from orthoglmm.calibrate_state import _array_sha256, solver_execution_settings
-from orthoglmm.provenance import hash_jsonable
+from orthoglmm.calibrate_state import solver_execution_settings
+from orthoglmm.provenance import array_sha256, hash_jsonable
 
 
 def optional_array_sha256(value: object) -> str | None:
@@ -16,7 +16,7 @@ def optional_array_sha256(value: object) -> str | None:
     arr = np.asarray(value)
     if arr.size == 0:
         return "empty"
-    return _array_sha256(arr)
+    return array_sha256(arr)
 
 
 def solver_null_fit_metadata(
@@ -78,20 +78,20 @@ def solver_null_response_signature(
         "mode": str(task["mode"]),
         "family": str(task["family"]),
         "calibration_bin": str(task["bin_id"]),
-        "response_hash": _array_sha256(response),
-        "species_mask_hash": _array_sha256(
+        "response_hash": array_sha256(response),
+        "species_mask_hash": array_sha256(
             np.isfinite(response).astype(np.float64)
             * np.isfinite(null_pheno).astype(np.float64)
         ),
-        "trait_hash": _array_sha256(null_pheno),
-        "phylo_cov_hash": _array_sha256(np.asarray(prep["phylo_cov"], dtype=float)),
+        "trait_hash": array_sha256(null_pheno),
+        "phylo_cov_hash": array_sha256(np.asarray(prep["phylo_cov"], dtype=float)),
         "covariates_hash": optional_array_sha256(prep.get("covariates")),
         "pc_covariates_hash": optional_array_sha256(prep.get("pc_covariates")),
         "busco_hash": optional_array_sha256(prep.get("busco")),
         "weights_input_hash": hash_jsonable(
             {
-                "trait_hash": _array_sha256(null_pheno),
-                "phylo_cov_hash": _array_sha256(
+                "trait_hash": array_sha256(null_pheno),
+                "phylo_cov_hash": array_sha256(
                     np.asarray(prep["phylo_cov"], dtype=float)
                 ),
                 "bridge_scale": args.bridge_scale,

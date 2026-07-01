@@ -13,6 +13,8 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Iterable
 
+import numpy as np
+
 
 DEFAULT_ENV_KEYS = (
     "PYTHONPATH",
@@ -47,6 +49,15 @@ def hash_jsonable(payload: object) -> str:
         payload, sort_keys=True, separators=(",", ":"), default=str
     ).encode("utf-8")
     return hashlib.sha256(data).hexdigest()
+
+
+def array_sha256(values: object) -> str:
+    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
+    h = hashlib.sha256()
+    h.update(str(arr.shape).encode("utf-8"))
+    h.update(arr.dtype.str.encode("utf-8"))
+    h.update(arr.tobytes())
+    return h.hexdigest()
 
 
 def path_hashes(paths: Iterable[str | Path]) -> dict[str, str | None]:

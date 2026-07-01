@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from orthoglmm.calibrate_io import expand_paths, file_sha256
-from orthoglmm.provenance import hash_jsonable
+from orthoglmm.provenance import array_sha256, hash_jsonable
 
 
 def safe_numeric_series(df: pd.DataFrame, column: str) -> pd.Series:
@@ -61,24 +61,13 @@ def orthoglmm_version() -> str | None:
         return None
 
 
-def _array_sha256(values: np.ndarray) -> str:
-    import hashlib
-
-    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
-    h = hashlib.sha256()
-    h.update(str(arr.shape).encode("utf-8"))
-    h.update(arr.dtype.str.encode("utf-8"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
-
-
 def optional_numeric_array_hash(value: object) -> str:
     if value is None:
         return ""
     arr = np.asarray(value)
     if arr.size == 0:
         return "empty"
-    return _array_sha256(arr)
+    return array_sha256(arr)
 
 
 def path_hash_payload(paths: list[Path]) -> list[dict[str, str | None]]:

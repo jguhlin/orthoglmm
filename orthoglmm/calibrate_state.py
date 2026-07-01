@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 
 from orthoglmm.feature_matrix import is_presence_mode
-from orthoglmm.provenance import hash_jsonable
+from orthoglmm.provenance import array_sha256, hash_jsonable
 
 
 @dataclass(frozen=True)
@@ -32,13 +31,7 @@ class SolverApplyHashVariant:
     compatibility: bool = False
 
 
-def _array_sha256(values: np.ndarray) -> str:
-    arr = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
-    h = hashlib.sha256()
-    h.update(str(arr.shape).encode("utf-8"))
-    h.update(arr.dtype.str.encode("utf-8"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
+_array_sha256 = array_sha256
 
 
 def selected_predictor_fingerprint(

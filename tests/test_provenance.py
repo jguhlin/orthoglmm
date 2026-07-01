@@ -1,9 +1,13 @@
+import hashlib
 import json
 import subprocess
 from pathlib import Path
 
+import numpy as np
+
 from orthoglmm import provenance
 from orthoglmm.provenance import (
+    array_sha256,
     build_provenance,
     file_sha256,
     git_state,
@@ -35,6 +39,23 @@ def test_hash_jsonable_is_key_order_stable():
     right = {"a": {"x": 3}, "b": [2, 1]}
 
     assert hash_jsonable(left) == hash_jsonable(right)
+
+
+def test_array_sha256_matches_shape_dtype_and_bytes_formula():
+    arr = np.asfortranarray(np.array([[1, 2], [3, 4]], dtype=np.int16))
+    expected_arr = np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+    expected = hashlib.sha256()
+    expected.update(str(expected_arr.shape).encode("utf-8"))
+    expected.update(expected_arr.dtype.str.encode("utf-8"))
+    expected.update(expected_arr.tobytes())
+
+    assert array_sha256(arr) == expected.hexdigest()
+
+
+def test_array_sha256_includes_shape_not_only_flat_values():
+    assert array_sha256(np.array([[1.0, 2.0]])) != array_sha256(
+        np.array([1.0, 2.0])
+    )
 
 
 def test_tracked_environment_filters_requested_keys():
