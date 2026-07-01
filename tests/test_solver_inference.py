@@ -8,6 +8,7 @@ import pytest
 
 from orthoglmm.solver_firth import FirthRefitDecision, needs_firth_refit
 from orthoglmm.solver_inference import (
+    HessianVarianceRequest,
     beta_variance_from_hessian,
     fixed_effect_stats,
     wald_stats,
@@ -39,17 +40,23 @@ def test_fixed_effect_stats_uses_beta_variance_formula():
     assert np.isnan(bad_p)
 
 
+def _hessian_request(best, hessian, opts) -> HessianVarianceRequest:
+    return HessianVarianceRequest(
+        best=best,
+        hessian=hessian,
+        opts=opts,
+        n_fixed=2,
+        dynamic_args=(),
+    )
+
+
 def test_beta_variance_from_hessian_uses_direct_inverse_column():
     hessian = jnp.diag(jnp.array([2.0, 4.0, 8.0], dtype=jnp.float64))
     best = jnp.zeros(3, dtype=jnp.float64)
     opts = SolverOptions(hessian_jitter=0.0)
 
     var_beta, hessian_ok = beta_variance_from_hessian(
-        best=best,
-        hessian=hessian,
-        opts=opts,
-        n_fixed=2,
-        dynamic_args=(),
+        _hessian_request(best, hessian, opts)
     )
 
     assert hessian_ok is True
@@ -73,11 +80,7 @@ def test_beta_variance_from_hessian_uses_schur_fallback(monkeypatch):
     )
 
     var_beta, hessian_ok = beta_variance_from_hessian(
-        best=best,
-        hessian=hessian,
-        opts=opts,
-        n_fixed=2,
-        dynamic_args=(),
+        _hessian_request(best, hessian, opts)
     )
 
     h_ff = np.asarray(hessian[:2, :2])
@@ -106,11 +109,7 @@ def test_beta_variance_from_hessian_uses_finite_difference_fallback(monkeypatch)
     )
 
     var_beta, hessian_ok = beta_variance_from_hessian(
-        best=best,
-        hessian=hessian,
-        opts=opts,
-        n_fixed=2,
-        dynamic_args=(),
+        _hessian_request(best, hessian, opts)
     )
 
     assert hessian_ok is True

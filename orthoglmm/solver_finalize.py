@@ -25,6 +25,7 @@ from orthoglmm.solver_firth import (  # noqa: E402
     apply_firth_refit,
 )
 from orthoglmm.solver_inference import (  # noqa: E402
+    HessianVarianceRequest,
     beta_variance_from_hessian,
     fixed_effect_stats,
 )
@@ -81,11 +82,13 @@ def finalize_solver_result(
     converged = bool(success or (max_grad < opts.grad_tol))
 
     var_beta, hessian_ok = beta_variance_from_hessian(
-        best=best,
-        hessian=hessian,
-        opts=opts,
-        n_fixed=2 + prepared.n_covariates,
-        dynamic_args=pql_fit.dynamic_args,
+        HessianVarianceRequest(
+            best=best,
+            hessian=hessian,
+            opts=opts,
+            n_fixed=2 + prepared.n_covariates,
+            dynamic_args=pql_fit.dynamic_args,
+        )
     )
 
     alpha_hat, beta_hat, se_beta, z_beta, wald_p = fixed_effect_stats(best_np, var_beta)

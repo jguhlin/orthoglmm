@@ -91,7 +91,7 @@ def test_finalize_solver_result_forwards_prepared_state_to_firth(monkeypatch):
     )
     monkeypatch.setattr(
         "orthoglmm.solver_finalize.beta_variance_from_hessian",
-        lambda **_kwargs: (0.25, True),
+        lambda _request: (0.25, True),
     )
     prepared = _prepared_inputs()
     initial = InitialFitState(

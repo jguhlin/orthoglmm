@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 import jax
@@ -15,22 +17,29 @@ from orthoglmm.solver_pql import _pql_loss_dynamic  # noqa: E402
 from orthoglmm.solver_utils import NUMERICAL_LINEAR_ALGEBRA_ERRORS  # noqa: E402
 from orthoglmm.statistics import two_sided_p_from_z  # noqa: E402
 
-def beta_variance_from_hessian(
-    *,
-    best,
-    hessian,
-    opts,
-    n_fixed: int,
-    dynamic_args,
-) -> tuple[float, bool]:
+
+@dataclass(frozen=True)
+class HessianVarianceRequest:
+    best: jax.Array
+    hessian: jax.Array
+    opts: object
+    n_fixed: int
+    dynamic_args: tuple
+
+
+def beta_variance_from_hessian(request: HessianVarianceRequest) -> tuple[float, bool]:
     """Estimate focal-beta variance from Hessian with Schur/finite-diff fallback."""
 
-    h_reg = hessian + opts.hessian_jitter * jnp.eye(hessian.shape[0])
+    h_reg = request.hessian + request.opts.hessian_jitter * jnp.eye(
+        request.hessian.shape[0]
+    )
     hessian_ok = True
     for estimator in (
         lambda: _direct_beta_variance(h_reg),
-        lambda: _schur_beta_variance(h_reg, n_fixed, opts.hessian_jitter),
-        lambda: _finite_diff_beta_variance(best, dynamic_args),
+        lambda: _schur_beta_variance(
+            h_reg, request.n_fixed, request.opts.hessian_jitter
+        ),
+        lambda: _finite_diff_beta_variance(request.best, request.dynamic_args),
     ):
         var_beta, estimator_ok = _try_beta_variance_estimator(estimator)
         if not estimator_ok:
