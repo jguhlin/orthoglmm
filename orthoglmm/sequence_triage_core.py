@@ -102,6 +102,16 @@ class _CountMatrixOrthologyFailureRequest:
     relaxed_max_multicopy_fraction: float = 0.0
 
 
+@dataclass(frozen=True)
+class _CountContextRequest:
+    count_matrix: str | Path | None
+    count_matrix_cache: str | Path | None
+    count_matrix_sep: str | None
+    matrix_read_batch_size: int
+    species_list: Sequence[str]
+    tree_paths: Sequence[Path]
+
+
 def _stem_scan_config(
     *,
     min_clade_size: int,
@@ -1319,14 +1329,13 @@ def _stem_scan_summary(
 ) -> tuple[dict, list[dict]]:
     summary = _empty_stem_summary()
     summary["stem_null_perms"] = int(config.null_perms)
-    if not orthology_pass:
-        diagnostics.append("stem_rer_skipped_orthology_filter_failed")
-        return summary, []
-    if not length_sd_pass:
-        diagnostics.append("stem_rer_skipped_alignment_filter_failed")
-        return summary, []
-    if species_tree is None:
-        diagnostics.append("stem_rer_skipped_missing_species_tree")
+    skip_reason = _stem_scan_skip_reason(
+        orthology_pass=orthology_pass,
+        length_sd_pass=length_sd_pass,
+        species_tree=species_tree,
+    )
+    if skip_reason is not None:
+        diagnostics.append(skip_reason)
         return summary, []
 
     rows, ratios, masks = _stem_candidate_rows(
@@ -1396,6 +1405,21 @@ def _set_best_stem_summary(summary: dict, best: dict) -> None:
             "stem_best_species": str(best["stem_species"]),
         }
     )
+
+
+def _stem_scan_skip_reason(
+    *,
+    orthology_pass: bool,
+    length_sd_pass: bool,
+    species_tree: dendropy.Tree | None,
+) -> str | None:
+    if not orthology_pass:
+        return "stem_rer_skipped_orthology_filter_failed"
+    if not length_sd_pass:
+        return "stem_rer_skipped_alignment_filter_failed"
+    if species_tree is None:
+        return "stem_rer_skipped_missing_species_tree"
+    return None
 
 
 def _stem_carrier_phenotype(
@@ -1915,12 +1939,14 @@ def run_sequence_triage(
         seed=stem_seed,
     )
     count_store, raw_counts_by_og = _count_context(
-        count_matrix=count_matrix,
-        count_matrix_cache=count_matrix_cache,
-        count_matrix_sep=count_matrix_sep,
-        matrix_read_batch_size=matrix_read_batch_size,
-        species_list=species_list,
-        tree_paths=tree_paths,
+        _CountContextRequest(
+            count_matrix=count_matrix,
+            count_matrix_cache=count_matrix_cache,
+            count_matrix_sep=count_matrix_sep,
+            matrix_read_batch_size=matrix_read_batch_size,
+            species_list=species_list,
+            tree_paths=tree_paths,
+        )
     )
     rows, stem_clade_rows = _collect_sequence_triage_rows(
         _SequenceTriageRunContext(
@@ -2057,27 +2083,21 @@ def _species_tree_context(
 
 
 def _count_context(
-    *,
-    count_matrix: str | Path | None,
-    count_matrix_cache: str | Path | None,
-    count_matrix_sep: str | None,
-    matrix_read_batch_size: int,
-    species_list: Sequence[str],
-    tree_paths: Sequence[Path],
+    request: _CountContextRequest,
 ) -> tuple[MatrixStore | None, dict[str, np.ndarray] | None]:
-    if count_matrix is None and count_matrix_cache is None:
+    if request.count_matrix is None and request.count_matrix_cache is None:
         return None, None
     count_store = MatrixStore(
-        matrix_path=count_matrix,
-        cache_path=count_matrix_cache,
-        species_list=species_list,
-        sep=count_matrix_sep,
-        chunksize=matrix_read_batch_size,
+        matrix_path=request.count_matrix,
+        cache_path=request.count_matrix_cache,
+        species_list=request.species_list,
+        sep=request.count_matrix_sep,
+        chunksize=request.matrix_read_batch_size,
         default_feature_type="orthogroup",
     )
-    if count_matrix_cache is not None:
+    if request.count_matrix_cache is not None:
         return count_store, None
-    og_ids = [_orthogroup_id_from_tree_path(path) for path in tree_paths]
+    og_ids = [_orthogroup_id_from_tree_path(path) for path in request.tree_paths]
     raw_counts_by_og = {
         row_id: row.counts for row_id, row in count_store.get_rows(og_ids).items()
     }
