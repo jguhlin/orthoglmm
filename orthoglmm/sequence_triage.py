@@ -246,13 +246,36 @@ def _best_label_by_length(
     sequence_lengths: dict[str, int],
     species_list: Sequence[str],
 ) -> str:
-    return sorted(
+    return _best_item_by_length(
         labels,
-        key=lambda item: (
-            -(sequence_length_for_label(item, sequence_lengths, species_list) or -1),
-            item,
+        sequence_lengths,
+        species_list,
+        label_fn=lambda item: item,
+    )
+
+
+def _best_item_by_length(
+    items: Sequence,
+    sequence_lengths: dict[str, int],
+    species_list: Sequence[str],
+    *,
+    label_fn,
+):
+    return sorted(
+        items,
+        key=lambda item: _length_sort_key(
+            label_fn(item), sequence_lengths, species_list
         ),
     )[0]
+
+
+def _length_sort_key(
+    label: str,
+    sequence_lengths: dict[str, int],
+    species_list: Sequence[str],
+) -> tuple[int, str]:
+    length = sequence_length_for_label(label, sequence_lengths, species_list)
+    return (-(length or -1), label)
 
 
 def _representative_length_distance(length: int, reference_length: float) -> float:
@@ -332,18 +355,12 @@ def _best_leaf_by_length(
     sequence_lengths: dict[str, int],
     species_list: Sequence[str],
 ) -> object:
-    return sorted(
+    return _best_item_by_length(
         leaves,
-        key=lambda item: (
-            -(
-                sequence_length_for_label(
-                    _leaf_label(item), sequence_lengths, species_list
-                )
-                or -1
-            ),
-            _leaf_label(item),
-        ),
-    )[0]
+        sequence_lengths,
+        species_list,
+        label_fn=_leaf_label,
+    )
 
 
 def _representative_single_gene_leaf_map(
@@ -360,15 +377,7 @@ def _representative_single_gene_leaf_map(
 
 
 def _terminal_branch_lengths(leaf_map: dict[str, object]) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for sp, leaf in leaf_map.items():
-        length = getattr(getattr(leaf, "edge", None), "length", None)
-        out[sp] = (
-            float(length)
-            if length is not None and np.isfinite(length)
-            else float("nan")
-        )
-    return out
+    return {sp: _finite_edge_length(leaf) for sp, leaf in leaf_map.items()}
 
 
 def species_terminal_branch_lengths(
@@ -379,12 +388,7 @@ def species_terminal_branch_lengths(
     for leaf in species_tree.leaf_node_iter():
         label = normalize_species_label(_leaf_label(leaf))
         if label in species_set:
-            length = getattr(getattr(leaf, "edge", None), "length", None)
-            out[label] = (
-                float(length)
-                if length is not None and np.isfinite(length)
-                else float("nan")
-            )
+            out[label] = _finite_edge_length(leaf)
     return out
 
 
@@ -392,17 +396,32 @@ def _root_to_tip_length(node: object) -> float:
     total = 0.0
     current = node
     while current is not None:
-        length = getattr(getattr(current, "edge", None), "length", None)
+        length = _edge_length_value(current)
         if length is not None:
-            try:
-                length_float = float(length)
-            except (TypeError, ValueError):
-                return float("nan")
+            length_float = _finite_float_or_nan(length)
             if not np.isfinite(length_float):
                 return float("nan")
             total += length_float
         current = getattr(current, "parent_node", None)
     return float(total)
+
+
+def _edge_length_value(node: object) -> object | None:
+    return getattr(getattr(node, "edge", None), "length", None)
+
+
+def _finite_edge_length(node: object) -> float:
+    return _finite_float_or_nan(_edge_length_value(node))
+
+
+def _finite_float_or_nan(value: object) -> float:
+    if value is None:
+        return float("nan")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    return out if np.isfinite(out) else float("nan")
 
 
 def species_root_to_tip_lengths(
@@ -443,14 +462,7 @@ def _species_mrca_stem_length(
         node = species_tree.mrca(taxa=taxa)
     except Exception:
         return float("nan")
-    length = getattr(getattr(node, "edge", None), "length", None)
-    if length is None:
-        return float("nan")
-    try:
-        out = float(length)
-    except (TypeError, ValueError):
-        return float("nan")
-    return out if np.isfinite(out) else float("nan")
+    return _finite_edge_length(node)
 
 
 def _raw_copy_metadata(
@@ -694,15 +706,15 @@ def _branch_rer_test(
     negative_diag: str,
     gene_length_mode: str,
 ) -> tuple[float, float, int, int, float, float]:
-    if not orthology_pass:
-        diagnostics.append(f"{assay_name}_skipped_orthology_filter_failed")
-        return float("nan"), float("nan"), 0, 0, float("nan"), float("nan")
-    if not length_sd_pass:
-        diagnostics.append(f"{assay_name}_skipped_alignment_filter_failed")
-        return float("nan"), float("nan"), 0, 0, float("nan"), float("nan")
-    if species_lengths is None:
-        diagnostics.append(f"{assay_name}_skipped_missing_species_tree")
-        return float("nan"), float("nan"), 0, 0, float("nan"), float("nan")
+    skip_reason = _branch_rer_skip_reason(
+        orthology_pass=orthology_pass,
+        length_sd_pass=length_sd_pass,
+        species_lengths=species_lengths,
+        assay_name=assay_name,
+    )
+    if skip_reason is not None:
+        diagnostics.append(skip_reason)
+        return _empty_branch_rer_result()
 
     leaf_map = _representative_gene_leaf_map(
         gene_tree,
@@ -712,44 +724,115 @@ def _branch_rer_test(
     )
     if leaf_map is None:
         diagnostics.append(f"{assay_name}_skipped_multicopy_or_no_present_species")
-        return float("nan"), float("nan"), 0, 0, float("nan"), float("nan")
+        return _empty_branch_rer_result()
 
+    gene_lengths = _gene_lengths_for_mode(leaf_map, gene_length_mode)
+    rer, y_arr, n_invalid_branch_lengths = _branch_rer_samples(
+        gene_lengths=gene_lengths,
+        species_lengths=species_lengths or {},
+        species_list=species_list,
+        phenotype=phenotype,
+        rer_epsilon=rer_epsilon,
+    )
+    if n_invalid_branch_lengths:
+        diagnostics.append(f"{negative_diag}:{n_invalid_branch_lengths}")
+
+    result = mannwhitneyu_greater(rer[y_arr == 1.0], rer[y_arr == 0.0])
+    if not np.isfinite(float(result["p"])):
+        diagnostics.append(f"{assay_name}_skipped_missing_trait_classes")
+    return _branch_rer_result_tuple(result)
+
+
+def _empty_branch_rer_result() -> tuple[float, float, int, int, float, float]:
+    return float("nan"), float("nan"), 0, 0, float("nan"), float("nan")
+
+
+def _branch_rer_skip_reason(
+    *,
+    orthology_pass: bool,
+    length_sd_pass: bool,
+    species_lengths: dict[str, float] | None,
+    assay_name: str,
+) -> str | None:
+    if not orthology_pass:
+        return f"{assay_name}_skipped_orthology_filter_failed"
+    if not length_sd_pass:
+        return f"{assay_name}_skipped_alignment_filter_failed"
+    if species_lengths is None:
+        return f"{assay_name}_skipped_missing_species_tree"
+    return None
+
+
+def _gene_lengths_for_mode(
+    leaf_map: dict[str, object], gene_length_mode: str
+) -> dict[str, float]:
     if gene_length_mode == "terminal":
-        gene_lengths = _terminal_branch_lengths(leaf_map)
-    elif gene_length_mode == "root_to_tip":
-        gene_lengths = {sp: _root_to_tip_length(leaf) for sp, leaf in leaf_map.items()}
-    else:
-        raise ValueError(f"Unsupported gene_length_mode: {gene_length_mode}")
+        return _terminal_branch_lengths(leaf_map)
+    if gene_length_mode == "root_to_tip":
+        return {sp: _root_to_tip_length(leaf) for sp, leaf in leaf_map.items()}
+    raise ValueError(f"Unsupported gene_length_mode: {gene_length_mode}")
 
+
+def _branch_rer_samples(
+    *,
+    gene_lengths: dict[str, float],
+    species_lengths: dict[str, float],
+    species_list: Sequence[str],
+    phenotype: np.ndarray,
+    rer_epsilon: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
     species_to_idx = {sp: i for i, sp in enumerate(species_list)}
     rer_values: list[float] = []
     trait_values: list[float] = []
     n_invalid_branch_lengths = 0
     for sp, gene_length in gene_lengths.items():
-        species_length = species_lengths.get(sp, float("nan"))
-        if not (np.isfinite(gene_length) and np.isfinite(species_length)):
-            continue
-        if gene_length < 0.0 or species_length < 0.0:
+        sample, invalid_branch = _branch_rer_sample(
+            sp=sp,
+            gene_length=gene_length,
+            species_lengths=species_lengths,
+            species_to_idx=species_to_idx,
+            phenotype=phenotype,
+            rer_epsilon=rer_epsilon,
+        )
+        if invalid_branch:
             n_invalid_branch_lengths += 1
-            continue
-        idx = species_to_idx.get(sp)
-        if idx is None:
-            continue
-        y = float(phenotype[idx])
-        if not np.isfinite(y):
-            continue
-        rer_values.append(float(gene_length / (species_length + float(rer_epsilon))))
-        trait_values.append(y)
-    if n_invalid_branch_lengths:
-        diagnostics.append(f"{negative_diag}:{n_invalid_branch_lengths}")
+        elif sample is not None:
+            rer_value, trait_value = sample
+            rer_values.append(rer_value)
+            trait_values.append(trait_value)
+    return (
+        np.array(rer_values, dtype=float),
+        np.array(trait_values, dtype=float),
+        n_invalid_branch_lengths,
+    )
 
-    rer = np.array(rer_values, dtype=float)
-    y_arr = np.array(trait_values, dtype=float)
-    pos = rer[y_arr == 1.0]
-    neg = rer[y_arr == 0.0]
-    result = mannwhitneyu_greater(pos, neg)
-    if not np.isfinite(float(result["p"])):
-        diagnostics.append(f"{assay_name}_skipped_missing_trait_classes")
+
+def _branch_rer_sample(
+    *,
+    sp: str,
+    gene_length: float,
+    species_lengths: dict[str, float],
+    species_to_idx: dict[str, int],
+    phenotype: np.ndarray,
+    rer_epsilon: float,
+) -> tuple[tuple[float, float] | None, bool]:
+    species_length = species_lengths.get(sp, float("nan"))
+    if not (np.isfinite(gene_length) and np.isfinite(species_length)):
+        return None, False
+    if gene_length < 0.0 or species_length < 0.0:
+        return None, True
+    idx = species_to_idx.get(sp)
+    if idx is None:
+        return None, False
+    y = float(phenotype[idx])
+    if not np.isfinite(y):
+        return None, False
+    return (float(gene_length / (species_length + float(rer_epsilon))), y), False
+
+
+def _branch_rer_result_tuple(
+    result: dict[str, float | int],
+) -> tuple[float, float, int, int, float, float]:
     return (
         float(result["u"]),
         float(result["p"]),
@@ -853,63 +936,37 @@ def _stem_candidate_rows(
         if node.is_leaf():
             continue
         node_id += 1
-        desc = sorted(
-            {
-                selected_label_to_species[_leaf_label(leaf)]
-                for leaf in node.leaf_iter()
-                if _leaf_label(leaf) in selected_label_to_species
-            }
-        )
+        desc = _selected_descendant_species(node, selected_label_to_species)
         n_in = len(desc)
         n_out = len(carrier_species) - n_in
         if n_in < int(stem_min_clade_size) or n_out < int(stem_min_out_size):
             continue
-        gene_edge = getattr(getattr(node, "edge", None), "length", None)
-        try:
-            gene_edge_float = (
-                float(gene_edge) if gene_edge is not None else float("nan")
-            )
-        except (TypeError, ValueError):
-            gene_edge_float = float("nan")
+        gene_edge_float = _finite_edge_length(node)
         species_edge = _species_mrca_stem_length(species_tree, taxon_by_species, desc)
         if not (np.isfinite(gene_edge_float) and np.isfinite(species_edge)):
             continue
         if gene_edge_float < 0.0 or species_edge < 0.0:
             continue
-        mask = np.zeros(len(carrier_species), dtype=bool)
-        for sp in desc:
-            mask[species_to_idx[sp]] = True
-        y_in = np.array([phenotype_by_species[sp] for sp in desc], dtype=float)
-        y_out = np.array(
-            [phenotype_by_species[sp] for sp in carrier_species if sp not in set(desc)],
-            dtype=float,
-        )
-        p_in = int(np.sum(y_in == 1.0))
-        p_out = int(np.sum(y_out == 1.0))
-        positive_fraction = float(p_in / n_in) if n_in else float("nan")
-        out_fraction = float(p_out / n_out) if n_out else float("nan")
-        enriched = bool(
-            p_in >= int(stem_min_positive_count)
-            and np.isfinite(positive_fraction)
-            and positive_fraction >= float(stem_min_positive_fraction)
-            and positive_fraction > out_fraction
+        mask = _species_mask(desc, len(carrier_species), species_to_idx)
+        p_in, p_out, positive_fraction, out_fraction = _stem_trait_fractions(
+            desc, carrier_species, phenotype_by_species
         )
         ratio = float(gene_edge_float / (species_edge + float(rer_epsilon)))
         rows.append(
-            {
-                "stem_node_id": node_id,
-                "stem_n_in": n_in,
-                "stem_n_out": n_out,
-                "stem_p_in": p_in,
-                "stem_p_out": p_out,
-                "stem_positive_fraction": positive_fraction,
-                "stem_out_positive_fraction": out_fraction,
-                "stem_enriched": enriched,
-                "stem_gene_edge": gene_edge_float,
-                "stem_species_edge": species_edge,
-                "stem_ratio": ratio,
-                "stem_species": ";".join(desc),
-            }
+            _stem_candidate_record(
+                node_id=node_id,
+                desc=desc,
+                n_out=n_out,
+                p_in=p_in,
+                p_out=p_out,
+                positive_fraction=positive_fraction,
+                out_fraction=out_fraction,
+                stem_min_positive_count=stem_min_positive_count,
+                stem_min_positive_fraction=stem_min_positive_fraction,
+                gene_edge_float=gene_edge_float,
+                species_edge=species_edge,
+                ratio=ratio,
+            )
         )
         masks.append(mask)
         ratios.append(ratio)
@@ -921,6 +978,84 @@ def _stem_candidate_rows(
             np.zeros((len(carrier_species), 0), dtype=bool),
         )
     return rows, np.array(ratios, dtype=float), np.column_stack(masks)
+
+
+def _selected_descendant_species(
+    node: object, selected_label_to_species: dict[str, str]
+) -> list[str]:
+    return sorted(
+        {
+            selected_label_to_species[label]
+            for leaf in node.leaf_iter()
+            if (label := _leaf_label(leaf)) in selected_label_to_species
+        }
+    )
+
+
+def _species_mask(
+    species: Sequence[str], n_species: int, species_to_idx: dict[str, int]
+) -> np.ndarray:
+    mask = np.zeros(n_species, dtype=bool)
+    for sp in species:
+        mask[species_to_idx[sp]] = True
+    return mask
+
+
+def _stem_trait_fractions(
+    desc: Sequence[str],
+    carrier_species: Sequence[str],
+    phenotype_by_species: dict[str, float],
+) -> tuple[int, int, float, float]:
+    desc_set = set(desc)
+    y_in = np.array([phenotype_by_species[sp] for sp in desc], dtype=float)
+    y_out = np.array(
+        [phenotype_by_species[sp] for sp in carrier_species if sp not in desc_set],
+        dtype=float,
+    )
+    p_in = int(np.sum(y_in == 1.0))
+    p_out = int(np.sum(y_out == 1.0))
+    n_in = len(desc)
+    n_out = len(carrier_species) - n_in
+    positive_fraction = float(p_in / n_in) if n_in else float("nan")
+    out_fraction = float(p_out / n_out) if n_out else float("nan")
+    return p_in, p_out, positive_fraction, out_fraction
+
+
+def _stem_candidate_record(
+    *,
+    node_id: int,
+    desc: Sequence[str],
+    n_out: int,
+    p_in: int,
+    p_out: int,
+    positive_fraction: float,
+    out_fraction: float,
+    stem_min_positive_count: int,
+    stem_min_positive_fraction: float,
+    gene_edge_float: float,
+    species_edge: float,
+    ratio: float,
+) -> dict:
+    enriched = bool(
+        p_in >= int(stem_min_positive_count)
+        and np.isfinite(positive_fraction)
+        and positive_fraction >= float(stem_min_positive_fraction)
+        and positive_fraction > out_fraction
+    )
+    return {
+        "stem_node_id": node_id,
+        "stem_n_in": len(desc),
+        "stem_n_out": n_out,
+        "stem_p_in": p_in,
+        "stem_p_out": p_out,
+        "stem_positive_fraction": positive_fraction,
+        "stem_out_positive_fraction": out_fraction,
+        "stem_enriched": enriched,
+        "stem_gene_edge": gene_edge_float,
+        "stem_species_edge": species_edge,
+        "stem_ratio": ratio,
+        "stem_species": ";".join(desc),
+    }
 
 
 def _stem_scan_summary(
@@ -1420,49 +1555,25 @@ def run_sequence_triage(
         load_species_tree(species_tree) if species_tree is not None else None
     )
     species_list = list(prep["species_list"])
-    species_terminal_lengths = None
-    species_path_lengths = None
-    if species_tree_obj is not None:
-        species_terminal_lengths = species_terminal_branch_lengths(
-            species_tree_obj, species_list
-        )
-        species_path_lengths = species_root_to_tip_lengths(
-            species_tree_obj, species_list
-        )
+    species_terminal_lengths, species_path_lengths = _species_length_context(
+        species_tree_obj, species_list
+    )
     tree_paths = iter_gene_tree_paths(
         glob_expr=gene_tree_glob, list_file=gene_tree_list
     )
-    raw_counts_by_og: dict[str, np.ndarray] | None = None
-    count_store = None
-    if count_matrix is not None or count_matrix_cache is not None:
-        count_store = MatrixStore(
-            matrix_path=count_matrix,
-            cache_path=count_matrix_cache,
-            species_list=species_list,
-            sep=count_matrix_sep,
-            chunksize=matrix_read_batch_size,
-            default_feature_type="orthogroup",
-        )
-        if count_matrix_cache is None:
-            og_ids = [
-                Path(path).name.replace("_tree.txt", "").replace(".tree", "")
-                for path in tree_paths
-            ]
-            raw_counts_by_og = {
-                row_id: row.counts
-                for row_id, row in count_store.get_rows(og_ids).items()
-            }
+    count_store, raw_counts_by_og = _count_context(
+        count_matrix=count_matrix,
+        count_matrix_cache=count_matrix_cache,
+        count_matrix_sep=count_matrix_sep,
+        matrix_read_batch_size=matrix_read_batch_size,
+        species_list=species_list,
+        tree_paths=tree_paths,
+    )
     rows = []
     stem_clade_rows: list[dict] = []
     for path in tree_paths:
         og_id = Path(path).name.replace("_tree.txt", "").replace(".tree", "")
-        if count_store is not None and raw_counts_by_og is None:
-            count_row = count_store.get_row(og_id)
-            raw_count_vec = None if count_row is None else count_row.counts
-        elif raw_counts_by_og is not None:
-            raw_count_vec = raw_counts_by_og.get(og_id)
-        else:
-            raw_count_vec = None
+        raw_count_vec = _raw_count_vector(count_store, raw_counts_by_og, og_id)
         if raw_count_vec is not None and not disable_count_copy_prefilter:
             prefilter_row = _count_matrix_orthology_failure_row(
                 og_id,
@@ -1514,26 +1625,99 @@ def run_sequence_triage(
 
     outputs = {"audit": out}
     if targets_csv is not None:
-        if "orthology_filter_pass" in audit_df.columns:
-            targets = audit_df[audit_df["orthology_filter_pass"].astype(bool)].copy()
-        else:
-            targets = audit_df.copy()
-        if not targets.empty:
-            sort_col = (
-                "best_sequence_signal_fdr"
-                if "best_sequence_signal_fdr" in targets.columns
-                else "rer_fdr"
-            )
-            targets = targets.sort_values(
-                [sort_col, "orthogroup_id"], na_position="last"
-            ).reset_index(drop=True)
-        target_out = Path(targets_csv)
-        target_out.parent.mkdir(parents=True, exist_ok=True)
-        targets.to_csv(target_out, index=False)
-        outputs["targets"] = target_out
+        outputs["targets"] = _write_targets_csv(audit_df, targets_csv)
     if stem_clades_csv is not None:
-        stem_out = Path(stem_clades_csv)
-        stem_out.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(stem_clade_rows).to_csv(stem_out, index=False)
-        outputs["stem_clades"] = stem_out
+        outputs["stem_clades"] = _write_stem_clades_csv(
+            stem_clade_rows, stem_clades_csv
+        )
     return outputs
+
+
+def _species_length_context(
+    species_tree_obj: dendropy.Tree | None, species_list: Sequence[str]
+) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+    if species_tree_obj is None:
+        return None, None
+    return (
+        species_terminal_branch_lengths(species_tree_obj, species_list),
+        species_root_to_tip_lengths(species_tree_obj, species_list),
+    )
+
+
+def _count_context(
+    *,
+    count_matrix: str | Path | None,
+    count_matrix_cache: str | Path | None,
+    count_matrix_sep: str | None,
+    matrix_read_batch_size: int,
+    species_list: Sequence[str],
+    tree_paths: Sequence[Path],
+) -> tuple[MatrixStore | None, dict[str, np.ndarray] | None]:
+    if count_matrix is None and count_matrix_cache is None:
+        return None, None
+    count_store = MatrixStore(
+        matrix_path=count_matrix,
+        cache_path=count_matrix_cache,
+        species_list=species_list,
+        sep=count_matrix_sep,
+        chunksize=matrix_read_batch_size,
+        default_feature_type="orthogroup",
+    )
+    if count_matrix_cache is not None:
+        return count_store, None
+    og_ids = [_orthogroup_id_from_tree_path(path) for path in tree_paths]
+    raw_counts_by_og = {
+        row_id: row.counts for row_id, row in count_store.get_rows(og_ids).items()
+    }
+    return count_store, raw_counts_by_og
+
+
+def _orthogroup_id_from_tree_path(path: str | Path) -> str:
+    return Path(path).name.replace("_tree.txt", "").replace(".tree", "")
+
+
+def _raw_count_vector(
+    count_store: MatrixStore | None,
+    raw_counts_by_og: dict[str, np.ndarray] | None,
+    og_id: str,
+) -> np.ndarray | None:
+    if raw_counts_by_og is not None:
+        return raw_counts_by_og.get(og_id)
+    if count_store is None:
+        return None
+    count_row = count_store.get_row(og_id)
+    return None if count_row is None else count_row.counts
+
+
+def _write_targets_csv(audit_df: pd.DataFrame, targets_csv: str | Path) -> Path:
+    if "orthology_filter_pass" in audit_df.columns:
+        targets = audit_df[audit_df["orthology_filter_pass"].astype(bool)].copy()
+    else:
+        targets = audit_df.copy()
+    targets = _sort_sequence_targets(targets)
+    target_out = Path(targets_csv)
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    targets.to_csv(target_out, index=False)
+    return target_out
+
+
+def _sort_sequence_targets(targets: pd.DataFrame) -> pd.DataFrame:
+    if targets.empty:
+        return targets
+    sort_col = (
+        "best_sequence_signal_fdr"
+        if "best_sequence_signal_fdr" in targets.columns
+        else "rer_fdr"
+    )
+    return targets.sort_values(
+        [sort_col, "orthogroup_id"], na_position="last"
+    ).reset_index(drop=True)
+
+
+def _write_stem_clades_csv(
+    stem_clade_rows: Sequence[dict], stem_clades_csv: str | Path
+) -> Path:
+    stem_out = Path(stem_clades_csv)
+    stem_out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(stem_clade_rows).to_csv(stem_out, index=False)
+    return stem_out
