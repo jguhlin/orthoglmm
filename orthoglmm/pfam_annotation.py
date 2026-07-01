@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import glob
 import hashlib
+from importlib.metadata import PackageNotFoundError
 import json
 import math
 from pathlib import Path
@@ -202,12 +203,13 @@ def build_orthofinder_feature_gene_map(
         if not og_df.empty:
             og_col = og_df.columns[0]
             species_cols = [c for c in og_df.columns if c != og_col]
-            for _, row in og_df.iterrows():
-                og_id = str(row[og_col]).strip()
-                if not og_id:
-                    continue
-                for col in species_cols:
-                    feature_genes[og_id].update(_split_genes(row[col]))
+            _add_table_feature_genes(
+                feature_genes,
+                og_df,
+                id_col=og_col,
+                species_cols=species_cols,
+                feature_prefix=None,
+            )
 
     for path in hog_table_paths(root, levels="all"):
         with path.open("r", encoding="utf-8", newline="") as fh:
@@ -218,15 +220,35 @@ def build_orthofinder_feature_gene_map(
         ignored = {id_col, "OG"}
         species_cols = [c for c in table.columns if c not in ignored]
         level = path.stem
-        for _, row in table.iterrows():
-            hog_id = str(row[id_col]).strip()
-            if not hog_id:
-                continue
-            feature_id = f"HOG:{level}:{hog_id}"
-            for col in species_cols:
-                feature_genes[feature_id].update(_split_genes(row[col]))
+        _add_table_feature_genes(
+            feature_genes,
+            table,
+            id_col=id_col,
+            species_cols=species_cols,
+            feature_prefix=f"HOG:{level}:",
+        )
 
     return {key: set(sorted(vals)) for key, vals in sorted(feature_genes.items())}
+
+
+def _add_table_feature_genes(
+    feature_genes: dict[str, set[str]],
+    table: pd.DataFrame,
+    *,
+    id_col: str,
+    species_cols: list[str],
+    feature_prefix: str | None,
+) -> None:
+    value_cols = [id_col, *species_cols]
+    for values in table[value_cols].itertuples(index=False, name=None):
+        raw_feature_id, *gene_cells = values
+        feature_id = str(raw_feature_id).strip()
+        if not feature_id:
+            continue
+        if feature_prefix:
+            feature_id = f"{feature_prefix}{feature_id}"
+        for cell in gene_cells:
+            feature_genes[feature_id].update(_split_genes(cell))
 
 
 def _entropy(counts: Counter[str]) -> float:
@@ -251,76 +273,104 @@ def summarize_pfam_for_features(
 
     rows: list[dict[str, object]] = []
     for feature_id, genes in sorted(feature_genes.items()):
-        genes_sorted = sorted(genes)
-        genes_with_hits = [gene for gene in genes_sorted if hits_by_protein.get(gene)]
-        feature_hits = [
-            hit for gene in genes_sorted for hit in hits_by_protein.get(gene, [])
-        ]
-        domain_counts: Counter[str] = Counter()
-        accession_by_id: dict[str, str] = {}
-        name_by_id: dict[str, str] = {}
-        desc_by_id: dict[str, str] = {}
-        clan_by_id: dict[str, str] = {}
-        clan_name_by_id: dict[str, str] = {}
-        for hit in feature_hits:
-            entry = _entry_for_hit(hit, entries)
-            pfam_id = entry.pfam_id or hit.pfam_id
-            domain_counts[pfam_id] += 1
-            accession_by_id[pfam_id] = entry.accession or hit.pfam_accession
-            name_by_id[pfam_id] = entry.name or pfam_id
-            desc_by_id[pfam_id] = entry.description
-            if entry.clan:
-                clan_by_id[pfam_id] = entry.clan
-                clan_name_by_id[pfam_id] = entry.clan_name or entry.clan
-        top_ids = [
-            pfam_id
-            for pfam_id, _ in sorted(
-                domain_counts.items(), key=lambda item: (-item[1], item[0])
-            )
-        ]
-        arch_counts = Counter(
-            architectures[gene] for gene in genes_with_hits if architectures.get(gene)
-        )
-        consensus = ""
-        if arch_counts:
-            consensus = sorted(
-                arch_counts.items(), key=lambda item: (-item[1], item[0])
-            )[0][0]
-        gene_count = len(genes_sorted)
-        hit_gene_count = len(genes_with_hits)
         rows.append(
-            {
-                "feature_id": feature_id,
-                "n_genes": int(gene_count),
-                "pfam_coverage": (
-                    float(hit_gene_count / gene_count) if gene_count > 0 else 0.0
-                ),
-                "n_genes_with_pfam": int(hit_gene_count),
-                "top_pfam_ids": _stable_join(top_ids),
-                "top_pfam_names": _stable_join(name_by_id.get(x, x) for x in top_ids),
-                "top_pfam_descriptions": _stable_join(
-                    desc_by_id.get(x, "") for x in top_ids
-                ),
-                "top_pfam_accessions": _stable_join(
-                    accession_by_id.get(x, "") for x in top_ids
-                ),
-                "domain_architecture_consensus": consensus,
-                "n_domain_architectures": int(len(arch_counts)),
-                "domain_architecture_entropy": _entropy(arch_counts),
-                "top_pfam_clans": _stable_join(clan_by_id.get(x, "") for x in top_ids),
-                "top_pfam_clan_names": _stable_join(
-                    clan_name_by_id.get(x, "") for x in top_ids
-                ),
-            }
+            _feature_pfam_summary_row(
+                feature_id=feature_id,
+                genes=genes,
+                hits_by_protein=hits_by_protein,
+                architectures=architectures,
+                entries=entries,
+            )
         )
     return pd.DataFrame(rows, columns=PFAM_FEATURE_SUMMARY_COLUMNS)
 
 
-def _result_feature_id(row: pd.Series) -> str:
-    for col in ("feature_id", "orthogroup_id", "parent_orthogroup_id"):
-        if col in row and pd.notna(row[col]) and str(row[col]).strip():
-            return str(row[col]).strip()
-    return ""
+def _feature_pfam_summary_row(
+    *,
+    feature_id: str,
+    genes: set[str],
+    hits_by_protein: dict[str, list[PfamDomainHit]],
+    architectures: dict[str, str],
+    entries: dict[str, PfamEntry],
+) -> dict[str, object]:
+    genes_sorted = sorted(genes)
+    genes_with_hits = [gene for gene in genes_sorted if hits_by_protein.get(gene)]
+    feature_hits = [
+        hit for gene in genes_sorted for hit in hits_by_protein.get(gene, [])
+    ]
+    domain_metadata = _domain_metadata(feature_hits, entries)
+    top_ids = _top_domain_ids(domain_metadata["counts"])
+    arch_counts = Counter(
+        architectures[gene] for gene in genes_with_hits if architectures.get(gene)
+    )
+    gene_count = len(genes_sorted)
+    hit_gene_count = len(genes_with_hits)
+    return {
+        "feature_id": feature_id,
+        "n_genes": int(gene_count),
+        "pfam_coverage": float(hit_gene_count / gene_count) if gene_count else 0.0,
+        "n_genes_with_pfam": int(hit_gene_count),
+        "top_pfam_ids": _stable_join(top_ids),
+        "top_pfam_names": _stable_join(
+            domain_metadata["names"].get(x, x) for x in top_ids
+        ),
+        "top_pfam_descriptions": _stable_join(
+            domain_metadata["descriptions"].get(x, "") for x in top_ids
+        ),
+        "top_pfam_accessions": _stable_join(
+            domain_metadata["accessions"].get(x, "") for x in top_ids
+        ),
+        "domain_architecture_consensus": _top_architecture(arch_counts),
+        "n_domain_architectures": int(len(arch_counts)),
+        "domain_architecture_entropy": _entropy(arch_counts),
+        "top_pfam_clans": _stable_join(
+            domain_metadata["clans"].get(x, "") for x in top_ids
+        ),
+        "top_pfam_clan_names": _stable_join(
+            domain_metadata["clan_names"].get(x, "") for x in top_ids
+        ),
+    }
+
+
+def _domain_metadata(
+    hits: list[PfamDomainHit], entries: dict[str, PfamEntry]
+) -> dict[str, dict[str, str] | Counter[str]]:
+    metadata: dict[str, dict[str, str] | Counter[str]] = {
+        "counts": Counter(),
+        "accessions": {},
+        "names": {},
+        "descriptions": {},
+        "clans": {},
+        "clan_names": {},
+    }
+    for hit in hits:
+        entry = _entry_for_hit(hit, entries)
+        pfam_id = entry.pfam_id or hit.pfam_id
+        counts = metadata["counts"]
+        assert isinstance(counts, Counter)
+        counts[pfam_id] += 1
+        metadata["accessions"][pfam_id] = entry.accession or hit.pfam_accession
+        metadata["names"][pfam_id] = entry.name or pfam_id
+        metadata["descriptions"][pfam_id] = entry.description
+        if entry.clan:
+            metadata["clans"][pfam_id] = entry.clan
+            metadata["clan_names"][pfam_id] = entry.clan_name or entry.clan
+    return metadata
+
+
+def _top_domain_ids(domain_counts: Counter[str]) -> list[str]:
+    return [
+        pfam_id
+        for pfam_id, _ in sorted(
+            domain_counts.items(), key=lambda item: (-item[1], item[0])
+        )
+    ]
+
+
+def _top_architecture(arch_counts: Counter[str]) -> str:
+    if not arch_counts:
+        return ""
+    return sorted(arch_counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
 
 
 def annotate_results_dataframe(
@@ -331,35 +381,37 @@ def annotate_results_dataframe(
         summary = pd.DataFrame(columns=["feature_id", *PFAM_RESULT_COLUMNS])
     else:
         summary = feature_summary[["feature_id", *PFAM_RESULT_COLUMNS]].copy()
-    summary_map = (
-        summary.set_index("feature_id", drop=False) if not summary.empty else None
-    )
-    records = []
-    for _, row in out.iterrows():
-        feature_id = _result_feature_id(row)
-        if summary_map is not None and feature_id in summary_map.index:
-            records.append(summary_map.loc[feature_id, PFAM_RESULT_COLUMNS].to_dict())
-        else:
-            records.append(
-                {
-                    col: (
-                        0
-                        if col
-                        in {
-                            "pfam_coverage",
-                            "n_genes_with_pfam",
-                            "n_domain_architectures",
-                            "domain_architecture_entropy",
-                        }
-                        else ""
-                    )
-                    for col in PFAM_RESULT_COLUMNS
-                }
-            )
-    pfam_df = pd.DataFrame(records, index=out.index)
+    feature_ids = _result_feature_ids(out)
+    default_records = [_default_pfam_record() for _ in range(len(out.index))]
+    pfam_df = pd.DataFrame(default_records, index=out.index, dtype=object)
+    if not summary.empty:
+        matched = summary.set_index("feature_id", drop=False).reindex(feature_ids)
+        matched.index = out.index
+        pfam_df.update(matched[PFAM_RESULT_COLUMNS])
     for col in PFAM_RESULT_COLUMNS:
         out[col] = pfam_df[col].values
     return out
+
+
+def _result_feature_ids(df: pd.DataFrame) -> pd.Series:
+    feature_ids = pd.Series("", index=df.index, dtype=object)
+    for col in ("feature_id", "orthogroup_id", "parent_orthogroup_id"):
+        if col not in df.columns:
+            continue
+        values = df[col].fillna("").astype(str).str.strip()
+        missing = feature_ids.eq("") & values.ne("")
+        feature_ids.loc[missing] = values.loc[missing]
+    return feature_ids
+
+
+def _default_pfam_record() -> dict[str, object]:
+    numeric_defaults = {
+        "pfam_coverage",
+        "n_genes_with_pfam",
+        "n_domain_architectures",
+        "domain_architecture_entropy",
+    }
+    return {col: 0 if col in numeric_defaults else "" for col in PFAM_RESULT_COLUMNS}
 
 
 def _iter_result_csvs(results: Path) -> list[Path]:
@@ -480,5 +532,5 @@ def _orthoglmm_version() -> str | None:
         from importlib.metadata import version
 
         return version("orthoglmm")
-    except Exception:
+    except PackageNotFoundError:
         return None
