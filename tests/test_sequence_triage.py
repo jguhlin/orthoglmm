@@ -334,9 +334,7 @@ def test_sequence_triage_filter_and_rer_short_circuits():
         )
 
 
-@settings(max_examples=100, deadline=None)
-@given(st.data())
-def test_gene_copy_counts_property_counts_unique_genes_not_transcripts(data):
+def _draw_gene_copy_case(data) -> tuple[list[str], list[str], dict[str, int]]:
     n_species = data.draw(st.integers(min_value=1, max_value=6))
     species = [f"S{i}_sp" for i in range(n_species)]
     expected = {}
@@ -344,15 +342,26 @@ def test_gene_copy_counts_property_counts_unique_genes_not_transcripts(data):
     for sp in species:
         n_genes = data.draw(st.integers(min_value=0, max_value=4), label=f"{sp}_genes")
         expected[sp] = n_genes
-        for gene_idx in range(n_genes):
-            n_transcripts = data.draw(
-                st.integers(min_value=1, max_value=4), label=f"{sp}_g{gene_idx}_tx"
-            )
-            for tx_idx in range(n_transcripts):
-                leaves.append(f"{sp}|g{gene_idx}.t{tx_idx}")
-    if not leaves:
-        leaves = ["Unmatched_sp|g0.t0"]
+        leaves.extend(_draw_gene_transcript_labels(data, sp, n_genes))
+    return species, leaves or ["Unmatched_sp|g0.t0"], expected
 
+
+def _draw_gene_transcript_labels(data, species: str, n_genes: int) -> list[str]:
+    labels = []
+    for gene_idx in range(n_genes):
+        n_transcripts = data.draw(
+            st.integers(min_value=1, max_value=4), label=f"{species}_g{gene_idx}_tx"
+        )
+        labels.extend(
+            f"{species}|g{gene_idx}.t{tx_idx}" for tx_idx in range(n_transcripts)
+        )
+    return labels
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.data())
+def test_gene_copy_counts_property_counts_unique_genes_not_transcripts(data):
+    species, leaves, expected = _draw_gene_copy_case(data)
     tree = _tree("(" + ",".join(leaves) + ");")
 
     counts = gene_copy_counts(tree, species)
@@ -850,71 +859,91 @@ def test_run_sequence_triage_writes_audit_targets_fdr_and_recommendations(tmp_pa
     assert targets["orthogroup_id"].tolist() == ["OGgood", "OGrisk"]
 
 
-@settings(max_examples=80, deadline=None)
-@given(st.data())
-def test_sequence_triage_recommendation_property_uses_best_valid_assay_fdr(data):
-    n_rows = data.draw(st.integers(min_value=1, max_value=20))
-    p_strategy = st.one_of(
+_SEQUENCE_SIGNAL_ASSAYS = ("terminal_rer", "path_rer", "stem_rer")
+_SEQUENCE_SIGNAL_P_COLUMNS = {
+    "terminal_rer": "rer_mannwhitney_p",
+    "path_rer": "path_rer_mannwhitney_p",
+    "stem_rer": "stem_scan_p",
+}
+
+
+def _sequence_signal_p_strategy():
+    return st.one_of(
         st.floats(allow_nan=False, allow_infinity=False, min_value=0.0, max_value=1.0),
         st.just(float("nan")),
         st.just(float("inf")),
         st.just(-0.1),
         st.just(1.1),
     )
-    rows = []
-    p_by_assay = {"terminal_rer": [], "path_rer": [], "stem_rer": []}
-    for i in range(n_rows):
-        terminal_p = data.draw(p_strategy, label=f"terminal_{i}")
-        path_p = data.draw(p_strategy, label=f"path_{i}")
-        stem_p = data.draw(p_strategy, label=f"stem_{i}")
-        rows.append(
-            {
-                "orthogroup_id": f"OG{i:05d}",
-                "orthology_filter_pass": True,
-                "length_sd_pass": True,
-                "rer_mannwhitney_p": terminal_p,
-                "path_rer_mannwhitney_p": path_p,
-                "stem_scan_p": stem_p,
-            }
-        )
-        p_by_assay["terminal_rer"].append(terminal_p)
-        p_by_assay["path_rer"].append(path_p)
-        p_by_assay["stem_rer"].append(stem_p)
 
+
+def _draw_sequence_signal_rows(data) -> tuple[list[dict], dict[str, list[float]]]:
+    n_rows = data.draw(st.integers(min_value=1, max_value=20))
+    p_strategy = _sequence_signal_p_strategy()
+    rows = []
+    p_by_assay = {assay: [] for assay in _SEQUENCE_SIGNAL_ASSAYS}
+    for row_idx in range(n_rows):
+        row = {
+            "orthogroup_id": f"OG{row_idx:05d}",
+            "orthology_filter_pass": True,
+            "length_sd_pass": True,
+        }
+        for assay, column in _SEQUENCE_SIGNAL_P_COLUMNS.items():
+            p_value = data.draw(p_strategy, label=f"{assay}_{row_idx}")
+            row[column] = p_value
+            p_by_assay[assay].append(p_value)
+        rows.append(row)
+    return rows, p_by_assay
+
+
+def _expected_sequence_signal_fdr(
+    p_by_assay: dict[str, list[float]],
+) -> dict[str, np.ndarray]:
+    return {
+        assay: bh_fdr(np.array(p_values, dtype=float))
+        for assay, p_values in p_by_assay.items()
+    }
+
+
+def _assert_sequence_signal_row(
+    row, row_index: int, expected_fdr: dict[str, np.ndarray]
+) -> None:
+    valid = [
+        (assay, expected_fdr[assay][row_index])
+        for assay in _SEQUENCE_SIGNAL_ASSAYS
+        if np.isfinite(expected_fdr[assay][row_index])
+    ]
+    if not valid:
+        assert row.recommendation == "INSUFFICIENT_RER_DATA"
+        assert not np.isfinite(row.best_sequence_signal_fdr)
+        assert row.sequence_signal_assays == ""
+        return
+
+    best = min(fdr for _assay, fdr in valid)
+    np.testing.assert_allclose(row.best_sequence_signal_fdr, best, rtol=0, atol=1e-12)
+    if best <= 0.05:
+        assert row.recommendation == "PRIME_SEQUENCE_TARGET"
+    elif best <= 0.10:
+        assert row.recommendation == "WEAK_SEQUENCE_TARGET"
+    else:
+        assert row.recommendation == "NO_RATE_SIGNAL"
+    expected_assays = ";".join(assay for assay, fdr in valid if fdr <= 0.10)
+    assert row.sequence_signal_assays == expected_assays
+
+
+@settings(max_examples=80, deadline=None)
+@given(st.data())
+def test_sequence_triage_recommendation_property_uses_best_valid_assay_fdr(data):
+    rows, p_by_assay = _draw_sequence_signal_rows(data)
     out = _apply_fdr_and_recommendations(
         rows, prime_fdr_alpha=0.05, weak_fdr_alpha=0.10
     )
-    expected_fdr = {
-        "terminal_rer": bh_fdr(np.array(p_by_assay["terminal_rer"], dtype=float)),
-        "path_rer": bh_fdr(np.array(p_by_assay["path_rer"], dtype=float)),
-        "stem_rer": bh_fdr(np.array(p_by_assay["stem_rer"], dtype=float)),
-    }
+    expected_fdr = _expected_sequence_signal_fdr(p_by_assay)
 
     assert "PRIME_HYPHY_TARGET" not in set(out["recommendation"])
     assert "WEAK_TARGET" not in set(out["recommendation"])
-    for i, row in out.iterrows():
-        valid = [
-            (assay, expected_fdr[assay][i])
-            for assay in expected_fdr
-            if np.isfinite(expected_fdr[assay][i])
-        ]
-        if not valid:
-            assert row["recommendation"] == "INSUFFICIENT_RER_DATA"
-            assert not np.isfinite(row["best_sequence_signal_fdr"])
-            assert row["sequence_signal_assays"] == ""
-            continue
-        best = min(fdr for _assay, fdr in valid)
-        np.testing.assert_allclose(
-            row["best_sequence_signal_fdr"], best, rtol=0, atol=1e-12
-        )
-        if best <= 0.05:
-            assert row["recommendation"] == "PRIME_SEQUENCE_TARGET"
-        elif best <= 0.10:
-            assert row["recommendation"] == "WEAK_SEQUENCE_TARGET"
-        else:
-            assert row["recommendation"] == "NO_RATE_SIGNAL"
-        expected_assays = ";".join(assay for assay, fdr in valid if fdr <= 0.10)
-        assert row["sequence_signal_assays"] == expected_assays
+    for row_index, row in enumerate(out.itertuples(index=False)):
+        _assert_sequence_signal_row(row, row_index, expected_fdr)
 
 
 @settings(
