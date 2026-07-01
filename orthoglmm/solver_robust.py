@@ -22,6 +22,7 @@ from orthoglmm.solver_fallback import (  # noqa: E402
 from orthoglmm.solver_types import SolverOptions  # noqa: E402
 from orthoglmm.solver_utils import (  # noqa: E402
     SolverPaddingInput,
+    TupleBackedDataclass,
     _array_content_cache_key,
     _pad_inputs_for_solver,
     calculate_neff_from_cov,
@@ -79,7 +80,17 @@ class RobustPrepareInput:
 
 
 @dataclass(frozen=True)
-class FiniteSolverInputs:
+class FiniteSolverInputs(TupleBackedDataclass):
+    _tuple_fields = (
+        "x",
+        "y",
+        "P_cov",
+        "offset",
+        "covariates",
+        "weights",
+        "diagnostics",
+    )
+
     x: np.ndarray
     y: np.ndarray
     P_cov: np.ndarray
@@ -87,30 +98,6 @@ class FiniteSolverInputs:
     covariates: np.ndarray | None
     weights: np.ndarray | None
     diagnostics: dict
-
-    def as_tuple(
-        self,
-    ) -> tuple[
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray | None,
-        np.ndarray | None,
-        np.ndarray | None,
-        dict,
-    ]:
-        return (
-            self.x,
-            self.y,
-            self.P_cov,
-            self.offset,
-            self.covariates,
-            self.weights,
-            self.diagnostics,
-        )
-
-    def __iter__(self):
-        return iter(self.as_tuple())
 
 
 @dataclass(frozen=True)

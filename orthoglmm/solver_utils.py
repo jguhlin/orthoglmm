@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, ClassVar, Optional, Tuple
 
 import numpy as np
 
@@ -21,6 +21,18 @@ import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 
 Array = jax.Array
+
+
+class TupleBackedDataclass:
+    """Mixin for dataclass containers that preserve tuple-unpack compatibility."""
+
+    _tuple_fields: ClassVar[tuple[str, ...]]
+
+    def as_tuple(self) -> tuple[Any, ...]:
+        return tuple(getattr(self, field) for field in self._tuple_fields)
+
+    def __iter__(self):
+        return iter(self.as_tuple())
 
 
 @dataclass(frozen=True)
@@ -35,7 +47,17 @@ class SolverPaddingInput:
 
 
 @dataclass(frozen=True)
-class PaddedSolverInput:
+class PaddedSolverInput(TupleBackedDataclass):
+    _tuple_fields: ClassVar[tuple[str, ...]] = (
+        "x",
+        "y",
+        "P_cov",
+        "offset",
+        "covariates",
+        "weights",
+        "mask",
+    )
+
     x: np.ndarray
     y: np.ndarray
     P_cov: np.ndarray
@@ -43,30 +65,6 @@ class PaddedSolverInput:
     covariates: Optional[np.ndarray]
     weights: np.ndarray
     mask: np.ndarray
-
-    def as_tuple(
-        self,
-    ) -> tuple[
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        np.ndarray,
-        Optional[np.ndarray],
-        np.ndarray,
-        np.ndarray,
-    ]:
-        return (
-            self.x,
-            self.y,
-            self.P_cov,
-            self.offset,
-            self.covariates,
-            self.weights,
-            self.mask,
-        )
-
-    def __iter__(self):
-        return iter(self.as_tuple())
 
 
 def assemble_design_matrix(
