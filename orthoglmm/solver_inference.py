@@ -148,6 +148,21 @@ def wald_stats(beta_hat: float, se_beta: float) -> tuple[float, float]:
     return z_beta, p_val
 
 
+def fixed_effect_stats(
+    best: np.ndarray,
+    var_beta: float,
+) -> tuple[float, float, float, float, float]:
+    alpha_hat = float(best[0])
+    beta_hat = float(best[1])
+    se_beta = (
+        float(np.sqrt(var_beta))
+        if np.isfinite(var_beta) and var_beta > 0
+        else float("nan")
+    )
+    z_beta, wald_p = wald_stats(beta_hat, se_beta)
+    return alpha_hat, beta_hat, se_beta, z_beta, wald_p
+
+
 def apply_firth_refit(
     *,
     family: str,

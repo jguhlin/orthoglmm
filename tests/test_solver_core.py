@@ -9,6 +9,7 @@ import pytest
 from orthoglmm.solver_core import fit_glmm_laplace
 from orthoglmm.solver_inference import (
     beta_variance_from_hessian,
+    fixed_effect_stats,
     needs_firth_refit,
     wald_stats,
 )
@@ -20,6 +21,23 @@ def test_wald_stats_matches_independent_normal_tail_formula():
 
     assert z == 4.0
     assert p == pytest.approx(math.erfc(abs(z) / math.sqrt(2.0)), abs=1e-18)
+
+
+def test_fixed_effect_stats_uses_beta_variance_formula():
+    alpha, beta, se, z, p = fixed_effect_stats(np.array([1.5, -2.0]), 0.25)
+
+    assert alpha == 1.5
+    assert beta == -2.0
+    assert se == 0.5
+    assert z == -4.0
+    assert p == pytest.approx(math.erfc(abs(z) / math.sqrt(2.0)), abs=1e-18)
+
+    _alpha, _beta, bad_se, bad_z, bad_p = fixed_effect_stats(
+        np.array([1.5, -2.0]), -1.0
+    )
+    assert np.isnan(bad_se)
+    assert np.isnan(bad_z)
+    assert np.isnan(bad_p)
 
 
 def test_beta_variance_from_hessian_uses_direct_inverse_column():

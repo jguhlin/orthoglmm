@@ -96,3 +96,30 @@ def _ci_from_beta(
     or_low = float(np.exp(beta_low))
     or_high = float(np.exp(beta_high))
     return beta_low, beta_high, or_mid, or_low, or_high
+
+
+def solver_effect_fields(
+    *,
+    alpha: float,
+    beta: float,
+    sigma_phylo: float,
+    se_beta: float,
+    z_beta: float,
+    wald_p: float,
+) -> dict[str, float]:
+    beta_ci_low, beta_ci_high, odds_ratio, odds_ratio_ci_low, odds_ratio_ci_high = (
+        _ci_from_beta(beta, se_beta)
+    )
+    return {
+        "alpha": alpha,
+        "beta": beta,
+        "sigma_phylo": sigma_phylo,
+        "se_beta": se_beta,
+        "z_beta": z_beta,
+        "wald_p": wald_p,
+        "beta_ci_low": beta_ci_low,
+        "beta_ci_high": beta_ci_high,
+        "odds_ratio": odds_ratio,
+        "odds_ratio_ci_low": odds_ratio_ci_low,
+        "odds_ratio_ci_high": odds_ratio_ci_high,
+    }

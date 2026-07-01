@@ -7,6 +7,7 @@ from orthoglmm.solver_types import (
     SolverOptions,
     SolverResult,
     _ci_from_beta,
+    solver_effect_fields,
 )
 
 
@@ -35,6 +36,27 @@ def test_ci_from_beta_returns_wald_interval_and_odds_ratio():
 )
 def test_ci_from_beta_returns_nan_tuple_for_invalid_inputs(beta, se):
     assert all(math.isnan(value) for value in _ci_from_beta(beta, se))
+
+
+def test_solver_effect_fields_adds_interval_and_odds_ratio_fields():
+    fields = solver_effect_fields(
+        alpha=0.1,
+        beta=0.2,
+        sigma_phylo=0.3,
+        se_beta=0.4,
+        z_beta=0.5,
+        wald_p=0.6,
+    )
+
+    assert fields["alpha"] == 0.1
+    assert fields["beta"] == 0.2
+    assert fields["sigma_phylo"] == 0.3
+    assert fields["se_beta"] == 0.4
+    assert fields["z_beta"] == 0.5
+    assert fields["wald_p"] == 0.6
+    assert fields["beta_ci_low"] < fields["beta_ci_high"]
+    assert fields["odds_ratio_ci_low"] < fields["odds_ratio"]
+    assert fields["odds_ratio"] < fields["odds_ratio_ci_high"]
 
 
 def test_solver_result_dataclasses_keep_elastic_fields():

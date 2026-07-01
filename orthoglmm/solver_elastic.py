@@ -16,14 +16,15 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 from jax import jit  # noqa: E402
-from jax.scipy import optimize, stats as jstats  # noqa: E402
+from jax.scipy import optimize  # noqa: E402
 
 from orthoglmm.solver_fallback import _warm_start  # noqa: E402
+from orthoglmm.solver_inference import fixed_effect_stats  # noqa: E402
 from orthoglmm.solver_pql import _log_likelihood  # noqa: E402
 from orthoglmm.solver_types import (  # noqa: E402
     ElasticSolverResult,
     SolverOptions,
-    _ci_from_beta,
+    solver_effect_fields,
 )
 from orthoglmm.solver_utils import (  # noqa: E402
     _safe_covariates,
@@ -308,41 +309,21 @@ def _elastic_result_from_fit(
     converged = bool(success or (max_grad_fixed < opts.grad_tol))
     hessian_ok, var_beta = _elastic_beta_variance(best, loss_fn_final, opts)
 
-    alpha_hat = float(best_np[0])
-    beta_hat = float(best_np[1])
-    se_beta = (
-        float(np.sqrt(var_beta))
-        if np.isfinite(var_beta) and var_beta > 0
-        else float("nan")
-    )
-    z_beta = (
-        float(beta_hat / se_beta)
-        if np.isfinite(se_beta) and se_beta > 0
-        else float("nan")
-    )
-    wald_p = (
-        float(2.0 * jstats.norm.sf(abs(z_beta)))
-        if np.isfinite(z_beta)
-        else float("nan")
+    alpha_hat, beta_hat, se_beta, z_beta, wald_p = fixed_effect_stats(
+        best_np, var_beta
     )
 
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
-    beta_ci_low, beta_ci_high, odds_ratio, odds_ratio_ci_low, odds_ratio_ci_high = (
-        _ci_from_beta(beta_hat, se_beta)
-    )
 
     return ElasticSolverResult(
-        alpha=alpha_hat,
-        beta=beta_hat,
-        sigma_phylo=sigma_phylo,
-        se_beta=se_beta,
-        z_beta=z_beta,
-        wald_p=wald_p,
-        beta_ci_low=beta_ci_low,
-        beta_ci_high=beta_ci_high,
-        odds_ratio=odds_ratio,
-        odds_ratio_ci_low=odds_ratio_ci_low,
-        odds_ratio_ci_high=odds_ratio_ci_high,
+        **solver_effect_fields(
+            alpha=alpha_hat,
+            beta=beta_hat,
+            sigma_phylo=sigma_phylo,
+            se_beta=se_beta,
+            z_beta=z_beta,
+            wald_p=wald_p,
+        ),
         neff=None,
         success=success,
         converged=converged,

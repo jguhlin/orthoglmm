@@ -10,17 +10,21 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
+import jax.numpy as jnp  # noqa: E402
 
-from orthoglmm.solver_fit import InitialFitState, PqlFitState, PreparedFitInputs
-from orthoglmm.solver_inference import (
+from orthoglmm.solver_fit import (  # noqa: E402
+    InitialFitState,
+    PqlFitState,
+    PreparedFitInputs,
+)
+from orthoglmm.solver_inference import (  # noqa: E402
     apply_firth_refit,
     beta_variance_from_hessian,
-    wald_stats,
+    fixed_effect_stats,
 )
-from orthoglmm.solver_pql import _pql_grad_hess_dynamic
-from orthoglmm.solver_types import SolverOptions, SolverResult, _ci_from_beta
-from orthoglmm.solver_utils import _calculate_neff_from_cholesky
+from orthoglmm.solver_pql import _pql_grad_hess_dynamic  # noqa: E402
+from orthoglmm.solver_types import SolverOptions, SolverResult, solver_effect_fields  # noqa: E402
+from orthoglmm.solver_utils import _calculate_neff_from_cholesky  # noqa: E402
 
 Family = Literal["bernoulli", "poisson"]
 
@@ -53,9 +57,7 @@ def finalize_solver_result(
         dynamic_args=pql_fit.dynamic_args,
     )
 
-    alpha_hat, beta_hat, se_beta, z_beta, wald_p = _fixed_effect_stats(
-        best_np, var_beta
-    )
+    alpha_hat, beta_hat, se_beta, z_beta, wald_p = fixed_effect_stats(best_np, var_beta)
     sigma_phylo = float(jnp.exp(best[log_sigma_idx]))
     alpha_hat, beta_hat, se_beta, z_beta, wald_p, max_grad, firth_status = (
         _apply_optional_firth(
@@ -74,22 +76,15 @@ def finalize_solver_result(
         )
     )
 
-    beta_ci_low, beta_ci_high, odds_ratio, odds_ratio_ci_low, odds_ratio_ci_high = (
-        _ci_from_beta(beta_hat, se_beta)
-    )
-
     return SolverResult(
-        alpha=alpha_hat,
-        beta=beta_hat,
-        sigma_phylo=sigma_phylo,
-        se_beta=se_beta,
-        z_beta=z_beta,
-        wald_p=wald_p,
-        beta_ci_low=beta_ci_low,
-        beta_ci_high=beta_ci_high,
-        odds_ratio=odds_ratio,
-        odds_ratio_ci_low=odds_ratio_ci_low,
-        odds_ratio_ci_high=odds_ratio_ci_high,
+        **solver_effect_fields(
+            alpha=alpha_hat,
+            beta=beta_hat,
+            sigma_phylo=sigma_phylo,
+            se_beta=se_beta,
+            z_beta=z_beta,
+            wald_p=wald_p,
+        ),
         neff=_safe_neff(prepared),
         success=bool(res.success),
         converged=converged,
@@ -99,20 +94,6 @@ def finalize_solver_result(
         hessian_ok=hessian_ok,
         message=_solver_message(res, firth_status),
     )
-
-
-def _fixed_effect_stats(
-    best_np: np.ndarray, var_beta: float
-) -> tuple[float, float, float, float, float]:
-    alpha_hat = float(best_np[0])
-    beta_hat = float(best_np[1])
-    se_beta = (
-        float(np.sqrt(var_beta))
-        if np.isfinite(var_beta) and var_beta > 0
-        else float("nan")
-    )
-    z_beta, wald_p = wald_stats(beta_hat, se_beta)
-    return alpha_hat, beta_hat, se_beta, z_beta, wald_p
 
 
 def _apply_optional_firth(
