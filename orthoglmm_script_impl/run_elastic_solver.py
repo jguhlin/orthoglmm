@@ -21,6 +21,7 @@ from orthoglmm.pipeline_io import (
     load_prep_bundle,
 )
 from orthoglmm.predictors import generate_predictors_from_tree
+from orthoglmm.solver_cli import add_solver_output_arguments
 from orthoglmm.solver_io import write_solver_outputs
 from orthoglmm.solver_utils import assemble_design_matrix
 from orthoglmm.elastic_phylo import ElasticPhyloKernel
@@ -321,17 +322,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Save learned branch scalars to separate parquet file",
     )
-    p.add_argument(
-        "--out-csv", default="genome_wide_elastic_stats.csv", help="Output CSV path"
-    )
-    p.add_argument(
-        "--out-format",
-        choices=["csv", "parquet", "both"],
-        default="csv",
-        help="Choose CSV, Parquet, or both for the genome-wide stats output",
-    )
-    p.add_argument(
-        "--out-meta", default="elastic_solver_meta.json", help="Metadata output path"
+    add_solver_output_arguments(
+        p,
+        out_csv_default="genome_wide_elastic_stats.csv",
+        out_meta_default="elastic_solver_meta.json",
+        out_csv_help="Output CSV path",
+        out_meta_help="Metadata output path",
     )
 
     return p

@@ -257,3 +257,6 @@ def test_build_parser_requires_tree_source() -> None:
     assert args.prep_npz == "prep.npz"
     assert args.tree_glob == "*.nwk"
     assert args.branch_penalty == 0.1
+    assert args.out_csv == "genome_wide_elastic_stats.csv"
+    assert args.out_format == "csv"
+    assert args.out_meta == "elastic_solver_meta.json"

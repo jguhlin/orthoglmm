@@ -5,6 +5,26 @@ from __future__ import annotations
 import argparse
 
 
+def add_solver_output_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    out_csv_default: str,
+    out_meta_default: str,
+    out_csv_help: str | None = None,
+    out_meta_help: str | None = None,
+) -> None:
+    out_csv_kwargs = {"help": out_csv_help} if out_csv_help is not None else {}
+    out_meta_kwargs = {"help": out_meta_help} if out_meta_help is not None else {}
+    parser.add_argument("--out-csv", default=out_csv_default, **out_csv_kwargs)
+    parser.add_argument(
+        "--out-format",
+        choices=["csv", "parquet", "both"],
+        default="csv",
+        help="Choose CSV, Parquet, or both for the genome-wide stats output",
+    )
+    parser.add_argument("--out-meta", default=out_meta_default, **out_meta_kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Run ridge solver across gene trees or count matrices"
@@ -193,12 +213,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="If a checkpoint CSV exists, skip OGs already in it and continue",
     )
-    p.add_argument("--out-csv", default="genome_wide_stats.csv")
-    p.add_argument(
-        "--out-format",
-        choices=["csv", "parquet", "both"],
-        default="csv",
-        help="Choose CSV, Parquet, or both for the genome-wide stats output",
+    add_solver_output_arguments(
+        p,
+        out_csv_default="genome_wide_stats.csv",
+        out_meta_default="solver_meta.json",
     )
-    p.add_argument("--out-meta", default="solver_meta.json")
     return p

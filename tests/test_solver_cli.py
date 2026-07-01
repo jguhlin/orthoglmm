@@ -28,7 +28,9 @@ def test_solver_parser_accepts_matrix_scan_defaults():
     assert args.solver_backend == "auto"
     assert args.max_pql_dim == 512
     assert args.include_hogs is True
+    assert args.out_csv == "genome_wide_stats.csv"
     assert args.out_format == "csv"
+    assert args.out_meta == "solver_meta.json"
 
 
 def test_solver_parser_supports_reverse_score_backend_and_feature_toggles():
