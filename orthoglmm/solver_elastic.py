@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import functools
+from dataclasses import dataclass
 import types
-from typing import Literal, Optional
+from typing import Literal
 
 import numpy as np
 
@@ -12,15 +13,19 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jax import jit
-from jax.scipy import optimize, stats as jstats
+import jax.numpy as jnp  # noqa: E402
+import jax.scipy as jsp  # noqa: E402
+from jax import jit  # noqa: E402
+from jax.scipy import optimize, stats as jstats  # noqa: E402
 
-from orthoglmm.solver_fallback import _warm_start
-from orthoglmm.solver_pql import _log_likelihood
-from orthoglmm.solver_types import ElasticSolverResult, SolverOptions, _ci_from_beta
-from orthoglmm.solver_utils import (
+from orthoglmm.solver_fallback import _warm_start  # noqa: E402
+from orthoglmm.solver_pql import _log_likelihood  # noqa: E402
+from orthoglmm.solver_types import (  # noqa: E402
+    ElasticSolverResult,
+    SolverOptions,
+    _ci_from_beta,
+)
+from orthoglmm.solver_utils import (  # noqa: E402
     _safe_covariates,
     _safe_mask,
     _safe_offset,
@@ -37,38 +42,89 @@ Array = jax.Array
 Family = Literal["bernoulli", "poisson"]
 
 
-def fit_glmm_laplace_elastic(
+@dataclass(frozen=True)
+class ElasticSolverCall:
+    x_pheno: Array | np.ndarray
+    y: Array | np.ndarray
+    elastic_kernel: object
+    init_branch_scalars: Array | np.ndarray | None = None
+    branch_penalty_weight: float = 0.1
+    offset: Array | np.ndarray | None = None
+    covariates: Array | np.ndarray | None = None
+    weights: Array | np.ndarray | None = None
+    mask: Array | np.ndarray | None = None
+    family: Family = "bernoulli"
+    options: SolverOptions | None = None
+
+
+def _required_elastic_arg(name: str, value):
+    if value is None:
+        raise TypeError(f"missing required argument: {name}")
+    return value
+
+
+def _elastic_call_from_options(
     x_pheno: Array | np.ndarray,
-    y: Array | np.ndarray,
-    elastic_kernel: ElasticPhyloKernel,
-    *,
-    init_branch_scalars: Optional[Array | np.ndarray] = None,
-    branch_penalty_weight: float = 0.1,
-    offset: Optional[Array | np.ndarray] = None,
-    covariates: Optional[Array | np.ndarray] = None,
-    weights: Optional[Array | np.ndarray] = None,
-    mask: Optional[Array | np.ndarray] = None,
-    family: Family = "bernoulli",
-    options: SolverOptions | None = None,
+    y: Array | np.ndarray | None,
+    elastic_kernel,
+    kwargs: dict,
+) -> ElasticSolverCall:
+    opts = dict(kwargs)
+    call = ElasticSolverCall(
+        x_pheno=x_pheno,
+        y=_required_elastic_arg("y", y),
+        elastic_kernel=_required_elastic_arg("elastic_kernel", elastic_kernel),
+        init_branch_scalars=opts.pop("init_branch_scalars", None),
+        branch_penalty_weight=opts.pop("branch_penalty_weight", 0.1),
+        offset=opts.pop("offset", None),
+        covariates=opts.pop("covariates", None),
+        weights=opts.pop("weights", None),
+        mask=opts.pop("mask", None),
+        family=opts.pop("family", "bernoulli"),
+        options=opts.pop("options", None),
+    )
+    if opts:
+        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(opts))}")
+    return call
+
+
+def fit_glmm_laplace_elastic(
+    x_pheno: Array | np.ndarray | ElasticSolverCall,
+    y: Array | np.ndarray | None = None,
+    elastic_kernel=None,
+    **kwargs,
 ) -> ElasticSolverResult:
     """Fit a GLMM with elastic (learnable) branch lengths."""
 
+    if isinstance(x_pheno, ElasticSolverCall):
+        if y is not None or elastic_kernel is not None or kwargs:
+            raise TypeError("ElasticSolverCall cannot be combined with other arguments")
+        return _fit_glmm_laplace_elastic_call(x_pheno)
+    call = _elastic_call_from_options(x_pheno, y, elastic_kernel, kwargs)
+    return _fit_glmm_laplace_elastic_call(call)
+
+
+def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResult:
     if ElasticPhyloKernel is None:
         raise ImportError(
             "ElasticPhyloKernel not available. "
             "Ensure orthoglmm.elastic_phylo can be imported."
         )
 
-    opts = options or SolverOptions()
+    opts = call.options or SolverOptions()
 
-    x_raw = jnp.asarray(x_pheno, dtype=jnp.float64)
-    y_raw = jnp.asarray(y, dtype=jnp.float64)
+    elastic_kernel = call.elastic_kernel
+    branch_penalty_weight = call.branch_penalty_weight
+    family = call.family
+
+    x_raw = jnp.asarray(call.x_pheno, dtype=jnp.float64)
+    y_raw = jnp.asarray(call.y, dtype=jnp.float64)
     n_raw = x_raw.shape[0]
 
-    offset_arr = _safe_offset(offset, n_raw)
-    mask_arr = _safe_mask(mask, n_raw)
-    cov_arr, n_cov = _safe_covariates(covariates, n_raw)
-    weights_arr = _safe_weights(weights, n_raw)
+    offset_arr = _safe_offset(call.offset, n_raw)
+    mask_arr = _safe_mask(call.mask, n_raw)
+    cov_arr, n_cov = _safe_covariates(call.covariates, n_raw)
+    weights_arr = _safe_weights(call.weights, n_raw)
 
     if elastic_kernel.n_nodes != n_raw:
         raise ValueError(
@@ -77,12 +133,14 @@ def fit_glmm_laplace_elastic(
             f"These should match for tip-only data."
         )
 
-    if init_branch_scalars is None:
+    if call.init_branch_scalars is None:
         log_branch_scalars_init = jnp.asarray(
             elastic_kernel.init_scalars(), dtype=jnp.float64
         )
     else:
-        log_branch_scalars_init = jnp.asarray(init_branch_scalars, dtype=jnp.float64)
+        log_branch_scalars_init = jnp.asarray(
+            call.init_branch_scalars, dtype=jnp.float64
+        )
         if log_branch_scalars_init.shape[0] != elastic_kernel.n_branches:
             raise ValueError(
                 f"Expected {elastic_kernel.n_branches} branch scalars, "

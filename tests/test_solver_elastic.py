@@ -1,0 +1,48 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from orthoglmm.elastic_phylo import ElasticPhyloKernel
+from orthoglmm.solver_elastic import ElasticSolverCall, fit_glmm_laplace_elastic
+from orthoglmm.solver_types import SolverOptions
+
+
+def _kernel(tmp_path: Path) -> ElasticPhyloKernel:
+    tree_path = tmp_path / "tiny.nwk"
+    tree_path.write_text("(A:0.1,B:0.1,C:0.1);")
+    return ElasticPhyloKernel(tree_path)
+
+
+def test_elastic_solver_accepts_request_object_and_dimension_guard(tmp_path):
+    kernel = _kernel(tmp_path)
+    x = np.linspace(-1.0, 1.0, kernel.n_nodes)
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=float)[: kernel.n_nodes]
+    call = ElasticSolverCall(
+        x_pheno=x,
+        y=y,
+        elastic_kernel=kernel,
+        options=SolverOptions(max_pql_dim=3),
+    )
+
+    with pytest.raises(ValueError, match="Elastic solver parameter dimension"):
+        fit_glmm_laplace_elastic(call)
+
+
+def test_elastic_solver_rejects_mixed_request_and_positional_args(tmp_path):
+    kernel = _kernel(tmp_path)
+    x = np.linspace(-1.0, 1.0, kernel.n_nodes)
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=float)[: kernel.n_nodes]
+    call = ElasticSolverCall(x_pheno=x, y=y, elastic_kernel=kernel)
+
+    with pytest.raises(TypeError, match="ElasticSolverCall cannot be combined"):
+        fit_glmm_laplace_elastic(call, y)
+
+
+def test_elastic_solver_rejects_unknown_keyword(tmp_path):
+    kernel = _kernel(tmp_path)
+    x = np.linspace(-1.0, 1.0, kernel.n_nodes)
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=float)[: kernel.n_nodes]
+
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        fit_glmm_laplace_elastic(x, y, kernel, typo=True)
