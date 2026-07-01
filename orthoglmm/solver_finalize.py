@@ -17,8 +17,8 @@ from orthoglmm.solver_fit import (  # noqa: E402
     PqlFitState,
     PreparedFitInputs,
 )
+from orthoglmm.solver_firth import apply_firth_refit  # noqa: E402
 from orthoglmm.solver_inference import (  # noqa: E402
-    apply_firth_refit,
     beta_variance_from_hessian,
     fixed_effect_stats,
 )
