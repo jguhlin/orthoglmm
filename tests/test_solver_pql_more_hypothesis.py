@@ -2,7 +2,7 @@ import jax.numpy as jnp
 import numpy as np
 from hypothesis import given, settings, strategies as st
 
-from orthoglmm.solver_pql import _linear_predictor, _pql_loss
+from orthoglmm.solver_pql import LinearPredictorInput, _linear_predictor, _pql_loss
 
 
 @settings(max_examples=120, deadline=None)
@@ -72,11 +72,13 @@ def test_linear_predictor_mask_zero_zeros_random_effect(data):
     pred = np.asarray(
         _linear_predictor(
             jnp.array(params),
-            jnp.array(x),
-            jnp.array(offset),
-            jnp.array(covariates),
-            jnp.array(L),
-            jnp.array(mask),
+            LinearPredictorInput(
+                x_pheno=jnp.array(x),
+                offset=jnp.array(offset),
+                covariates=jnp.array(covariates),
+                L_phylo=jnp.array(L),
+                mask=jnp.array(mask),
+            ),
         ),
         dtype=float,
     )

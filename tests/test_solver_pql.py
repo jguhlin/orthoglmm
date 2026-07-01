@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from orthoglmm.solver_pql import (
+    LinearPredictorInput,
     _linear_predictor,
     _log_likelihood,
     _pql_loss,
@@ -61,7 +62,16 @@ def test_linear_predictor_includes_covariates_and_phylo_effect():
     mask = jnp.ones(2)
     params = jnp.array([1.0, 0.25, 0.5, 0.0, 0.1, -0.2])
 
-    got = _linear_predictor(params, x, offset, covariates, L, mask)
+    got = _linear_predictor(
+        params,
+        LinearPredictorInput(
+            x_pheno=x,
+            offset=offset,
+            covariates=covariates,
+            L_phylo=L,
+            mask=mask,
+        ),
+    )
     expected = jnp.array([1.0, 1.0]) + 0.25 * x + offset + 0.5 * covariates[:, 0]
     expected = expected + jnp.array([0.1, -0.2])
 

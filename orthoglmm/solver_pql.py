@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from dataclasses import dataclass
 from typing import Literal, Optional
 
 import numpy as np
@@ -12,12 +13,27 @@ import jax
 # Float64 is required for ill-conditioned phylogenetic covariance operations.
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jax import jit
+import jax.numpy as jnp  # noqa: E402
+import jax.scipy as jsp  # noqa: E402
+from jax import jit  # noqa: E402
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson", "gaussian"]
+_NUMERICAL_LINEAR_ALGEBRA_ERRORS = (
+    FloatingPointError,
+    np.linalg.LinAlgError,
+    RuntimeError,
+    ValueError,
+)
+
+
+@dataclass(frozen=True)
+class LinearPredictorInput:
+    x_pheno: Array
+    offset: Array
+    covariates: Optional[Array]
+    L_phylo: Array
+    mask: Array
 
 
 def _log_likelihood(
@@ -286,21 +302,21 @@ def _pql_grad_hess_dynamic(
     return loss_val, grad_val, hess_val
 
 
-def _linear_predictor(params, x_pheno, offset, covariates, L_phylo, mask):
+def _linear_predictor(params: Array, inputs: LinearPredictorInput) -> Array:
     alpha = params[0]
     beta = params[1]
     idx = 2
     cov_term = 0.0
-    if covariates is not None:
-        n_cov = covariates.shape[1]
+    if inputs.covariates is not None:
+        n_cov = inputs.covariates.shape[1]
         gamma = params[idx : idx + n_cov]
-        cov_term = jnp.dot(covariates, gamma)
+        cov_term = jnp.dot(inputs.covariates, gamma)
         idx += n_cov
     log_sigma = params[idx]
     u_raw = params[idx + 1 :]
     sigma_phylo = jnp.exp(log_sigma)
-    u = sigma_phylo * (L_phylo @ (u_raw * mask))
-    return alpha + beta * x_pheno + offset + cov_term + u
+    u = sigma_phylo * (inputs.L_phylo @ (u_raw * inputs.mask))
+    return alpha + beta * inputs.x_pheno + inputs.offset + cov_term + u
 
 
 def _grad_hess_metrics(
@@ -336,7 +352,7 @@ def _grad_hess_metrics(
         e_beta = jnp.zeros((H.shape[0],), dtype=H.dtype).at[1].set(1.0)
         beta_col = jsp.linalg.cho_solve((L_H, True), e_beta)
         var_beta_full = float(beta_col[1])
-    except Exception:
+    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         hess_ok = False
 
     # Profile fallback via Schur complement if full inversion is bad.
@@ -350,8 +366,8 @@ def _grad_hess_metrics(
         S = H_ff - H_fr @ jnp.linalg.solve(H_rr, H_fr.T)
         S_reg = S + jitter * jnp.eye(S.shape[0])
         var_beta_profile = float(jnp.linalg.inv(S_reg)[1, 1])
-    except Exception:
-        pass
+    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        hess_ok = False
 
     # Choose variance: prefer full if finite and not absurdly large.
     if not np.isfinite(var_beta_full) or var_beta_full > 50.0:

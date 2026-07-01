@@ -12,12 +12,16 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
+import jax.numpy as jnp  # noqa: E402
 
-from orthoglmm.solver_fallback import _warm_start
-from orthoglmm.solver_optim import run_pql_optimizer
-from orthoglmm.solver_pql import _linear_predictor, _pql_loss
-from orthoglmm.solver_utils import (
+from orthoglmm.solver_fallback import _warm_start  # noqa: E402
+from orthoglmm.solver_optim import run_pql_optimizer  # noqa: E402
+from orthoglmm.solver_pql import (  # noqa: E402
+    LinearPredictorInput,
+    _linear_predictor,
+    _pql_loss,
+)
+from orthoglmm.solver_utils import (  # noqa: E402
     _calculate_neff_from_cholesky,
     _safe_covariates,
     _safe_mask,
@@ -355,11 +359,13 @@ def _next_bernoulli_working_response(
         return None
     eta = _linear_predictor(
         params,
-        prepared.x,
-        prepared.offset,
-        prepared.covariates,
-        prepared.L,
-        prepared.mask,
+        LinearPredictorInput(
+            x_pheno=prepared.x,
+            offset=prepared.offset,
+            covariates=prepared.covariates,
+            L_phylo=prepared.L,
+            mask=prepared.mask,
+        ),
     )
     mu = jax.nn.sigmoid(jnp.clip(eta, -20.0, 20.0))
     mu = jnp.clip(mu, 1e-5, 1.0 - 1e-5)
