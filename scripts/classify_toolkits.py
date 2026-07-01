@@ -3,13 +3,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from orthoglmm.script_entrypoint import export_script_impl
 
 
-_IMPL = (
-    Path(__file__).resolve().parents[1]
-    / "orthoglmm_script_impl"
-    / "classify_toolkits.py"
-)
+export_script_impl("orthoglmm_script_impl.classify_toolkits", globals())
 
-exec(compile(_IMPL.read_text(encoding="utf-8"), str(_IMPL), "exec"), globals())
+
+if __name__ == "__main__":
+    globals()["main"]()

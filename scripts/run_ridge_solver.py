@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-
-_IMPL = (
-    Path(__file__).resolve().parents[1]
-    / "orthoglmm_script_impl"
-    / "run_ridge_solver.py"
+from orthoglmm.script_entrypoint import (
+    configure_jax_cache,
+    configure_line_buffered_stdout,
+    export_script_impl,
 )
 
-exec(compile(_IMPL.read_text(encoding="utf-8"), str(_IMPL), "exec"), globals())
+
+export_script_impl("orthoglmm_script_impl.run_ridge_solver", globals())
+
+
+def _configure_solver_runtime() -> None:
+    configure_line_buffered_stdout()
+    jax_cache = configure_jax_cache()
+    print(f"[solver] JAX persistent cache: {jax_cache}")
+
+
+if __name__ == "__main__":
+    _configure_solver_runtime()
+    globals()["main"](globals()["build_parser"]().parse_args())
