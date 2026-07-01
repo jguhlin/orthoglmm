@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import re
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -23,6 +22,7 @@ from scipy import stats
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from orthoglmm.matrix_store import MatrixStore
+from orthoglmm.mode_labels import mode_label
 from orthoglmm.pipeline_io import load_prep_bundle
 from orthoglmm.statistics import bh_fdr, mannwhitneyu_greater
 
@@ -106,15 +106,7 @@ def _global_stats(df: pd.DataFrame, og: str) -> dict[str, object]:
 def _mode_prefix(mode: str) -> str:
     """Return a stable prefix for mode-specific output columns."""
 
-    aliases = {
-        "presence_absence": "presence",
-        "copy_number": "copynumber",
-    }
-    mode = str(mode)
-    if mode in aliases:
-        return aliases[mode]
-    prefix = re.sub(r"[^A-Za-z0-9]+", "_", mode.strip().lower()).strip("_")
-    return prefix or "mode"
+    return mode_label(mode)
 
 
 def _empty_clade_stats(prefix: str) -> dict[str, object]:

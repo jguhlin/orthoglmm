@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -21,6 +20,7 @@ from orthoglmm.statistics import (
     two_sided_p_from_z,
     uniform_ks,
 )
+from orthoglmm.mode_labels import DEFAULT_MODE_LABELS, mode_label
 
 CalibratorCurve: TypeAlias = tuple[list[float], list[float]]
 _JSON_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
@@ -125,12 +125,9 @@ def _summary_test_mapping(df: pd.DataFrame) -> tuple[str, dict[str, str]]:
             "gene_copynumber_enrichment": "copynumber",
         }
     if "test_mode" in df.columns:
-        mapping = {
-            "presence_absence": "presence",
-            "copy_number": "copynumber",
-        }
+        mapping = dict(DEFAULT_MODE_LABELS)
         for mode in sorted(df["test_mode"].dropna().astype(str).unique()):
-            mapping.setdefault(mode, _mode_label(mode))
+            mapping.setdefault(mode, mode_label(mode))
         return "test_mode", mapping
     raise KeyError("summary_csv must have `test` or `test_mode` column")
 
@@ -138,15 +135,7 @@ def _summary_test_mapping(df: pd.DataFrame) -> tuple[str, dict[str, str]]:
 def _mode_label(mode: str) -> str:
     """Return a stable, filename-safe label for a solver test mode."""
 
-    aliases = {
-        "presence_absence": "presence",
-        "copy_number": "copynumber",
-    }
-    mode = str(mode)
-    if mode in aliases:
-        return aliases[mode]
-    label = re.sub(r"[^A-Za-z0-9]+", "_", mode.strip().lower()).strip("_")
-    return label or "mode"
+    return mode_label(mode)
 
 
 def _summary_mode_groups(test_map: dict[str, str]) -> list[tuple[str, list[str]]]:
