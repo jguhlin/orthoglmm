@@ -65,8 +65,8 @@ def test_safe_neff_handles_numerical_failures_without_swallowing_interrupts(
 def test_finalize_solver_result_forwards_prepared_state_to_firth(monkeypatch):
     captured = {}
 
-    def fake_apply_firth_refit(**kwargs):
-        captured.update(kwargs)
+    def fake_apply_firth_refit(request):
+        captured["request"] = request
         return FirthCorrection(
             alpha=2.0,
             beta=3.0,
@@ -118,6 +118,7 @@ def test_finalize_solver_result_forwards_prepared_state_to_firth(monkeypatch):
     assert result.beta == 3.0
     assert result.message == "ok|firth_refit"
     assert result.max_grad == 0.2
-    assert captured["x"] is prepared.x
-    assert captured["warm"] is initial.warm_start
-    assert captured["n_cov"] == 0
+    assert captured["request"].data.x is prepared.x
+    assert captured["request"].data.warm is initial.warm_start
+    assert captured["request"].data.n_cov == 0
+    assert captured["request"].stats.beta_hat == pytest.approx(0.2)

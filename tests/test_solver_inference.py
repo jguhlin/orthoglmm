@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from orthoglmm.solver_firth import needs_firth_refit
+from orthoglmm.solver_firth import FirthRefitDecision, needs_firth_refit
 from orthoglmm.solver_inference import (
     beta_variance_from_hessian,
     fixed_effect_stats,
@@ -119,26 +119,30 @@ def test_beta_variance_from_hessian_uses_finite_difference_fallback(monkeypatch)
 
 def test_needs_firth_refit_detects_binary_separation_cell():
     separated = needs_firth_refit(
-        x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-        y=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-        mask=np.ones(6),
-        beta_hat=1.0,
-        se_beta=0.5,
-        z_beta=2.0,
-        hessian_ok=True,
-        max_grad=0.0,
-        grad_tol=1e-3,
+        FirthRefitDecision(
+            x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            y=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            mask=np.ones(6),
+            beta_hat=1.0,
+            se_beta=0.5,
+            z_beta=2.0,
+            hessian_ok=True,
+            max_grad=0.0,
+            grad_tol=1e-3,
+        )
     )
     balanced = needs_firth_refit(
-        x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
-        y=np.array([0.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
-        mask=np.ones(6),
-        beta_hat=1.0,
-        se_beta=0.5,
-        z_beta=2.0,
-        hessian_ok=True,
-        max_grad=0.0,
-        grad_tol=1e-3,
+        FirthRefitDecision(
+            x=np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]),
+            y=np.array([0.0, 1.0, 0.0, 0.0, 1.0, 1.0]),
+            mask=np.ones(6),
+            beta_hat=1.0,
+            se_beta=0.5,
+            z_beta=2.0,
+            hessian_ok=True,
+            max_grad=0.0,
+            grad_tol=1e-3,
+        )
     )
 
     assert separated is True

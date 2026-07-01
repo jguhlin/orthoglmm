@@ -1,7 +1,7 @@
 import numpy as np
 
 from orthoglmm.solver_core import fit_glmm_laplace
-from orthoglmm.solver_firth import _run_firth_refit
+from orthoglmm.solver_firth import FirthRunRequest, _run_firth_refit
 from orthoglmm.solver_smoke import simple_smoke_test
 from orthoglmm.solver_types import SolverOptions
 from orthoglmm.solver_utils import assemble_design_matrix, get_bridge_weights
@@ -150,24 +150,28 @@ def test_firth_padded_design_matches_compact_masked_refit():
     beta0 = np.zeros(3)
 
     compact = _run_firth_refit(
-        x,
-        y,
-        cov,
-        offset,
-        weights,
-        mask,
-        beta0,
-        SolverOptions(firth_padded_design=False, firth_max_iter=60),
+        FirthRunRequest(
+            x=x,
+            y=y,
+            covariates=cov,
+            offset=offset,
+            weights=weights,
+            mask=mask,
+            beta_init=beta0,
+            opts=SolverOptions(firth_padded_design=False, firth_max_iter=60),
+        )
     )
     padded = _run_firth_refit(
-        x,
-        y,
-        cov,
-        offset,
-        weights,
-        mask,
-        beta0,
-        SolverOptions(firth_padded_design=True, firth_max_iter=60),
+        FirthRunRequest(
+            x=x,
+            y=y,
+            covariates=cov,
+            offset=offset,
+            weights=weights,
+            mask=mask,
+            beta_init=beta0,
+            opts=SolverOptions(firth_padded_design=True, firth_max_iter=60),
+        )
     )
 
     assert compact and padded

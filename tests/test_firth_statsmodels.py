@@ -5,7 +5,7 @@ statsmodels = pytest.importorskip("statsmodels.api")
 scipy_opt = pytest.importorskip("scipy.optimize")
 
 from orthoglmm.solver_core import fit_glmm_laplace
-from orthoglmm.solver_firth import _run_firth_refit
+from orthoglmm.solver_firth import FirthRunRequest, _run_firth_refit
 from orthoglmm.solver_types import SolverOptions
 
 
@@ -71,14 +71,18 @@ def test_firth_matches_numpy_objective():
 
     mask = np.ones(n)
     firth_res = _run_firth_refit(
-        x,
-        y,
-        None,
-        np.zeros(n),
-        np.ones(n),
-        mask,
-        np.zeros(2),
-        SolverOptions(use_firth=True, firth_ridge_lambda=0.0, firth_max_iter=60),
+        FirthRunRequest(
+            x=x,
+            y=y,
+            covariates=None,
+            offset=np.zeros(n),
+            weights=np.ones(n),
+            mask=mask,
+            beta_init=np.zeros(2),
+            opts=SolverOptions(
+                use_firth=True, firth_ridge_lambda=0.0, firth_max_iter=60
+            ),
+        )
     )
     assert firth_res and firth_res["success"]
     beta_jax = np.asarray(firth_res["beta"])
@@ -100,14 +104,16 @@ def test_firth_handles_perfect_separation():
 
     mask = np.ones_like(x)
     firth_res = _run_firth_refit(
-        x,
-        y,
-        None,
-        np.zeros_like(x),
-        np.ones_like(x),
-        mask,
-        np.zeros(2),
-        SolverOptions(use_firth=True, firth_max_iter=60),
+        FirthRunRequest(
+            x=x,
+            y=y,
+            covariates=None,
+            offset=np.zeros_like(x),
+            weights=np.ones_like(x),
+            mask=mask,
+            beta_init=np.zeros(2),
+            opts=SolverOptions(use_firth=True, firth_max_iter=60),
+        )
     )
     assert firth_res and firth_res["success"]
     beta = np.asarray(firth_res["beta"])

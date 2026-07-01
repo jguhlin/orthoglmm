@@ -18,7 +18,12 @@ from orthoglmm.solver_fit import (  # noqa: E402
     PqlFitState,
     PreparedFitInputs,
 )
-from orthoglmm.solver_firth import apply_firth_refit  # noqa: E402
+from orthoglmm.solver_firth import (  # noqa: E402
+    FirthRefitData,
+    FirthRefitRequest,
+    FirthRefitStats,
+    apply_firth_refit,
+)
 from orthoglmm.solver_inference import (  # noqa: E402
     beta_variance_from_hessian,
     fixed_effect_stats,
@@ -127,24 +132,30 @@ def finalize_solver_result(
 def _apply_firth_to_effects(request: _FirthEffectRequest) -> _FinalEffects:
     effects = request.effects
     firth = apply_firth_refit(
-        family=request.family,
-        opts=request.opts,
-        alpha_hat=effects.alpha,
-        beta_hat=effects.beta,
-        se_beta=effects.se_beta,
-        z_beta=effects.z_beta,
-        wald_p=effects.wald_p,
-        hessian_ok=request.hessian_ok,
-        max_grad=effects.max_grad,
-        x=request.prepared.x,
-        y=request.prepared.y,
-        mask=request.prepared.mask,
-        warm=request.initial.warm_start,
-        best_np=request.best_np,
-        n_cov=request.prepared.n_covariates,
-        covariates=request.prepared.covariates,
-        offset=request.prepared.offset,
-        weights=request.prepared.weights,
+        FirthRefitRequest(
+            family=request.family,
+            opts=request.opts,
+            stats=FirthRefitStats(
+                alpha_hat=effects.alpha,
+                beta_hat=effects.beta,
+                se_beta=effects.se_beta,
+                z_beta=effects.z_beta,
+                wald_p=effects.wald_p,
+                hessian_ok=request.hessian_ok,
+                max_grad=effects.max_grad,
+            ),
+            data=FirthRefitData(
+                x=request.prepared.x,
+                y=request.prepared.y,
+                mask=request.prepared.mask,
+                warm=request.initial.warm_start,
+                best_np=request.best_np,
+                n_cov=request.prepared.n_covariates,
+                covariates=request.prepared.covariates,
+                offset=request.prepared.offset,
+                weights=request.prepared.weights,
+            ),
+        )
     )
     return _FinalEffects(
         alpha=firth.alpha,
