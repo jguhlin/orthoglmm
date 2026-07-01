@@ -680,16 +680,14 @@ def _orthology_pass_state(
         relaxed_max_multicopy_species=relaxed_max_multicopy_species,
         relaxed_max_multicopy_fraction=relaxed_max_multicopy_fraction,
     )
-    prevalence_pass = bool(
-        np.isfinite(prevalence) and prevalence >= float(min_prevalence)
+    strict_pass, relaxed_pass, orthology_pass = _orthology_filter_flags(
+        prevalence=prevalence,
+        min_prevalence=min_prevalence,
+        max_copy=max_copy,
+        relaxed_max_copy=relaxed_max_copy,
+        n_multicopy_species=n_multicopy_species,
+        allowed_multicopy=allowed_multicopy,
     )
-    strict_pass = bool(prevalence_pass and max_copy <= 1)
-    relaxed_pass = bool(
-        prevalence_pass
-        and max_copy <= int(relaxed_max_copy)
-        and n_multicopy_species <= allowed_multicopy
-    )
-    orthology_pass = bool(strict_pass or relaxed_pass)
     return {
         "n_species_total": n_species,
         "n_species_with_gene": n_species_with_gene,
@@ -702,6 +700,28 @@ def _orthology_pass_state(
         "orthology_filter_pass": orthology_pass,
         "relaxed_orthology_flag": bool(orthology_pass and not strict_pass),
     }
+
+
+def _orthology_filter_flags(
+    *,
+    prevalence: float,
+    min_prevalence: float,
+    max_copy: int,
+    relaxed_max_copy: int,
+    n_multicopy_species: int,
+    allowed_multicopy: int,
+) -> tuple[bool, bool, bool]:
+    prevalence_pass = bool(
+        np.isfinite(prevalence) and prevalence >= float(min_prevalence)
+    )
+    strict_pass = bool(prevalence_pass and max_copy <= 1)
+    relaxed_pass = bool(
+        prevalence_pass
+        and max_copy <= int(relaxed_max_copy)
+        and n_multicopy_species <= allowed_multicopy
+    )
+    orthology_pass = bool(strict_pass or relaxed_pass)
+    return strict_pass, relaxed_pass, orthology_pass
 
 
 def _count_matrix_orthology_failure_row(
