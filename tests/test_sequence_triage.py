@@ -245,19 +245,23 @@ def test_sequence_triage_private_helper_edge_paths():
 
     assert (
         stg._count_matrix_orthology_failure_row(
-            "OG",
-            np.array([1.0]),
-            ["A", "B"],
-            min_prevalence=0.8,
+            stg._CountMatrixOrthologyFailureRequest(
+                og_id="OG",
+                raw_count_vec=np.array([1.0]),
+                species_list=["A", "B"],
+                min_prevalence=0.8,
+            )
         )
         is None
     )
     assert (
         stg._count_matrix_orthology_failure_row(
-            "OG",
-            np.array([1.0, 1.0]),
-            ["A", "B"],
-            min_prevalence=0.8,
+            stg._CountMatrixOrthologyFailureRequest(
+                og_id="OG",
+                raw_count_vec=np.array([1.0, 1.0]),
+                species_list=["A", "B"],
+                min_prevalence=0.8,
+            )
         )
         is None
     )

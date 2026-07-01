@@ -94,6 +94,17 @@ class _SequenceTriageRunContext:
     collect_stem_clades: bool
 
 
+@dataclass(frozen=True)
+class _CountMatrixOrthologyFailureRequest:
+    og_id: str
+    raw_count_vec: np.ndarray
+    species_list: Sequence[str]
+    min_prevalence: float
+    relaxed_max_copy: int = 2
+    relaxed_max_multicopy_species: int = 2
+    relaxed_max_multicopy_fraction: float = 0.0
+
+
 def iter_gene_tree_paths(
     *, glob_expr: str | None = None, list_file: str | None = None
 ) -> list[Path]:
@@ -725,40 +736,48 @@ def _orthology_filter_flags(
 
 
 def _count_matrix_orthology_failure_row(
-    og_id: str,
-    raw_count_vec: np.ndarray,
-    species_list: Sequence[str],
-    *,
-    min_prevalence: float,
-    relaxed_max_copy: int = 2,
-    relaxed_max_multicopy_species: int = 2,
-    relaxed_max_multicopy_fraction: float = 0.0,
+    request: _CountMatrixOrthologyFailureRequest,
 ) -> dict | None:
-    raw = np.asarray(raw_count_vec, dtype=float).reshape(-1)
-    if raw.shape[0] != len(species_list):
+    raw = np.asarray(request.raw_count_vec, dtype=float).reshape(-1)
+    if raw.shape[0] != len(request.species_list):
         return None
     state = _orthology_pass_state(
         raw,
-        min_prevalence=min_prevalence,
-        relaxed_max_copy=relaxed_max_copy,
-        relaxed_max_multicopy_species=relaxed_max_multicopy_species,
-        relaxed_max_multicopy_fraction=relaxed_max_multicopy_fraction,
+        min_prevalence=request.min_prevalence,
+        relaxed_max_copy=request.relaxed_max_copy,
+        relaxed_max_multicopy_species=request.relaxed_max_multicopy_species,
+        relaxed_max_multicopy_fraction=request.relaxed_max_multicopy_fraction,
     )
     if bool(state["orthology_filter_pass"]):
         return None
     n_species = int(state["n_species_total"])
+    return {
+        **_count_matrix_failure_orthology_fields(request, raw, state, n_species),
+        **_missing_alignment_fields(),
+        **_missing_sequence_signal_fields(),
+        **_empty_stem_summary(),
+        **_count_matrix_failure_recommendation_fields(),
+    }
+
+
+def _count_matrix_failure_orthology_fields(
+    request: _CountMatrixOrthologyFailureRequest,
+    raw: np.ndarray,
+    state: dict[str, float | bool | int],
+    n_species: int,
+) -> dict:
     raw_mean_copy, raw_var_copy, raw_constant_nonzero = _raw_copy_metadata(
         raw, n_species
     )
     return {
-        "orthogroup_id": og_id,
+        "orthogroup_id": request.og_id,
         "orthology_filter_pass": False,
         "strict_orthology_filter_pass": bool(state["strict_orthology_filter_pass"]),
         "relaxed_orthology_filter_pass": bool(state["relaxed_orthology_filter_pass"]),
         "relaxed_orthology_flag": bool(state["relaxed_orthology_flag"]),
         "n_multicopy_species": int(state["n_multicopy_species"]),
         "allowed_multicopy_species": int(state["allowed_multicopy_species"]),
-        "multicopy_species": _multicopy_species_label(species_list, raw),
+        "multicopy_species": _multicopy_species_label(request.species_list, raw),
         "one_to_one_gene_copy_flag": bool(np.all(raw == 1.0)),
         "constant_nonzero_copy_flag": bool(np.all(raw > 0.0) and np.nanvar(raw) == 0.0),
         "max_gene_copy": int(state["max_copy"]),
@@ -770,12 +789,22 @@ def _count_matrix_orthology_failure_row(
         "raw_constant_nonzero_copy_flag": raw_constant_nonzero,
         "n_species_total": n_species,
         "n_species_with_gene": int(state["n_species_with_gene"]),
+    }
+
+
+def _missing_alignment_fields() -> dict:
+    return {
         "sequence_fasta": "",
         "length_sd_pass": False,
         "median_aa_length": float("nan"),
         "length_sd": float("nan"),
         "length_sd_fraction": float("nan"),
         "n_lengths": 0,
+    }
+
+
+def _missing_sequence_signal_fields() -> dict:
+    return {
         "rer_mannwhitney_u": float("nan"),
         "rer_mannwhitney_p": float("nan"),
         "rer_fdr": float("nan"),
@@ -792,7 +821,11 @@ def _count_matrix_orthology_failure_row(
         "median_path_rer_negative": float("nan"),
         "sequence_signal_assays": "",
         "best_sequence_signal_fdr": float("nan"),
-        **_empty_stem_summary(),
+    }
+
+
+def _count_matrix_failure_recommendation_fields() -> dict:
+    return {
         "accelerated_rate_flag": False,
         "terminal_branch_mwu_p": float("nan"),
         "topology_convergence_flag": False,
@@ -1991,13 +2024,15 @@ def _sequence_triage_prefilter_row(
     if raw_count_vec is None or context.disable_count_copy_prefilter:
         return None
     return _count_matrix_orthology_failure_row(
-        og_id,
-        raw_count_vec,
-        context.species_list,
-        min_prevalence=context.min_prevalence,
-        relaxed_max_copy=context.relaxed_max_copy,
-        relaxed_max_multicopy_species=context.relaxed_max_multicopy_species,
-        relaxed_max_multicopy_fraction=context.relaxed_max_multicopy_fraction,
+        _CountMatrixOrthologyFailureRequest(
+            og_id=og_id,
+            raw_count_vec=raw_count_vec,
+            species_list=context.species_list,
+            min_prevalence=context.min_prevalence,
+            relaxed_max_copy=context.relaxed_max_copy,
+            relaxed_max_multicopy_species=context.relaxed_max_multicopy_species,
+            relaxed_max_multicopy_fraction=context.relaxed_max_multicopy_fraction,
+        )
     )
 
 
