@@ -9,11 +9,15 @@ import os
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
+_NUMERIC_CONVERSION_ERRORS = (TypeError, ValueError, OverflowError)
+_SUMMARY_COMPUTE_ERRORS = (ArithmeticError, TypeError, ValueError, OverflowError)
+_METRICS_LOAD_ERRORS = (OSError, TypeError, ValueError)
+
 
 def _is_finite(x: Any) -> bool:
     try:
         return math.isfinite(float(x))
-    except Exception:
+    except _NUMERIC_CONVERSION_ERRORS:
         return False
 
 
@@ -26,7 +30,7 @@ def _fmt(x: Any, ndigits: int = 3) -> str:
             return "NaN"
         # Use compact formatting
         return f"{xf:.{ndigits}g}"
-    except Exception:
+    except _NUMERIC_CONVERSION_ERRORS:
         return str(x)
 
 
@@ -40,7 +44,7 @@ def _safe_exp(value: Any) -> Optional[float]:
         return None
     try:
         return math.exp(float(value))
-    except Exception:
+    except _NUMERIC_CONVERSION_ERRORS:
         return None
 
 
@@ -74,7 +78,7 @@ def _tail_probability_line(label: str, value: Any, alpha: float) -> Optional[str
         return None
     try:
         p_value = float(value)
-    except Exception as exc:
+    except _NUMERIC_CONVERSION_ERRORS as exc:
         warnings.warn(
             f"invalid {label} p-value {value!r}: {exc}",
             RuntimeWarning,
@@ -112,7 +116,7 @@ def _ci_bounds(ci_low: Any, ci_high: Any) -> Optional[Tuple[float, float]]:
     try:
         lo = float(ci_low)
         hi = float(ci_high)
-    except Exception:
+    except _NUMERIC_CONVERSION_ERRORS:
         return None
     if math.isnan(lo) or math.isnan(hi):
         return None
@@ -350,7 +354,7 @@ def _append_empirical_gate(
             f"  call (gate: bayes<{_fmt(alpha)} & perm<{_fmt(emp_alpha)}): "
             f"{_empirical_gate_call(bayes_two, p_emp, alpha, emp_alpha)}"
         )
-    except Exception as exc:
+    except _SUMMARY_COMPUTE_ERRORS as exc:
         warnings.warn(
             f"failed to compute empirical gate for {null_key}: {exc}",
             RuntimeWarning,
@@ -387,7 +391,7 @@ def _append_presence_warning(lines: List[str], result: Dict[str, Any]) -> None:
                     "  note: gene prevalence is extreme (<5% or >95%); "
                     "estimates may be sensitive to separation."
                 )
-    except Exception as exc:
+    except _SUMMARY_COMPUTE_ERRORS as exc:
         warnings.warn(
             f"failed to evaluate presence prevalence warning: {exc}",
             RuntimeWarning,
@@ -405,7 +409,7 @@ def _append_copy_warning(lines: List[str], result: Dict[str, Any]) -> None:
                 "  note: copy counts are sparse on average; NB overdispersion may "
                 "drive uncertainty."
             )
-    except Exception as exc:
+    except _SUMMARY_COMPUTE_ERRORS as exc:
         warnings.warn(
             f"failed to evaluate copy-number sparsity warning: {exc}",
             RuntimeWarning,
@@ -559,7 +563,7 @@ def _node_key(n: Dict[str, Any]) -> Tuple[float, float]:
         return (1.0, w)
     try:
         return (float(p), 0.0)
-    except Exception:
+    except _NUMERIC_CONVERSION_ERRORS:
         return (1.0, float("inf"))
 
 
@@ -657,18 +661,27 @@ def _load_lambda_gc(metrics_csv: str) -> Dict[str, float]:
     with open(metrics_csv, "r") as fh:
         rdr = csv.DictReader(fh)
         for row in rdr:
-            test = row.get("test")
-            lam = row.get("lambda_gc")
-            if test and lam:
-                try:
-                    lambdas[test] = float(lam)
-                except Exception as exc:
-                    warnings.warn(
-                        f"invalid lambda_gc for test {test!r}: {lam!r} ({exc})",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
+            item = _lambda_gc_metric(row)
+            if item is not None:
+                test, lam = item
+                lambdas[test] = lam
     return lambdas
+
+
+def _lambda_gc_metric(row: Dict[str, Any]) -> Tuple[str, float] | None:
+    test = row.get("test")
+    lam = row.get("lambda_gc")
+    if not (test and lam):
+        return None
+    try:
+        return str(test), float(lam)
+    except _NUMERIC_CONVERSION_ERRORS as exc:
+        warnings.warn(
+            f"invalid lambda_gc for test {test!r}: {lam!r} ({exc})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
 
 
 def _append_lambda_lines(lines: List[str], lambdas: Dict[str, float]) -> None:
@@ -690,7 +703,7 @@ def _append_calibration(lines: List[str], metrics_csv: Optional[str]) -> None:
                 lines.append("Calibration")
                 lines.append("-----------")
                 _append_lambda_lines(lines, lambdas)
-        except Exception as exc:
+        except _METRICS_LOAD_ERRORS as exc:
             warnings.warn(
                 f"failed to read calibration metrics from {metrics_csv}: {exc}",
                 RuntimeWarning,
