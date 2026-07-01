@@ -5,6 +5,7 @@ from pathlib import Path
 from orthoglmm import provenance
 from orthoglmm.provenance import (
     build_provenance,
+    file_sha256,
     git_state,
     hash_jsonable,
     path_hashes,
@@ -20,6 +21,13 @@ def test_sha256_file_returns_none_for_missing_path_or_directory(tmp_path: Path):
 
     assert sha256_file(tmp_path / "missing.txt") is None
     assert sha256_file(directory) is None
+
+
+def test_file_sha256_hashes_required_existing_file(tmp_path: Path):
+    path = tmp_path / "input.txt"
+    path.write_text("abc\n", encoding="utf-8")
+
+    assert file_sha256(path) == sha256_file(path)
 
 
 def test_hash_jsonable_is_key_order_stable():

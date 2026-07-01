@@ -26,15 +26,20 @@ DEFAULT_ENV_KEYS = (
 )
 
 
-def sha256_file(path: str | Path) -> str | None:
+def file_sha256(path: str | Path) -> str:
     p = Path(path)
-    if not p.exists() or not p.is_file():
-        return None
     h = hashlib.sha256()
     with p.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file(path: str | Path) -> str | None:
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return None
+    return file_sha256(p)
 
 
 def hash_jsonable(payload: object) -> str:

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import glob
-import hashlib
 from importlib.metadata import PackageNotFoundError
 import json
 import math
@@ -19,7 +18,7 @@ from orthoglmm.orthofinder_features import (
     hog_table_paths,
     orthogroups_table_path,
 )
-from orthoglmm.provenance import git_state
+from orthoglmm.provenance import file_sha256, git_state
 
 
 PFAM_RESULT_COLUMNS = [
@@ -64,11 +63,7 @@ def _stable_join(values: Iterable[str]) -> str:
 
 
 def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+    return file_sha256(path)
 
 
 def parse_pfam_domtblout(path: str | Path) -> list[PfamDomainHit]:

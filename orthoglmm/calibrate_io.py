@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import glob
-import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 
 import pandas as pd
+
+from orthoglmm.provenance import file_sha256 as _file_sha256
 
 
 SOLVER_NULL_COLUMNS = [
@@ -194,11 +195,7 @@ def _unlink_existing_tmp(path: Path | None) -> None:
 
 
 def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+    return _file_sha256(path)
 
 
 def write_json_atomic(path: Path, payload: dict[str, object]) -> Path:
