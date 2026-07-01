@@ -108,7 +108,7 @@ def _fresh_hessian_newton_iteration(opts, params, damping, dynamic_args):
         damping,
         *dynamic_args,
     )
-    if loss_new >= loss_prev:
-        return params, damping * 5.0, False
-    new_damping = jnp.maximum(1e-4, damping * 0.5)
-    return new_params, new_damping, float(max_g) < opts.grad_tol
+    if loss_new < loss_prev:
+        new_damping = jnp.maximum(1e-4, damping * 0.5)
+        return new_params, new_damping, float(max_g) < opts.grad_tol
+    return params, damping * 5.0, False
