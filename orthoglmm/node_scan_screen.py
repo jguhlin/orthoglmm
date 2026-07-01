@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
+
+if TYPE_CHECKING:
+    from orthoglmm.node_scan_types import NodeCandidate, NodeScanConfig
 
 
 def _raw_abs_score(y: np.ndarray, mask: np.ndarray) -> float:
@@ -193,47 +198,12 @@ def select_candidates_with_screen(
         return [], {}, 0
 
     backend = str(config.node_screen_backend or "none").lower()
-    screen_meta: dict[int, dict] = {}
     if backend == "none":
-        selected = raw_selected
-        for rank, cand in enumerate(selected, start=1):
-            screen_meta[cand.node_id] = {
-                "screen_beta": float("nan"),
-                "screen_se": float("nan"),
-                "screen_z": float("nan"),
-                "screen_rank": rank,
-                "screen_selected": True,
-            }
+        selected, screen_meta = _none_screen_selection(raw_selected)
     elif backend == "jax-ridge":
-        z_matrix = np.column_stack([cand.mask.astype(float) for cand in raw_selected])
-        beta, se, z_score = jax_ridge_screen_nodes(z_matrix, y_subset, config)
-        order = np.argsort(-np.nan_to_num(np.abs(z_score), nan=-np.inf))
-        topk = int(config.node_screen_topk or 0)
-        if topk > 0:
-            order = order[:topk]
-        selected_indices = set(int(i) for i in order if np.isfinite(z_score[int(i)]))
-        for rank, idx in enumerate(order, start=1):
-            cand = raw_selected[int(idx)]
-            screen_meta[cand.node_id] = {
-                "screen_beta": (
-                    float(beta[int(idx)])
-                    if np.isfinite(beta[int(idx)])
-                    else float("nan")
-                ),
-                "screen_se": (
-                    float(se[int(idx)]) if np.isfinite(se[int(idx)]) else float("nan")
-                ),
-                "screen_z": (
-                    float(z_score[int(idx)])
-                    if np.isfinite(z_score[int(idx)])
-                    else float("nan")
-                ),
-                "screen_rank": rank,
-                "screen_selected": int(idx) in selected_indices,
-            }
-        selected = [
-            raw_selected[i] for i in range(len(raw_selected)) if i in selected_indices
-        ]
+        selected, screen_meta = _jax_ridge_screen_selection(
+            raw_selected, y_subset, config
+        )
     else:
         raise ValueError(
             f"Unsupported node_screen_backend: {config.node_screen_backend}"
@@ -248,6 +218,72 @@ def select_candidates_with_screen(
         screen_meta,
         len(raw_selected),
     )
+
+
+def _none_screen_selection(
+    candidates: list[NodeCandidate],
+) -> tuple[list[NodeCandidate], dict[int, dict]]:
+    screen_meta: dict[int, dict] = {}
+    for rank, cand in enumerate(candidates, start=1):
+        screen_meta[cand.node_id] = {
+            "screen_beta": float("nan"),
+            "screen_se": float("nan"),
+            "screen_z": float("nan"),
+            "screen_rank": rank,
+            "screen_selected": True,
+        }
+    return candidates, screen_meta
+
+
+def _finite_float(value: float) -> float:
+    return float(value) if np.isfinite(value) else float("nan")
+
+
+def _screen_meta_row(
+    *,
+    idx: int,
+    rank: int,
+    selected_indices: set[int],
+    beta: np.ndarray,
+    se: np.ndarray,
+    z_score: np.ndarray,
+) -> dict:
+    return {
+        "screen_beta": _finite_float(beta[idx]),
+        "screen_se": _finite_float(se[idx]),
+        "screen_z": _finite_float(z_score[idx]),
+        "screen_rank": rank,
+        "screen_selected": idx in selected_indices,
+    }
+
+
+def _jax_ridge_screen_selection(
+    candidates: list[NodeCandidate],
+    y_subset: np.ndarray,
+    config: NodeScanConfig,
+) -> tuple[list[NodeCandidate], dict[int, dict]]:
+    z_matrix = np.column_stack([cand.mask.astype(float) for cand in candidates])
+    beta, se, z_score = jax_ridge_screen_nodes(z_matrix, y_subset, config)
+    order = np.argsort(-np.nan_to_num(np.abs(z_score), nan=-np.inf))
+    topk = int(config.node_screen_topk or 0)
+    if topk > 0:
+        order = order[:topk]
+    selected_indices = {int(i) for i in order if np.isfinite(z_score[int(i)])}
+    screen_meta = {
+        candidates[int(idx)].node_id: _screen_meta_row(
+            idx=int(idx),
+            rank=rank,
+            selected_indices=selected_indices,
+            beta=beta,
+            se=se,
+            z_score=z_score,
+        )
+        for rank, idx in enumerate(order, start=1)
+    }
+    selected = [
+        candidates[i] for i in range(len(candidates)) if i in selected_indices
+    ]
+    return selected, screen_meta
 
 
 def select_candidate_subset(

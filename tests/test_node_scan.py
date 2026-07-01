@@ -21,6 +21,7 @@ from orthoglmm.node_scan import (
     run_node_scan_null_shard,
     scan_gene_tree,
     select_candidate_subset,
+    select_candidates_with_screen,
 )
 
 
@@ -138,6 +139,35 @@ def test_prefilter_topk_selects_highest_raw_score_before_solver():
     selected = select_candidate_subset([weak, strong], y, config)
 
     assert [c.node_id for c in selected] == [1]
+
+
+def test_select_candidates_with_none_backend_reports_screen_metadata():
+    y = np.array([1, 1, 0, 0], dtype=float)
+    first = NodeCandidate(1, ("A", "B"), np.array([1, 1, 0, 0], dtype=bool), 2, 2)
+    second = NodeCandidate(2, ("C", "D"), np.array([0, 0, 1, 1], dtype=bool), 2, 2)
+    config = NodeScanConfig(node_screen_backend="none", node_prune_similarity=1.0)
+
+    selected, meta, n_screened = select_candidates_with_screen(
+        [first, second], y, config
+    )
+
+    assert [cand.node_id for cand in selected] == [1, 2]
+    assert n_screened == 2
+    assert meta[1]["screen_rank"] == 1
+    assert meta[2]["screen_rank"] == 2
+    assert meta[1]["screen_selected"] is True
+    assert np.isnan(meta[1]["screen_beta"])
+
+
+def test_select_candidates_with_screen_rejects_unknown_backend():
+    y = np.array([1, 1, 0, 0], dtype=float)
+    candidate = NodeCandidate(
+        1, ("A", "B"), np.array([1, 1, 0, 0], dtype=bool), 2, 2
+    )
+    config = NodeScanConfig(node_screen_backend="bad-backend")
+
+    with pytest.raises(ValueError, match="Unsupported node_screen_backend"):
+        select_candidates_with_screen([candidate], y, config)
 
 
 def _numpy_ridge_screen(
