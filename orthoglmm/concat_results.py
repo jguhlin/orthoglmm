@@ -1,7 +1,6 @@
 import argparse
 from dataclasses import dataclass
 import glob
-import json
 import os
 import warnings
 from pathlib import Path
@@ -32,6 +31,7 @@ from orthoglmm.concat_nodes import (
     _append_node_lambda,
     _process_nodes_df,
 )
+from orthoglmm.result_json import load_result_json
 
 __all__ = [
     "_CHI2_MEDIAN_1DF",
@@ -130,11 +130,7 @@ _DETERMINISTIC_MAIN_MODELS = {"presence", "copynumber"}
 
 
 def load_json(path: Path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception as e:
-        return {"orthogroup_id": path.stem, "error": str(e)}
+    return load_result_json(path)
 
 
 def summarize_main_tests_deterministic(

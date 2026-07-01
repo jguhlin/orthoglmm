@@ -8,17 +8,14 @@ Usage:
 
 import argparse
 import glob
-import json
 from pathlib import Path
 import pandas as pd
 
+from orthoglmm.result_json import load_result_json
+
 
 def load(path: Path) -> dict:
-    try:
-        with open(path) as fh:
-            return json.load(fh)
-    except Exception as e:
-        return {"orthogroup_id": path.stem, "error": str(e)}
+    return load_result_json(path)
 
 
 def rows_from_files(files: list[Path]) -> list[dict]:
