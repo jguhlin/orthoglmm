@@ -8,6 +8,7 @@ kept separate so optimization paths can stay focused.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
@@ -16,10 +17,56 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
-import jax.scipy as jsp
+import jax.numpy as jnp  # noqa: E402
+import jax.scipy as jsp  # noqa: E402
 
 Array = jax.Array
+
+
+@dataclass(frozen=True)
+class SolverPaddingInput:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: Optional[np.ndarray]
+    covariates: Optional[np.ndarray]
+    weights: Optional[np.ndarray]
+    pad_to_n: Optional[int]
+
+
+@dataclass(frozen=True)
+class PaddedSolverInput:
+    x: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+    offset: np.ndarray
+    covariates: Optional[np.ndarray]
+    weights: np.ndarray
+    mask: np.ndarray
+
+    def as_tuple(
+        self,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        Optional[np.ndarray],
+        np.ndarray,
+        np.ndarray,
+    ]:
+        return (
+            self.x,
+            self.y,
+            self.P_cov,
+            self.offset,
+            self.covariates,
+            self.weights,
+            self.mask,
+        )
+
+    def __iter__(self):
+        return iter(self.as_tuple())
 
 
 def assemble_design_matrix(
@@ -155,85 +202,100 @@ def _safe_covariates(
     return cov, int(cov.shape[1])
 
 
-def _pad_inputs_for_solver(
-    x: np.ndarray,
-    y: np.ndarray,
-    P_cov: np.ndarray,
-    offset: Optional[np.ndarray],
-    covariates: Optional[np.ndarray],
-    weights: Optional[np.ndarray],
-    pad_to_n: Optional[int],
-) -> tuple[
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    np.ndarray,
-    Optional[np.ndarray],
-    np.ndarray,
-    np.ndarray,
-]:
-    x_arr = np.asarray(x, dtype=np.float64).reshape(-1)
-    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+def _optional_vector(vec: Optional[np.ndarray], n: int, fill: float) -> np.ndarray:
+    if vec is None:
+        return np.full(n, fill, dtype=np.float64)
+    arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+    if arr.shape[0] != n:
+        raise ValueError(f"Vector length {arr.shape[0]} does not match n={n}")
+    return arr
+
+
+def _optional_covariate_matrix(
+    covariates: Optional[np.ndarray], n: int
+) -> Optional[np.ndarray]:
+    if covariates is None:
+        return None
+    cov = np.asarray(covariates, dtype=np.float64)
+    if cov.ndim == 1:
+        cov = cov.reshape(-1, 1)
+    if cov.shape[0] != n:
+        raise ValueError(f"covariates shape {cov.shape} does not match n={n}")
+    return cov
+
+
+def _checked_covariance(P_cov: np.ndarray, n: int) -> np.ndarray:
+    P_arr = np.asarray(P_cov, dtype=np.float64)
+    if P_arr.shape[0] != n or P_arr.shape[1] != n:
+        raise ValueError(f"Covariance shape {P_arr.shape} does not match n={n}")
+    return P_arr
+
+
+def _pad_vector(vec: np.ndarray, pad_target: int, fill: float) -> np.ndarray:
+    if vec.shape[0] == pad_target:
+        return vec
+    pad_len = pad_target - vec.shape[0]
+    pad_block = np.full(pad_len, fill, dtype=vec.dtype)
+    return np.concatenate([vec, pad_block], axis=0)
+
+
+def _pad_covariates(
+    covariates: Optional[np.ndarray], pad_target: int
+) -> Optional[np.ndarray]:
+    if covariates is None:
+        return None
+    pad_rows = pad_target - covariates.shape[0]
+    if pad_rows <= 0:
+        return covariates
+    pad_block = np.zeros((pad_rows, covariates.shape[1]), dtype=covariates.dtype)
+    return np.vstack([covariates, pad_block])
+
+
+def _pad_covariance(P_cov: np.ndarray, n: int, pad_target: int) -> np.ndarray:
+    P_pad = np.eye(pad_target, dtype=np.float64)
+    P_pad[:n, :n] = P_cov
+    return P_pad
+
+
+def _pad_inputs_for_solver(inputs: SolverPaddingInput) -> PaddedSolverInput:
+    x_arr = np.asarray(inputs.x, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(inputs.y, dtype=np.float64).reshape(-1)
     if x_arr.shape[0] != y_arr.shape[0]:
         raise ValueError("x_pheno and y must have the same length")
     n = x_arr.shape[0]
 
-    def _prep_vec(vec: Optional[np.ndarray], fill: float) -> np.ndarray:
-        if vec is None:
-            base = np.full(n, fill, dtype=np.float64)
-        else:
-            arr = np.asarray(vec, dtype=np.float64).reshape(-1)
-            if arr.shape[0] != n:
-                raise ValueError(f"Vector length {arr.shape[0]} does not match n={n}")
-            base = arr
-        return base
+    offset_arr = _optional_vector(inputs.offset, n, 0.0)
+    weights_arr = _optional_vector(inputs.weights, n, 1.0)
+    cov_arr = _optional_covariate_matrix(inputs.covariates, n)
+    P_arr = _checked_covariance(inputs.P_cov, n)
 
-    offset_arr = _prep_vec(offset, 0.0)
-    weights_arr = _prep_vec(weights, 1.0)
-    cov_arr = None
-    if covariates is not None:
-        cov_np = np.asarray(covariates, dtype=np.float64)
-        if cov_np.ndim == 1:
-            cov_np = cov_np.reshape(-1, 1)
-        if cov_np.shape[0] != n:
-            raise ValueError(f"covariates shape {cov_np.shape} does not match n={n}")
-        cov_arr = cov_np
-
-    P_arr = np.asarray(P_cov, dtype=np.float64)
-    if P_arr.shape[0] != n or P_arr.shape[1] != n:
-        raise ValueError(f"Covariance shape {P_arr.shape} does not match n={n}")
-
-    if pad_to_n is None or int(pad_to_n) == n:
+    if inputs.pad_to_n is None or int(inputs.pad_to_n) == n:
         mask = np.ones(n, dtype=np.float64)
-        return x_arr, y_arr, P_arr, offset_arr, cov_arr, weights_arr, mask
+        return PaddedSolverInput(
+            x=x_arr,
+            y=y_arr,
+            P_cov=P_arr,
+            offset=offset_arr,
+            covariates=cov_arr,
+            weights=weights_arr,
+            mask=mask,
+        )
 
-    pad_target = int(pad_to_n)
+    pad_target = int(inputs.pad_to_n)
     if pad_target < n:
         raise ValueError(f"pad_to_n={pad_target} smaller than current n={n}")
 
-    def _pad_vec(vec: np.ndarray, fill: float) -> np.ndarray:
-        if vec.shape[0] == pad_target:
-            return vec
-        pad_len = pad_target - vec.shape[0]
-        pad_block = np.full(pad_len, fill, dtype=vec.dtype)
-        return np.concatenate([vec, pad_block], axis=0)
-
-    x_pad = _pad_vec(x_arr, 0.0)
-    y_pad = _pad_vec(y_arr, 0.0)
-    offset_pad = _pad_vec(offset_arr, 0.0)
-    weights_pad = _pad_vec(weights_arr, 0.0)
-    cov_pad = cov_arr
-    if cov_pad is not None:
-        pad_rows = pad_target - cov_pad.shape[0]
-        if pad_rows > 0:
-            cov_pad = np.vstack(
-                [cov_pad, np.zeros((pad_rows, cov_pad.shape[1]), dtype=cov_pad.dtype)]
-            )
     mask = np.zeros(pad_target, dtype=np.float64)
     mask[:n] = 1.0
-    P_pad = np.eye(pad_target, dtype=np.float64)
-    P_pad[:n, :n] = P_arr
-    return x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask
+    return PaddedSolverInput(
+        x=_pad_vector(x_arr, pad_target, 0.0),
+        y=_pad_vector(y_arr, pad_target, 0.0),
+        P_cov=_pad_covariance(P_arr, n, pad_target),
+        offset=_pad_vector(offset_arr, pad_target, 0.0),
+        covariates=_pad_covariates(cov_arr, pad_target),
+        weights=_pad_vector(weights_arr, pad_target, 0.0),
+        mask=mask,
+    )
 
 
 def _zscore(x: Array, mask: Array) -> Array:

@@ -7,6 +7,7 @@ from orthoglmm.solver_firth import _build_firth_design
 from orthoglmm.solver_smoke import pad_to_length
 from orthoglmm.solver_types import _ci_from_beta
 from orthoglmm.solver_utils import (
+    SolverPaddingInput,
     _pad_inputs_for_solver,
     _safe_covariates,
     _safe_mask,
@@ -19,6 +20,7 @@ from orthoglmm.solver_utils import (
 )
 
 solver = SimpleNamespace(
+    SolverPaddingInput=SolverPaddingInput,
     assemble_design_matrix=assemble_design_matrix,
     _build_firth_design=_build_firth_design,
     _ci_from_beta=_ci_from_beta,
@@ -32,6 +34,16 @@ solver = SimpleNamespace(
     calculate_neff_from_cov=calculate_neff_from_cov,
     find_optimal_rho=find_optimal_rho,
 )
+
+
+def _padding_input(**overrides):
+    defaults = {
+        "offset": None,
+        "covariates": None,
+        "weights": None,
+        "pad_to_n": None,
+    }
+    return solver.SolverPaddingInput(**(defaults | overrides))
 
 
 def test_assemble_design_matrix_covariate_shapes_and_errors():
@@ -78,13 +90,13 @@ def test_firth_design_ci_and_solver_padding_helpers():
     assert odds_low < odds_mid < odds_high
 
     padded = solver._pad_inputs_for_solver(
-        x=np.array([1.0, 0.0]),
-        y=np.array([0.0, 1.0]),
-        P_cov=np.eye(2),
-        offset=None,
-        covariates=np.array([2.0, 3.0]),
-        weights=None,
-        pad_to_n=4,
+        _padding_input(
+            x=np.array([1.0, 0.0]),
+            y=np.array([0.0, 1.0]),
+            P_cov=np.eye(2),
+            covariates=np.array([2.0, 3.0]),
+            pad_to_n=4,
+        )
     )
     x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask_pad = padded
     np.testing.assert_allclose(x_pad, [1.0, 0.0, 0.0, 0.0])
@@ -98,23 +110,20 @@ def test_firth_design_ci_and_solver_padding_helpers():
 
     with pytest.raises(ValueError, match="same length"):
         solver._pad_inputs_for_solver(
-            np.array([1.0]),
-            np.array([1.0, 2.0]),
-            np.eye(1),
-            None,
-            None,
-            None,
-            None,
+            _padding_input(
+                x=np.array([1.0]),
+                y=np.array([1.0, 2.0]),
+                P_cov=np.eye(1),
+            )
         )
     with pytest.raises(ValueError, match="smaller than current"):
         solver._pad_inputs_for_solver(
-            np.array([1.0, 2.0]),
-            np.array([1.0, 2.0]),
-            np.eye(2),
-            None,
-            None,
-            None,
-            1,
+            _padding_input(
+                x=np.array([1.0, 2.0]),
+                y=np.array([1.0, 2.0]),
+                P_cov=np.eye(2),
+                pad_to_n=1,
+            )
         )
 
 

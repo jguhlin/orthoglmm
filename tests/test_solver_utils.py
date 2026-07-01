@@ -4,6 +4,16 @@ import pytest
 from orthoglmm import solver_utils as utils
 
 
+def _padding_input(**overrides):
+    defaults = {
+        "offset": None,
+        "covariates": None,
+        "weights": None,
+        "pad_to_n": None,
+    }
+    return utils.SolverPaddingInput(**(defaults | overrides))
+
+
 def test_assemble_design_matrix_combines_busco_and_covariates():
     phenotype = np.array([1.0, 0.0, 1.0])
     busco = np.array([0.9, 0.8, 0.7])
@@ -39,13 +49,15 @@ def test_array_content_cache_key_is_content_based_for_same_shape_arrays():
 
 def test_pad_inputs_for_solver_extends_arrays_and_masks_padding():
     x, y, p_cov, offset, covariates, weights, mask = utils._pad_inputs_for_solver(
-        np.array([1.0, 2.0]),
-        np.array([0.0, 1.0]),
-        np.array([[1.0, 0.2], [0.2, 1.0]]),
-        offset=np.array([0.5, 0.6]),
-        covariates=np.array([[3.0], [4.0]]),
-        weights=np.array([1.0, 2.0]),
-        pad_to_n=4,
+        _padding_input(
+            x=np.array([1.0, 2.0]),
+            y=np.array([0.0, 1.0]),
+            P_cov=np.array([[1.0, 0.2], [0.2, 1.0]]),
+            offset=np.array([0.5, 0.6]),
+            covariates=np.array([[3.0], [4.0]]),
+            weights=np.array([1.0, 2.0]),
+            pad_to_n=4,
+        )
     )
 
     np.testing.assert_allclose(x, [1.0, 2.0, 0.0, 0.0])
@@ -59,7 +71,12 @@ def test_pad_inputs_for_solver_extends_arrays_and_masks_padding():
 
     with pytest.raises(ValueError, match="smaller than current"):
         utils._pad_inputs_for_solver(
-            np.ones(3), np.ones(3), np.eye(3), None, None, None, pad_to_n=2
+            _padding_input(
+                x=np.ones(3),
+                y=np.ones(3),
+                P_cov=np.eye(3),
+                pad_to_n=2,
+            )
         )
 
 

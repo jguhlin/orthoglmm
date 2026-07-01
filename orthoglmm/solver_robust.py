@@ -12,17 +12,24 @@ import jax.random as jr
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
+import jax.numpy as jnp  # noqa: E402
 
-from orthoglmm.solver_core import fit_glmm_laplace
-from orthoglmm.solver_fallback import _ridge_logistic_beta_se, solve_ridge_fallback
-from orthoglmm.solver_types import SolverOptions
-from orthoglmm.solver_utils import (
+from orthoglmm.solver_core import fit_glmm_laplace  # noqa: E402
+from orthoglmm.solver_fallback import (  # noqa: E402
+    _ridge_logistic_beta_se,
+    solve_ridge_fallback,
+)
+from orthoglmm.solver_types import SolverOptions  # noqa: E402
+from orthoglmm.solver_utils import (  # noqa: E402
+    SolverPaddingInput,
     _array_content_cache_key,
     _pad_inputs_for_solver,
     calculate_neff_from_cov,
 )
-from orthoglmm.statistics import covariance_to_correlation, rank_inverse_normal
+from orthoglmm.statistics import (  # noqa: E402
+    covariance_to_correlation,
+    rank_inverse_normal,
+)
 
 Family = Literal["bernoulli", "poisson", "gaussian"]
 
@@ -324,13 +331,15 @@ def _prepare_padded_pql_inputs(
 ) -> PaddedPqlInputs:
     x_pad, y_pad, P_pad, offset_pad, cov_pad, weights_pad, mask_pad = (
         _pad_inputs_for_solver(
-            robust.x,
-            robust.y,
-            P_blend,
-            robust.offset,
-            robust.covariates,
-            robust.weights,
-            pad_to_n,
+            SolverPaddingInput(
+                x=robust.x,
+                y=robust.y,
+                P_cov=P_blend,
+                offset=robust.offset,
+                covariates=robust.covariates,
+                weights=robust.weights,
+                pad_to_n=pad_to_n,
+            )
         )
     )
     pql_dim = int(
