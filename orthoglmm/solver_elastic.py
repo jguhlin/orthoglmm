@@ -57,6 +57,25 @@ class ElasticSolverCall:
     options: SolverOptions | None = None
 
 
+@dataclass(frozen=True)
+class ElasticPreparedInputs:
+    opts: SolverOptions
+    elastic_kernel: object
+    branch_penalty_weight: float
+    family: Family
+    x: Array
+    y: Array
+    offset: Array | None
+    mask: Array
+    covariates: Array | None
+    weights: Array
+    n_covariates: int
+    n_branches: int
+    init_params: Array
+    ridge_lambda_cov: float
+    focal_lambda_base: float
+
+
 def _required_elastic_arg(name: str, value):
     if value is None:
         raise TypeError(f"missing required argument: {name}")
@@ -88,6 +107,146 @@ def _elastic_call_from_options(
     return call
 
 
+def _initial_branch_scalars(call: ElasticSolverCall) -> Array:
+    elastic_kernel = call.elastic_kernel
+    if call.init_branch_scalars is None:
+        return jnp.asarray(elastic_kernel.init_scalars(), dtype=jnp.float64)
+    log_branch_scalars_init = jnp.asarray(
+        call.init_branch_scalars, dtype=jnp.float64
+    )
+    if log_branch_scalars_init.shape[0] != elastic_kernel.n_branches:
+        raise ValueError(
+            f"Expected {elastic_kernel.n_branches} branch scalars, "
+            f"got {log_branch_scalars_init.shape[0]}"
+        )
+    return log_branch_scalars_init
+
+
+def _standardized_elastic_predictors(
+    x: Array,
+    covariates: Array | None,
+    mask: Array,
+    opts: SolverOptions,
+) -> tuple[Array, Array | None]:
+    if not opts.standardize:
+        return x, covariates
+    x_out = _zscore(x, mask)
+    if covariates is None:
+        return x_out, None
+    cov_cols = [_zscore(covariates[:, j], mask) for j in range(covariates.shape[1])]
+    return x_out, jnp.stack(cov_cols, axis=1)
+
+
+def _initial_elastic_residuals(warm: np.ndarray, x: Array, y: Array, family: Family):
+    eta_fixed = warm[0] + warm[1] * np.asarray(x)
+    if family == "bernoulli":
+        mu = 1.0 / (1.0 + np.exp(-eta_fixed))
+        return np.asarray(y) - mu
+    if family == "poisson":
+        mu = np.exp(eta_fixed)
+        return np.asarray(y) - mu
+    return jnp.zeros_like(x)
+
+
+def _elastic_initial_params(
+    *,
+    warm: np.ndarray,
+    covariates: Array | None,
+    residuals: Array | np.ndarray,
+    log_branch_scalars_init: Array,
+) -> Array:
+    gamma_init = (
+        jnp.zeros((covariates.shape[1],), dtype=jnp.float64)
+        if covariates is not None
+        else jnp.array([], dtype=jnp.float64)
+    )
+    return jnp.concatenate(
+        [
+            jnp.asarray(warm[0:1]),
+            jnp.asarray(warm[1:2]),
+            gamma_init,
+            jnp.array([-1.0]),
+            log_branch_scalars_init,
+            jnp.asarray(0.1 * residuals, dtype=jnp.float64),
+        ]
+    )
+
+
+def _validate_elastic_dimension(init_params: Array, opts: SolverOptions) -> None:
+    elastic_dim = int(init_params.shape[0])
+    if opts.max_pql_dim <= 0 or elastic_dim <= int(opts.max_pql_dim):
+        return
+    raise ValueError(
+        "Elastic solver parameter dimension "
+        f"{elastic_dim} exceeds max_pql_dim={int(opts.max_pql_dim)}. "
+        "The elastic path forms dense Hessians over fixed effects, branch "
+        "scalars, and random effects; raise max_pql_dim explicitly for "
+        "small pilot runs."
+    )
+
+
+def _prepare_elastic_inputs(call: ElasticSolverCall) -> ElasticPreparedInputs:
+    opts = call.options or SolverOptions()
+    elastic_kernel = call.elastic_kernel
+    family = call.family
+
+    x_raw = jnp.asarray(call.x_pheno, dtype=jnp.float64)
+    y_raw = jnp.asarray(call.y, dtype=jnp.float64)
+    n_raw = x_raw.shape[0]
+
+    if elastic_kernel.n_nodes != n_raw:
+        raise ValueError(
+            f"Elastic kernel has {elastic_kernel.n_nodes} nodes "
+            f"but data has {n_raw} observations. "
+            f"These should match for tip-only data."
+        )
+
+    offset_arr = _safe_offset(call.offset, n_raw)
+    mask_arr = _safe_mask(call.mask, n_raw)
+    cov_arr, _ = _safe_covariates(call.covariates, n_raw)
+    weights_arr = _safe_weights(call.weights, n_raw)
+    log_branch_scalars_init = _initial_branch_scalars(call)
+    x, cov_used = _standardized_elastic_predictors(
+        x_raw, cov_arr, mask_arr, opts
+    )
+    n_cov_used = int(cov_used.shape[1]) if cov_used is not None else 0
+
+    mask_np = np.asarray(mask_arr)
+    warm = _warm_start(
+        np.asarray(x)[mask_np > 0], np.asarray(y_raw)[mask_np > 0], family
+    )
+    residuals = _initial_elastic_residuals(warm, x, y_raw, family)
+    init_params = _elastic_initial_params(
+        warm=warm,
+        covariates=cov_used,
+        residuals=residuals,
+        log_branch_scalars_init=log_branch_scalars_init,
+    )
+    _validate_elastic_dimension(init_params, opts)
+
+    return ElasticPreparedInputs(
+        opts=opts,
+        elastic_kernel=elastic_kernel,
+        branch_penalty_weight=call.branch_penalty_weight,
+        family=family,
+        x=x,
+        y=y_raw,
+        offset=offset_arr,
+        mask=mask_arr,
+        covariates=cov_used,
+        weights=weights_arr,
+        n_covariates=n_cov_used,
+        n_branches=elastic_kernel.n_branches,
+        init_params=init_params,
+        ridge_lambda_cov=float(opts.ridge_lambda),
+        focal_lambda_base=float(
+            opts.focal_ridge_lambda
+            if family == "bernoulli"
+            else (opts.focal_ridge_lambda_poisson or opts.ridge_lambda)
+        ),
+    )
+
+
 def fit_glmm_laplace_elastic(
     x_pheno: Array | np.ndarray | ElasticSolverCall,
     y: Array | np.ndarray | None = None,
@@ -111,106 +270,22 @@ def _fit_glmm_laplace_elastic_call(call: ElasticSolverCall) -> ElasticSolverResu
             "Ensure orthoglmm.elastic_phylo can be imported."
         )
 
-    opts = call.options or SolverOptions()
-
-    elastic_kernel = call.elastic_kernel
-    branch_penalty_weight = call.branch_penalty_weight
-    family = call.family
-
-    x_raw = jnp.asarray(call.x_pheno, dtype=jnp.float64)
-    y_raw = jnp.asarray(call.y, dtype=jnp.float64)
-    n_raw = x_raw.shape[0]
-
-    offset_arr = _safe_offset(call.offset, n_raw)
-    mask_arr = _safe_mask(call.mask, n_raw)
-    cov_arr, n_cov = _safe_covariates(call.covariates, n_raw)
-    weights_arr = _safe_weights(call.weights, n_raw)
-
-    if elastic_kernel.n_nodes != n_raw:
-        raise ValueError(
-            f"Elastic kernel has {elastic_kernel.n_nodes} nodes "
-            f"but data has {n_raw} observations. "
-            f"These should match for tip-only data."
-        )
-
-    if call.init_branch_scalars is None:
-        log_branch_scalars_init = jnp.asarray(
-            elastic_kernel.init_scalars(), dtype=jnp.float64
-        )
-    else:
-        log_branch_scalars_init = jnp.asarray(
-            call.init_branch_scalars, dtype=jnp.float64
-        )
-        if log_branch_scalars_init.shape[0] != elastic_kernel.n_branches:
-            raise ValueError(
-                f"Expected {elastic_kernel.n_branches} branch scalars, "
-                f"got {log_branch_scalars_init.shape[0]}"
-            )
-
-    n_branches = elastic_kernel.n_branches
-
-    x = x_raw
-    y_arr = y_raw
-    cov_used = cov_arr
-    weights_used = weights_arr
-
-    if opts.standardize:
-        x = _zscore(x, mask_arr)
-        if cov_used is not None:
-            cov_cols = []
-            for j in range(cov_used.shape[1]):
-                cov_cols.append(_zscore(cov_used[:, j], mask_arr))
-            cov_used = jnp.stack(cov_cols, axis=1)
-
-    n_cov_used = int(cov_used.shape[1]) if cov_used is not None else 0
-
-    mask_np = np.asarray(mask_arr)
-    warm = _warm_start(
-        np.asarray(x)[mask_np > 0], np.asarray(y_arr)[mask_np > 0], family
-    )
-
-    eta_fixed = warm[0] + warm[1] * np.asarray(x)
-    if family == "bernoulli":
-        mu = 1.0 / (1.0 + np.exp(-eta_fixed))
-        residuals = np.asarray(y_arr) - mu
-    elif family == "poisson":
-        mu = np.exp(eta_fixed)
-        residuals = np.asarray(y_arr) - mu
-    else:
-        residuals = jnp.zeros_like(x)
-    u_init = 0.1 * residuals
-    gamma_init = (
-        jnp.zeros((n_cov,), dtype=jnp.float64)
-        if cov_used is not None
-        else jnp.array([], dtype=jnp.float64)
-    )
-
-    init_params = jnp.concatenate(
-        [
-            jnp.asarray(warm[0:1]),
-            jnp.asarray(warm[1:2]),
-            gamma_init,
-            jnp.array([-1.0]),
-            log_branch_scalars_init,
-            jnp.asarray(u_init, dtype=jnp.float64),
-        ]
-    )
-    elastic_dim = int(init_params.shape[0])
-    if opts.max_pql_dim > 0 and elastic_dim > int(opts.max_pql_dim):
-        raise ValueError(
-            "Elastic solver parameter dimension "
-            f"{elastic_dim} exceeds max_pql_dim={int(opts.max_pql_dim)}. "
-            "The elastic path forms dense Hessians over fixed effects, branch "
-            "scalars, and random effects; raise max_pql_dim explicitly for "
-            "small pilot runs."
-        )
-
-    ridge_lambda_cov = float(opts.ridge_lambda)
-    focal_lambda_base = float(
-        opts.focal_ridge_lambda
-        if family == "bernoulli"
-        else (opts.focal_ridge_lambda_poisson or opts.ridge_lambda)
-    )
+    prepared = _prepare_elastic_inputs(call)
+    opts = prepared.opts
+    elastic_kernel = prepared.elastic_kernel
+    branch_penalty_weight = prepared.branch_penalty_weight
+    family = prepared.family
+    x = prepared.x
+    y_arr = prepared.y
+    offset_arr = prepared.offset
+    mask_arr = prepared.mask
+    cov_used = prepared.covariates
+    weights_used = prepared.weights
+    n_cov_used = prepared.n_covariates
+    n_branches = prepared.n_branches
+    init_params = prepared.init_params
+    ridge_lambda_cov = prepared.ridge_lambda_cov
+    focal_lambda_base = prepared.focal_lambda_base
 
     def _pql_loss_elastic(
         params,
