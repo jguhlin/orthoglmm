@@ -87,12 +87,7 @@ class _SequenceTriageRunContext:
     relaxed_max_multicopy_species: int
     relaxed_max_multicopy_fraction: float
     disable_count_copy_prefilter: bool
-    stem_min_clade_size: int
-    stem_min_out_size: int
-    stem_min_positive_count: int
-    stem_min_positive_fraction: float
-    stem_null_perms: int
-    stem_seed: int
+    stem_config: _StemScanConfig
     collect_stem_clades: bool
 
 
@@ -105,6 +100,25 @@ class _CountMatrixOrthologyFailureRequest:
     relaxed_max_copy: int = 2
     relaxed_max_multicopy_species: int = 2
     relaxed_max_multicopy_fraction: float = 0.0
+
+
+def _stem_scan_config(
+    *,
+    min_clade_size: int,
+    min_out_size: int,
+    min_positive_count: int,
+    min_positive_fraction: float,
+    null_perms: int,
+    seed: int,
+) -> _StemScanConfig:
+    return _StemScanConfig(
+        min_clade_size=int(min_clade_size),
+        min_out_size=int(min_out_size),
+        min_positive_count=int(min_positive_count),
+        min_positive_fraction=float(min_positive_fraction),
+        null_perms=int(null_perms),
+        seed=int(seed),
+    )
 
 
 def load_species_tree(path: str | Path) -> dendropy.Tree:
@@ -1498,6 +1512,7 @@ def triage_gene_tree(
     raw_count_vec: np.ndarray | None = None,
     species_terminal_lengths: dict[str, float] | None = None,
     species_path_lengths: dict[str, float] | None = None,
+    _stem_config: _StemScanConfig | None = None,
     rate_alpha: float | None = None,
     lambda_delta: float | None = None,
 ) -> dict:
@@ -1587,13 +1602,13 @@ def triage_gene_tree(
         rer_epsilon=rer_epsilon,
         diagnostics=diagnostics,
     )
-    stem_config = _StemScanConfig(
-        min_clade_size=int(stem_min_clade_size),
-        min_out_size=int(stem_min_out_size),
-        min_positive_count=int(stem_min_positive_count),
-        min_positive_fraction=float(stem_min_positive_fraction),
-        null_perms=int(stem_null_perms),
-        seed=int(stem_seed),
+    stem_config = _stem_config or _stem_scan_config(
+        min_clade_size=stem_min_clade_size,
+        min_out_size=stem_min_out_size,
+        min_positive_count=stem_min_positive_count,
+        min_positive_fraction=stem_min_positive_fraction,
+        null_perms=stem_null_perms,
+        seed=stem_seed,
     )
     stem_summary, stem_rows = _stem_scan_summary(
         og_id=og_id,
@@ -1891,6 +1906,14 @@ def run_sequence_triage(
     tree_paths = iter_gene_tree_paths(
         glob_expr=gene_tree_glob, list_file=gene_tree_list
     )
+    stem_config = _stem_scan_config(
+        min_clade_size=stem_min_clade_size,
+        min_out_size=stem_min_out_size,
+        min_positive_count=stem_min_positive_count,
+        min_positive_fraction=stem_min_positive_fraction,
+        null_perms=stem_null_perms,
+        seed=stem_seed,
+    )
     count_store, raw_counts_by_og = _count_context(
         count_matrix=count_matrix,
         count_matrix_cache=count_matrix_cache,
@@ -1917,12 +1940,7 @@ def run_sequence_triage(
             relaxed_max_multicopy_species=relaxed_max_multicopy_species,
             relaxed_max_multicopy_fraction=relaxed_max_multicopy_fraction,
             disable_count_copy_prefilter=disable_count_copy_prefilter,
-            stem_min_clade_size=stem_min_clade_size,
-            stem_min_out_size=stem_min_out_size,
-            stem_min_positive_count=stem_min_positive_count,
-            stem_min_positive_fraction=stem_min_positive_fraction,
-            stem_null_perms=stem_null_perms,
-            stem_seed=stem_seed,
+            stem_config=stem_config,
             collect_stem_clades=stem_clades_csv is not None,
         )
     )
@@ -1978,16 +1996,11 @@ def _sequence_triage_row_for_path(
         relaxed_max_copy=context.relaxed_max_copy,
         relaxed_max_multicopy_species=context.relaxed_max_multicopy_species,
         relaxed_max_multicopy_fraction=context.relaxed_max_multicopy_fraction,
-        stem_min_clade_size=context.stem_min_clade_size,
-        stem_min_out_size=context.stem_min_out_size,
-        stem_min_positive_count=context.stem_min_positive_count,
-        stem_min_positive_fraction=context.stem_min_positive_fraction,
-        stem_null_perms=context.stem_null_perms,
-        stem_seed=context.stem_seed,
         stem_clade_rows=stem_clade_rows if context.collect_stem_clades else None,
         raw_count_vec=raw_count_vec,
         species_terminal_lengths=context.species_terminal_lengths,
         species_path_lengths=context.species_path_lengths,
+        _stem_config=context.stem_config,
     )
 
 
