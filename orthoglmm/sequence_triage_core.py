@@ -1361,57 +1361,45 @@ def triage_gene_tree(
         relaxed_max_multicopy_species=relaxed_max_multicopy_species,
         relaxed_max_multicopy_fraction=relaxed_max_multicopy_fraction,
     )
-    n_species = int(state["n_species_total"])
-    n_species_with_gene = int(state["n_species_with_gene"])
-    prevalence = float(state["prevalence"])
-    max_copy = int(state["max_copy"])
-    multicopy_species = _multicopy_species_label(species_list, count_vec)
-    one_to_one = bool(np.all(count_vec == 1.0))
-    constant_nonzero = bool(np.all(count_vec > 0.0) and np.nanvar(count_vec) == 0.0)
-    orthology_pass = bool(state["orthology_filter_pass"])
+    orthology_fields = _orthology_row_fields(
+        og_id=og_id,
+        state=state,
+        species_list=species_list,
+        count_vec=count_vec,
+        raw_count_vec=raw_count_vec,
+    )
+    orthology_pass = bool(orthology_fields["orthology_filter_pass"])
     if not orthology_pass:
         diagnostics.append("orthology_filter_failed")
     elif bool(state["relaxed_orthology_flag"]):
         diagnostics.append(
             "relaxed_orthology_used:"
             f"n_multicopy_species={int(state['n_multicopy_species'])},"
-            f"max_copy={max_copy},"
+            f"max_copy={int(state['max_copy'])},"
             f"allowed_multicopy_species={int(state['allowed_multicopy_species'])}"
         )
 
-    raw_mean_copy, raw_var_copy, raw_constant_nonzero = _raw_copy_metadata(
-        raw_count_vec, n_species
-    )
-
     fasta_path = orthogroup_sequence_path(orthogroup_sequences_dir, og_id)
     sequence_lengths = fasta_lengths(fasta_path) if fasta_path is not None else None
-    length_sd_pass, median_length, length_sd, length_sd_fraction, n_lengths = (
-        _alignment_metrics(
-            gene_tree=gene_tree,
-            species_list=species_list,
-            sequence_lengths=sequence_lengths,
-            orthology_pass=orthology_pass,
-            length_sd_frac=length_sd_frac,
-            relaxed_max_copy=relaxed_max_copy,
-            diagnostics=diagnostics,
-        )
+    alignment_result = _alignment_metrics(
+        gene_tree=gene_tree,
+        species_list=species_list,
+        sequence_lengths=sequence_lengths,
+        orthology_pass=orthology_pass,
+        length_sd_frac=length_sd_frac,
+        relaxed_max_copy=relaxed_max_copy,
+        diagnostics=diagnostics,
+    )
+    length_sd_pass = bool(alignment_result[0])
+
+    species_tree_obj, species_terminal, species_path = _species_tree_context(
+        species_tree=species_tree,
+        species_list=species_list,
+        species_terminal_lengths=species_terminal_lengths,
+        species_path_lengths=species_path_lengths,
     )
 
-    if isinstance(species_tree, (str, Path)):
-        species_tree_obj = load_species_tree(species_tree)
-    else:
-        species_tree_obj = species_tree
-    species_terminal = species_terminal_lengths
-    species_path = species_path_lengths
-    if species_tree_obj is not None:
-        if species_terminal is None:
-            species_terminal = species_terminal_branch_lengths(
-                species_tree_obj, species_list
-            )
-        if species_path is None:
-            species_path = species_root_to_tip_lengths(species_tree_obj, species_list)
-
-    rer_u, rer_p, rer_n_pos, rer_n_neg, median_rer_pos, median_rer_neg = _rer_test(
+    rer_result = _rer_test(
         gene_tree=gene_tree,
         species_list=species_list,
         phenotype=phenotype,
@@ -1423,19 +1411,18 @@ def triage_gene_tree(
         rer_epsilon=rer_epsilon,
         diagnostics=diagnostics,
     )
-    path_u, path_p, path_n_pos, path_n_neg, median_path_pos, median_path_neg = (
-        _path_rer_test(
-            gene_tree=gene_tree,
-            species_list=species_list,
-            phenotype=phenotype,
-            species_path_lengths=species_path,
-            sequence_lengths=sequence_lengths,
-            orthology_pass=orthology_pass,
-            length_sd_pass=length_sd_pass,
-            relaxed_max_copy=relaxed_max_copy,
-            rer_epsilon=rer_epsilon,
-            diagnostics=diagnostics,
-        )
+    rer_p = float(rer_result[1])
+    path_result = _path_rer_test(
+        gene_tree=gene_tree,
+        species_list=species_list,
+        phenotype=phenotype,
+        species_path_lengths=species_path,
+        sequence_lengths=sequence_lengths,
+        orthology_pass=orthology_pass,
+        length_sd_pass=length_sd_pass,
+        relaxed_max_copy=relaxed_max_copy,
+        rer_epsilon=rer_epsilon,
+        diagnostics=diagnostics,
     )
     stem_config = _StemScanConfig(
         min_clade_size=int(stem_min_clade_size),
@@ -1467,49 +1454,17 @@ def triage_gene_tree(
     recommendation = _initial_recommendation(orthology_pass, length_sd_pass, rer_p)
 
     out = {
-        "orthogroup_id": og_id,
-        "orthology_filter_pass": orthology_pass,
-        "strict_orthology_filter_pass": bool(state["strict_orthology_filter_pass"]),
-        "relaxed_orthology_filter_pass": bool(state["relaxed_orthology_filter_pass"]),
-        "relaxed_orthology_flag": bool(state["relaxed_orthology_flag"]),
-        "n_multicopy_species": int(state["n_multicopy_species"]),
-        "allowed_multicopy_species": int(state["allowed_multicopy_species"]),
-        "multicopy_species": multicopy_species,
-        "one_to_one_gene_copy_flag": one_to_one,
-        "constant_nonzero_copy_flag": constant_nonzero,
-        "max_gene_copy": max_copy,
-        "prevalence": prevalence,
-        "mean_gene_copy": (
-            float(np.nanmean(count_vec)) if count_vec.size else float("nan")
+        **orthology_fields,
+        **_alignment_row_fields(
+            fasta_path=fasta_path,
+            result=alignment_result,
         ),
-        "var_gene_copy": (
-            float(np.nanvar(count_vec)) if count_vec.size else float("nan")
+        **_terminal_rer_row_fields(
+            result=rer_result,
         ),
-        "raw_mean_copy": raw_mean_copy,
-        "raw_var_copy": raw_var_copy,
-        "raw_constant_nonzero_copy_flag": raw_constant_nonzero,
-        "n_species_total": n_species,
-        "n_species_with_gene": n_species_with_gene,
-        "sequence_fasta": str(fasta_path) if fasta_path is not None else "",
-        "length_sd_pass": length_sd_pass,
-        "median_aa_length": median_length,
-        "length_sd": length_sd,
-        "length_sd_fraction": length_sd_fraction,
-        "n_lengths": n_lengths,
-        "rer_mannwhitney_u": rer_u,
-        "rer_mannwhitney_p": rer_p,
-        "rer_fdr": float("nan"),
-        "rer_n_positive": rer_n_pos,
-        "rer_n_negative": rer_n_neg,
-        "median_rer_positive": median_rer_pos,
-        "median_rer_negative": median_rer_neg,
-        "path_rer_mannwhitney_u": path_u,
-        "path_rer_mannwhitney_p": path_p,
-        "path_rer_fdr": float("nan"),
-        "path_rer_n_positive": path_n_pos,
-        "path_rer_n_negative": path_n_neg,
-        "median_path_rer_positive": median_path_pos,
-        "median_path_rer_negative": median_path_neg,
+        **_path_rer_row_fields(
+            result=path_result,
+        ),
         "sequence_signal_assays": "",
         "best_sequence_signal_fdr": float("nan"),
         "accelerated_rate_flag": False,
@@ -1523,6 +1478,95 @@ def triage_gene_tree(
     }
     out.update(stem_summary)
     return out
+
+
+def _orthology_row_fields(
+    *,
+    og_id: str,
+    state: dict[str, float | bool | int],
+    species_list: Sequence[str],
+    count_vec: np.ndarray,
+    raw_count_vec: np.ndarray | None,
+) -> dict:
+    n_species = int(state["n_species_total"])
+    raw_mean_copy, raw_var_copy, raw_constant_nonzero = _raw_copy_metadata(
+        raw_count_vec, n_species
+    )
+    return {
+        "orthogroup_id": og_id,
+        "orthology_filter_pass": bool(state["orthology_filter_pass"]),
+        "strict_orthology_filter_pass": bool(state["strict_orthology_filter_pass"]),
+        "relaxed_orthology_filter_pass": bool(state["relaxed_orthology_filter_pass"]),
+        "relaxed_orthology_flag": bool(state["relaxed_orthology_flag"]),
+        "n_multicopy_species": int(state["n_multicopy_species"]),
+        "allowed_multicopy_species": int(state["allowed_multicopy_species"]),
+        "multicopy_species": _multicopy_species_label(species_list, count_vec),
+        "one_to_one_gene_copy_flag": bool(np.all(count_vec == 1.0)),
+        "constant_nonzero_copy_flag": bool(
+            np.all(count_vec > 0.0) and np.nanvar(count_vec) == 0.0
+        ),
+        "max_gene_copy": int(state["max_copy"]),
+        "prevalence": float(state["prevalence"]),
+        "mean_gene_copy": (
+            float(np.nanmean(count_vec)) if count_vec.size else float("nan")
+        ),
+        "var_gene_copy": (
+            float(np.nanvar(count_vec)) if count_vec.size else float("nan")
+        ),
+        "raw_mean_copy": raw_mean_copy,
+        "raw_var_copy": raw_var_copy,
+        "raw_constant_nonzero_copy_flag": raw_constant_nonzero,
+        "n_species_total": n_species,
+        "n_species_with_gene": int(state["n_species_with_gene"]),
+    }
+
+
+def _alignment_row_fields(
+    *,
+    fasta_path: Path | None,
+    result: tuple[bool, float, float, float, int],
+) -> dict:
+    length_sd_pass, median_length, length_sd, length_sd_fraction, n_lengths = result
+    return {
+        "sequence_fasta": str(fasta_path) if fasta_path is not None else "",
+        "length_sd_pass": length_sd_pass,
+        "median_aa_length": median_length,
+        "length_sd": length_sd,
+        "length_sd_fraction": length_sd_fraction,
+        "n_lengths": n_lengths,
+    }
+
+
+def _terminal_rer_row_fields(
+    *,
+    result: tuple[float, float, int, int, float, float],
+) -> dict:
+    rer_u, rer_p, rer_n_pos, rer_n_neg, median_rer_pos, median_rer_neg = result
+    return {
+        "rer_mannwhitney_u": rer_u,
+        "rer_mannwhitney_p": rer_p,
+        "rer_fdr": float("nan"),
+        "rer_n_positive": rer_n_pos,
+        "rer_n_negative": rer_n_neg,
+        "median_rer_positive": median_rer_pos,
+        "median_rer_negative": median_rer_neg,
+    }
+
+
+def _path_rer_row_fields(
+    *,
+    result: tuple[float, float, int, int, float, float],
+) -> dict:
+    path_u, path_p, path_n_pos, path_n_neg, median_path_pos, median_path_neg = result
+    return {
+        "path_rer_mannwhitney_u": path_u,
+        "path_rer_mannwhitney_p": path_p,
+        "path_rer_fdr": float("nan"),
+        "path_rer_n_positive": path_n_pos,
+        "path_rer_n_negative": path_n_neg,
+        "median_path_rer_positive": median_path_pos,
+        "median_path_rer_negative": median_path_neg,
+    }
 
 
 def _apply_fdr_and_recommendations(
@@ -1762,6 +1806,29 @@ def _species_length_context(
         species_terminal_branch_lengths(species_tree_obj, species_list),
         species_root_to_tip_lengths(species_tree_obj, species_list),
     )
+
+
+def _species_tree_context(
+    *,
+    species_tree: dendropy.Tree | str | Path | None,
+    species_list: Sequence[str],
+    species_terminal_lengths: dict[str, float] | None,
+    species_path_lengths: dict[str, float] | None,
+) -> tuple[dendropy.Tree | None, dict[str, float] | None, dict[str, float] | None]:
+    species_tree_obj = (
+        load_species_tree(species_tree) if isinstance(species_tree, (str, Path)) else species_tree
+    )
+    species_terminal = species_terminal_lengths
+    species_path = species_path_lengths
+    if species_tree_obj is None:
+        return species_tree_obj, species_terminal, species_path
+    if species_terminal is None:
+        species_terminal = species_terminal_branch_lengths(
+            species_tree_obj, species_list
+        )
+    if species_path is None:
+        species_path = species_root_to_tip_lengths(species_tree_obj, species_list)
+    return species_tree_obj, species_terminal, species_path
 
 
 def _count_context(
