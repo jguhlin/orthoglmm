@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import csv
+from dataclasses import dataclass
 import re
 from pathlib import Path
 
@@ -170,96 +171,123 @@ def parse_orthogroups(
     return bundle_from_count_dataframe(counts, species_list, metadata=metadata)
 
 
+@dataclass(frozen=True)
+class HogTableContext:
+    level: str
+    species_list: list[str]
+    species_cols: set[str]
+    og_col: str | None
+    path: Path
+
+
+@dataclass(frozen=True)
+class HogCandidate:
+    parent: str
+    mask: set[str]
+    count_row: dict
+    meta_row: dict
+
+
+@dataclass(frozen=True)
+class HogSelectionOptions:
+    prune_similarity: float
+    max_per_parent: int
+
+
 def _hog_count_row(
     *,
-    level: str,
+    context: HogTableContext,
     feature_id: str,
     row: dict[str, str],
-    species_list: list[str],
-    species_cols: set[str],
 ) -> dict:
-    count_row = {"feature_id": f"HOG:{level}:{feature_id}"}
-    for species in species_list:
+    count_row = {"feature_id": f"HOG:{context.level}:{feature_id}"}
+    for species in context.species_list:
         count_row[species] = (
-            len(_split_genes(row.get(species, ""))) if species in species_cols else 0
+            len(_split_genes(row.get(species, "")))
+            if species in context.species_cols
+            else 0
         )
     return count_row
 
 
-def _hog_parent(row: dict[str, str], *, og_col: str | None, feature_id: str) -> str:
-    if og_col:
-        return _standard_id(row.get(og_col, ""))
+def _hog_parent(
+    row: dict[str, str], *, context: HogTableContext, feature_id: str
+) -> str:
+    if context.og_col:
+        return _standard_id(row.get(context.og_col, ""))
     return feature_id.split(".")[0]
 
 
 def _hog_metadata_row(
-    *, count_row: dict, parent: str, level: str, path: Path
+    *, count_row: dict, parent: str, context: HogTableContext
 ) -> dict[str, object]:
     return {
         "feature_id": count_row["feature_id"],
         "feature_type": "hog",
         "parent_orthogroup_id": parent,
-        "source_level": level,
-        "source_file": str(path),
+        "source_level": context.level,
+        "source_file": str(context.path),
     }
 
 
-def _iter_hog_candidates(
-    path: Path, species_list: list[str]
-) -> list[tuple[str, set[str], dict, dict]]:
-    candidates: list[tuple[str, set[str], dict, dict]] = []
+def _hog_table_context(
+    path: Path, species_list: list[str], fieldnames: list[str]
+) -> HogTableContext:
+    return HogTableContext(
+        level=path.stem,
+        species_list=species_list,
+        species_cols={sp for sp in species_list if sp in fieldnames},
+        og_col="OG" if "OG" in fieldnames else None,
+        path=path,
+    )
+
+
+def _iter_hog_candidates(path: Path, species_list: list[str]) -> list[HogCandidate]:
+    candidates: list[HogCandidate] = []
     with path.open("r", newline="") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
         if not reader.fieldnames:
             return candidates
         id_col = "HOG" if "HOG" in reader.fieldnames else reader.fieldnames[0]
-        og_col = "OG" if "OG" in reader.fieldnames else None
-        species_cols = {sp for sp in species_list if sp in reader.fieldnames}
-        level = path.stem
+        context = _hog_table_context(path, species_list, reader.fieldnames)
         for row in reader:
             feature_id = _standard_id(row.get(id_col, ""))
             if not feature_id:
                 continue
             count_row = _hog_count_row(
-                level=level,
+                context=context,
                 feature_id=feature_id,
                 row=row,
-                species_list=species_list,
-                species_cols=species_cols,
             )
             mask = {sp for sp in species_list if int(count_row[sp]) > 0}
-            parent = _hog_parent(row, og_col=og_col, feature_id=feature_id)
+            parent = _hog_parent(row, context=context, feature_id=feature_id)
             meta_row = _hog_metadata_row(
-                count_row=count_row, parent=parent, level=level, path=path
+                count_row=count_row, parent=parent, context=context
             )
-            candidates.append((parent, mask, count_row, meta_row))
+            candidates.append(HogCandidate(parent, mask, count_row, meta_row))
     return candidates
 
 
 def _add_selected_hog_candidate(
     selected: dict[str, list[tuple[set[str], dict, dict]]],
     *,
-    parent: str,
-    mask: set[str],
-    count_row: dict,
-    meta_row: dict,
-    prune_similarity: float,
-    max_per_parent: int,
+    candidate: HogCandidate,
+    options: HogSelectionOptions,
 ) -> None:
-    group = selected[parent]
+    group = selected[candidate.parent]
     for idx, (old_mask, old_row, old_meta) in enumerate(group):
-        if _jaccard_mask(mask, old_mask) < prune_similarity:
+        if _jaccard_mask(candidate.mask, old_mask) < options.prune_similarity:
             continue
-        if len(mask) > len(old_mask) or (
-            len(mask) == len(old_mask)
-            and str(meta_row["feature_id"]) < str(old_meta["feature_id"])
+        if len(candidate.mask) > len(old_mask) or (
+            len(candidate.mask) == len(old_mask)
+            and str(candidate.meta_row["feature_id"]) < str(old_meta["feature_id"])
         ):
-            group[idx] = (mask, count_row, meta_row)
+            group[idx] = (candidate.mask, candidate.count_row, candidate.meta_row)
         return
-    group.append((mask, count_row, meta_row))
-    if max_per_parent and len(group) > int(max_per_parent):
+    group.append((candidate.mask, candidate.count_row, candidate.meta_row))
+    if options.max_per_parent and len(group) > options.max_per_parent:
         group.sort(key=lambda item: (-len(item[0]), str(item[2]["feature_id"])))
-        del group[int(max_per_parent) :]
+        del group[options.max_per_parent :]
 
 
 def parse_hogs(
@@ -273,18 +301,16 @@ def parse_hogs(
     """Parse OrthoFinder HOG tables into species count features."""
 
     selected: dict[str, list[tuple[set[str], dict, dict]]] = defaultdict(list)
+    options = HogSelectionOptions(
+        prune_similarity=float(prune_similarity),
+        max_per_parent=int(max_per_parent or 0),
+    )
     for path in hog_table_paths(results_dir, levels=levels):
-        for parent, mask, count_row, meta_row in _iter_hog_candidates(
-            path, species_list
-        ):
+        for candidate in _iter_hog_candidates(path, species_list):
             _add_selected_hog_candidate(
                 selected,
-                parent=parent,
-                mask=mask,
-                count_row=count_row,
-                meta_row=meta_row,
-                prune_similarity=float(prune_similarity),
-                max_per_parent=int(max_per_parent or 0),
+                candidate=candidate,
+                options=options,
             )
 
     rows = [row for entries in selected.values() for _, row, _ in entries]
@@ -370,7 +396,7 @@ def _hog_prune_candidates(
 
 def _duplication_columns(
     df: pd.DataFrame,
-) -> tuple[str, str | None, str | None, str | None, list[str]]:
+) -> "DuplicationColumns":
     lower = {str(c).lower().strip(): c for c in df.columns}
     og_col = lower.get("orthogroup") or lower.get("og") or df.columns[0]
     node_col = lower.get("species tree node") or lower.get("species_tree_node")
@@ -382,7 +408,16 @@ def _duplication_columns(
         if str(c).lower().strip().startswith("genes")
         or str(c).lower().strip() in {"gene 1", "gene 2", "gene1", "gene2"}
     ]
-    return og_col, node_col, support_col, type_col, gene_cols
+    return DuplicationColumns(og_col, node_col, support_col, type_col, gene_cols)
+
+
+@dataclass(frozen=True)
+class DuplicationColumns:
+    og_col: str
+    node_col: str | None
+    support_col: str | None
+    type_col: str | None
+    gene_cols: list[str]
 
 
 def _duplication_excess_by_species(
@@ -405,18 +440,16 @@ def _duplication_metadata_row(
     og_id: str,
     row: dict,
     path: Path,
-    node_col: str | None,
-    support_col: str | None,
-    type_col: str | None,
+    columns: DuplicationColumns,
 ) -> dict[str, object]:
     return {
         "feature_id": event_id,
         "feature_type": "duplication_event",
         "parent_orthogroup_id": og_id,
         "event_id": event_id,
-        "species_tree_node": row[node_col] if node_col else "",
-        "support": row[support_col] if support_col else "",
-        "event_type": row[type_col] if type_col else "",
+        "species_tree_node": row[columns.node_col] if columns.node_col else "",
+        "support": row[columns.support_col] if columns.support_col else "",
+        "event_type": row[columns.type_col] if columns.type_col else "",
         "source_file": str(path),
     }
 
@@ -459,17 +492,17 @@ def parse_duplications(
     if df.empty:
         return _empty_feature_bundle(species_list)
 
-    og_col, node_col, support_col, type_col, gene_cols = _duplication_columns(df)
+    columns = _duplication_columns(df)
     rows: list[dict] = []
     meta_rows: list[dict] = []
     aggregate: dict[str, Counter] = defaultdict(Counter)
     for idx, row in enumerate(df.to_dict("records"), start=1):
-        og_id = _standard_id(row[og_col])
+        og_id = _standard_id(row[columns.og_col])
         if not og_id:
             continue
         excess = _duplication_excess_by_species(
             row,
-            gene_cols=gene_cols,
+            gene_cols=columns.gene_cols,
             gene_to_species=gene_to_species,
             species_list=species_list,
         )
@@ -486,9 +519,7 @@ def parse_duplications(
                 og_id=og_id,
                 row=row,
                 path=path,
-                node_col=node_col,
-                support_col=support_col,
-                type_col=type_col,
+                columns=columns,
             )
         )
 
