@@ -163,6 +163,14 @@ class PqlFitRequest:
 
 
 @dataclass(frozen=True)
+class PqlOrRidgeRequest:
+    context: "RobustSolveContext"
+    P_blend: np.ndarray
+    n_eff: float
+    blend_cache_key: tuple
+
+
+@dataclass(frozen=True)
 class BackendGuardRequest:
     robust: RobustInputs
     solver_backend: str
@@ -235,14 +243,24 @@ class NullPermutationCall:
     max_iter: int | None
 
 
-def _failed_solver_result(
-    error: str,
-    *,
-    family_fit: str,
-    n_input_observations: int,
-    n_solver_observations: int,
-    n_solver_dropped_nonfinite: int = 0,
-) -> dict:
+@dataclass(frozen=True)
+class FailedSolverRequest:
+    error: str
+    family_fit: str
+    input_diagnostics: dict
+    n_solver_dropped_nonfinite: int = 0
+
+
+@dataclass(frozen=True)
+class SolverOptionsRequest:
+    options: SolverOptions | None
+    ridge_lambda: float
+    max_iter: int | None
+    solver_backend: str
+
+
+def _failed_solver_result(request: FailedSolverRequest) -> dict:
+    diagnostics = dict(request.input_diagnostics)
     return {
         "beta": float("nan"),
         "se_beta": float("nan"),
@@ -257,18 +275,23 @@ def _failed_solver_result(
         "fun": float("nan"),
         "hessian_ok": False,
         "method": "invalid_solver_inputs",
-        "note": error,
-        "error": error,
+        "note": request.error,
+        "error": request.error,
         "n_eff": float("nan"),
         "rho_blend": float("nan"),
         "rho_used": float("nan"),
         "solver_method": "none",
         "solver_iterations": 0,
         "solver_condition": "invalid_inputs",
-        "family_fit": family_fit,
-        "n_input_observations": int(n_input_observations),
-        "n_solver_observations": int(n_solver_observations),
-        "n_solver_dropped_nonfinite": int(n_solver_dropped_nonfinite),
+        "family_fit": request.family_fit,
+        "n_input_observations": int(diagnostics["n_input_observations"]),
+        "n_solver_observations": int(diagnostics["n_solver_observations"]),
+        "n_solver_dropped_nonfinite": int(
+            diagnostics.get(
+                "n_solver_dropped_nonfinite",
+                request.n_solver_dropped_nonfinite,
+            )
+        ),
     }
 
 
@@ -423,19 +446,15 @@ def _cached_cholesky_for_solver(P_pad: np.ndarray, blend_key: tuple) -> np.ndarr
 
 
 def _configure_solver_options(
-    *,
-    options: SolverOptions | None,
-    ridge_lambda: float,
-    max_iter: int | None,
-    solver_backend: str,
+    request: SolverOptionsRequest,
 ) -> tuple[SolverOptions, str, float]:
-    opts = options or SolverOptions(ridge_lambda=ridge_lambda)
-    backend = str(solver_backend or getattr(opts, "solver_backend", "auto"))
+    opts = request.options or SolverOptions(ridge_lambda=request.ridge_lambda)
+    backend = str(request.solver_backend or getattr(opts, "solver_backend", "auto"))
     if backend not in {"auto", "exact_pql", "pc_ridge", "ridge"}:
         raise ValueError(f"Unsupported solver_backend: {backend}")
     opts.solver_backend = backend
-    if max_iter is not None:
-        opts.maxiter = int(max_iter)
+    if request.max_iter is not None:
+        opts.maxiter = int(request.max_iter)
     return opts, backend, float(opts.ridge_lambda)
 
 
@@ -630,18 +649,22 @@ def _fit_pql_path(request: PqlFitRequest) -> tuple[dict | None, str]:
 def _invalid_input_result_or_none(robust: RobustInputs, requested_family: Family):
     if robust.y.size < 3:
         return _failed_solver_result(
-            "fewer than three finite observations after filtering",
-            family_fit=requested_family,
-            **robust.input_diag,
+            FailedSolverRequest(
+                error="fewer than three finite observations after filtering",
+                family_fit=requested_family,
+                input_diagnostics=robust.input_diag,
+            )
         )
     if (
         robust.family_used == "bernoulli"
         and np.unique(robust.y[np.isfinite(robust.y)]).size < 2
     ):
         return _failed_solver_result(
-            "bernoulli response has fewer than two classes after filtering",
-            family_fit=robust.family_used,
-            **robust.input_diag,
+            FailedSolverRequest(
+                error="bernoulli response has fewer than two classes after filtering",
+                family_fit=robust.family_used,
+                input_diagnostics=robust.input_diag,
+            )
         )
     return None
 
@@ -776,10 +799,12 @@ def _padded_dimension_guard_result_or_none(
 
 def _build_solve_context(call: RobustSolveCall) -> RobustSolveContext:
     opts, backend, ridge_lambda = _configure_solver_options(
-        options=call.options,
-        ridge_lambda=call.ridge_lambda,
-        max_iter=call.max_iter,
-        solver_backend=call.solver_backend,
+        SolverOptionsRequest(
+            options=call.options,
+            ridge_lambda=call.ridge_lambda,
+            max_iter=call.max_iter,
+            solver_backend=call.solver_backend,
+        )
     )
     robust = _prepare_robust_inputs(
         RobustPrepareInput(
@@ -804,18 +829,13 @@ def _build_solve_context(call: RobustSolveCall) -> RobustSolveContext:
     )
 
 
-def _pql_or_ridge_result(
-    context: RobustSolveContext,
-    *,
-    P_blend: np.ndarray,
-    n_eff: float,
-    blend_cache_key: tuple,
-) -> dict:
+def _pql_or_ridge_result(request: PqlOrRidgeRequest) -> dict:
+    context = request.context
     early_ridge = _early_ridge_result_or_none(
         EarlyRidgeRequest(
             robust=context.robust,
             ridge_lambda=context.ridge_lambda,
-            n_eff=n_eff,
+            n_eff=request.n_eff,
             neff_threshold=context.neff_threshold,
             rho_blend=context.rho_blend,
         )
@@ -823,12 +843,14 @@ def _pql_or_ridge_result(
     if early_ridge is not None:
         return early_ridge
 
-    padded = _prepare_padded_pql_inputs(context.robust, P_blend, context.pad_to_n)
+    padded = _prepare_padded_pql_inputs(
+        context.robust, request.P_blend, context.pad_to_n
+    )
     padded_guard = _padded_dimension_guard_result_or_none(
         PaddedDimensionGuardRequest(
             robust=context.robust,
             ridge_lambda=context.ridge_lambda,
-            n_eff=n_eff,
+            n_eff=request.n_eff,
             rho_blend=context.rho_blend,
             pql_dim=padded.pql_dim,
             max_pql_dim=int(getattr(context.options, "max_pql_dim", 0) or 0),
@@ -841,9 +863,9 @@ def _pql_or_ridge_result(
         PqlFitRequest(
             robust=context.robust,
             padded=padded,
-            blend_cache_key=blend_cache_key,
+            blend_cache_key=request.blend_cache_key,
             options=context.options,
-            n_eff=n_eff,
+            n_eff=request.n_eff,
             rho_blend=context.rho_blend,
         )
     )
@@ -854,7 +876,7 @@ def _pql_or_ridge_result(
         RidgePathRequest(
             robust=context.robust,
             ridge_lambda=context.ridge_lambda,
-            n_eff=n_eff,
+            n_eff=request.n_eff,
             method="fallback_ridge",
             note=f"PQL failed or did not converge; {failure_reason}",
             rho_blend=context.rho_blend,
@@ -888,10 +910,12 @@ def _solve_valid_robust_context(context: RobustSolveContext) -> dict:
         context.robust.P_cov, context.rho_blend, context.robust.family_used
     )
     return _pql_or_ridge_result(
-        context,
-        P_blend=P_blend,
-        n_eff=n_eff,
-        blend_cache_key=blend_cache_key,
+        PqlOrRidgeRequest(
+            context=context,
+            P_blend=P_blend,
+            n_eff=n_eff,
+            blend_cache_key=blend_cache_key,
+        )
     )
 
 
