@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 from pathlib import Path
 
+from orthoglmm.orthofinder_discovery import require_gene_tree_glob
 from orthoglmm.tools_config import load_config_file
 
 
@@ -215,40 +215,6 @@ def node_scan_template(path: str | Path) -> str:
     return NODE_SCAN_YAML_TEMPLATE
 
 
-def _first_matching_tree_pattern(root: Path) -> Path | None:
-    tree_patterns = [
-        root / "Resolved_Gene_Trees" / "OG*_tree.txt",
-        root / "Resolved_Gene_Trees" / "*_tree.txt",
-        root / "Gene_Trees" / "OG*_tree.txt",
-        root / "Gene_Trees" / "*_tree.txt",
-    ]
-    for pattern in tree_patterns:
-        if glob.glob(str(pattern)):
-            return pattern
-    return None
-
-
-def _combined_tree_files(root: Path) -> list[str]:
-    monoliths = [
-        root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
-        root / "Gene_Trees" / "Gene_Trees.txt",
-    ]
-    return [str(path) for path in monoliths if path.exists()]
-
-
-def _missing_gene_tree_message(root: Path) -> str:
-    found = _combined_tree_files(root)
-    extra = (
-        f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
-        if found
-        else ""
-    )
-    return (
-        f"Could not discover per-OG gene trees under --orthofinder-results {root}."
-        + extra
-    )
-
-
 def discover_node_scan_orthofinder_paths(args: argparse.Namespace) -> None:
     root_value = getattr(args, "orthofinder_results", None)
     if not root_value:
@@ -256,11 +222,7 @@ def discover_node_scan_orthofinder_paths(args: argparse.Namespace) -> None:
     if getattr(args, "gene_tree_glob", None) or getattr(args, "gene_tree_list", None):
         return
     root = Path(root_value)
-    pattern = _first_matching_tree_pattern(root)
-    if pattern is not None:
-        args.gene_tree_glob = str(pattern)
-        return
-    raise SystemExit(_missing_gene_tree_message(root))
+    args.gene_tree_glob = require_gene_tree_glob(root)
 
 
 def _node_scan_output_stem(args: argparse.Namespace) -> str:

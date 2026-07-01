@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 from pathlib import Path
 
+from orthoglmm.orthofinder_discovery import (
+    require_gene_tree_glob,
+    require_orthogroup_sequence_dir,
+)
 from orthoglmm.tools_config import load_config_file
 
 
@@ -80,18 +83,11 @@ SEQUENCE_TRIAGE_DEFAULTS = {
     "weak_fdr_alpha": 0.10,
 }
 
+SEQUENCE_TRIAGE_ALLOWED_ARGS = (
+    set(SEQUENCE_TRIAGE_ARG_NAMES) | SEQUENCE_TRIAGE_CONTROL_ARGS
+)
 
-def sequence_triage_kwargs(args: argparse.Namespace) -> dict[str, object]:
-    return {
-        name: getattr(args, name, SEQUENCE_TRIAGE_DEFAULTS.get(name))
-        for name in SEQUENCE_TRIAGE_ARG_NAMES
-    }
-
-
-def sequence_triage_template(path: str | Path) -> str:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".toml":
-        return """# OrthoGLMM sequence follow-up config.
+SEQUENCE_TRIAGE_TOML_TEMPLATE = """# OrthoGLMM sequence follow-up config.
 # Run with:
 # pixi run sequence-triage --config sequence_followup.toml
 
@@ -124,7 +120,8 @@ stem_null_perms = 0
 prime_fdr_alpha = 0.05
 weak_fdr_alpha = 0.10
 """
-    return """# OrthoGLMM sequence follow-up config.
+
+SEQUENCE_TRIAGE_YAML_TEMPLATE = """# OrthoGLMM sequence follow-up config.
 # Run with:
 # pixi run sequence-triage --config sequence_followup.yaml
 
@@ -151,53 +148,39 @@ thresholds:
 """
 
 
+def sequence_triage_kwargs(args: argparse.Namespace) -> dict[str, object]:
+    return {
+        name: getattr(args, name, SEQUENCE_TRIAGE_DEFAULTS.get(name))
+        for name in SEQUENCE_TRIAGE_ARG_NAMES
+    }
+
+
+def sequence_triage_template(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".toml":
+        return SEQUENCE_TRIAGE_TOML_TEMPLATE
+    return SEQUENCE_TRIAGE_YAML_TEMPLATE
+
+
+def _discover_sequence_gene_trees(args: argparse.Namespace, root: Path) -> None:
+    if getattr(args, "gene_tree_glob", None) or getattr(args, "gene_tree_list", None):
+        return
+    args.gene_tree_glob = require_gene_tree_glob(root)
+
+
+def _discover_sequence_dir(args: argparse.Namespace, root: Path) -> None:
+    if getattr(args, "orthogroup_sequences_dir", None) is not None:
+        return
+    args.orthogroup_sequences_dir = require_orthogroup_sequence_dir(root)
+
+
 def discover_sequence_triage_orthofinder_paths(args: argparse.Namespace) -> None:
     root_value = getattr(args, "orthofinder_results", None)
     if not root_value:
         return
     root = Path(root_value)
-    if (
-        getattr(args, "gene_tree_glob", None) is None
-        and getattr(args, "gene_tree_list", None) is None
-    ):
-        tree_patterns = [
-            root / "Resolved_Gene_Trees" / "OG*_tree.txt",
-            root / "Resolved_Gene_Trees" / "*_tree.txt",
-            root / "Gene_Trees" / "OG*_tree.txt",
-            root / "Gene_Trees" / "*_tree.txt",
-        ]
-        for pattern in tree_patterns:
-            if glob.glob(str(pattern)):
-                args.gene_tree_glob = str(pattern)
-                break
-        if args.gene_tree_glob is None:
-            monoliths = [
-                root / "Resolved_Gene_Trees" / "Resolved_Gene_Trees.txt",
-                root / "Gene_Trees" / "Gene_Trees.txt",
-            ]
-            found = [str(path) for path in monoliths if path.exists()]
-            extra = (
-                f" Found combined tree file(s): {found}. Split them into per-OG tree files or pass --gene-tree-list."
-                if found
-                else ""
-            )
-            raise SystemExit(
-                f"Could not discover per-OG gene trees under --orthofinder-results {root}."
-                + extra
-            )
-    if getattr(args, "orthogroup_sequences_dir", None) is None:
-        sequence_dirs = [
-            root / "Orthogroup_Sequences",
-            root / "Sequences" / "Orthogroup_Sequences",
-        ]
-        for candidate in sequence_dirs:
-            if candidate.exists():
-                args.orthogroup_sequences_dir = str(candidate)
-                break
-        if args.orthogroup_sequences_dir is None:
-            raise SystemExit(
-                f"Could not discover Orthogroup_Sequences under --orthofinder-results {root}; pass --orthogroup-sequences-dir."
-            )
+    _discover_sequence_gene_trees(args, root)
+    _discover_sequence_dir(args, root)
 
 
 def apply_sequence_triage_outdir(args: argparse.Namespace) -> None:
@@ -214,50 +197,67 @@ def apply_sequence_triage_outdir(args: argparse.Namespace) -> None:
 
 
 def resolved_sequence_triage_config(args: argparse.Namespace) -> dict[str, object]:
-    keys = sorted(set(SEQUENCE_TRIAGE_ARG_NAMES) | SEQUENCE_TRIAGE_CONTROL_ARGS)
+    keys = sorted(SEQUENCE_TRIAGE_ALLOWED_ARGS)
     return {key: getattr(args, key, None) for key in keys}
 
 
-def prepare_sequence_triage_args(args: argparse.Namespace) -> None:
-    if args.write_config_template:
-        path = Path(args.write_config_template)
-        path.write_text(sequence_triage_template(path), encoding="utf-8")
-        raise SystemExit(0)
+def _write_sequence_triage_template_if_requested(args: argparse.Namespace) -> None:
+    template_path = getattr(args, "write_config_template", None)
+    if not template_path:
+        return
+    path = Path(template_path)
+    path.write_text(sequence_triage_template(path), encoding="utf-8")
+    raise SystemExit(0)
 
-    if args.config:
-        config = load_config_file(args.config)
-        allowed = set(SEQUENCE_TRIAGE_ARG_NAMES) | SEQUENCE_TRIAGE_CONTROL_ARGS
-        unknown = sorted(set(config) - allowed)
-        if unknown:
-            raise SystemExit(f"Unknown sequence-triage config keys: {unknown}")
-        for name, value in config.items():
-            if getattr(args, name, None) is None:
-                setattr(args, name, value)
-            elif (
-                name in {"strict_single_copy", "dry_run"}
-                and value
-                and not getattr(args, name)
-            ):
-                setattr(args, name, bool(value))
 
-    discover_sequence_triage_orthofinder_paths(args)
-    apply_sequence_triage_outdir(args)
+def _merge_sequence_triage_config(args: argparse.Namespace) -> None:
+    config_path = getattr(args, "config", None)
+    if not config_path:
+        return
 
+    config = load_config_file(config_path)
+    unknown = sorted(set(config) - SEQUENCE_TRIAGE_ALLOWED_ARGS)
+    if unknown:
+        raise SystemExit(f"Unknown sequence-triage config keys: {unknown}")
+    for name, value in config.items():
+        _merge_sequence_triage_config_value(args, name, value)
+
+
+def _merge_sequence_triage_config_value(
+    args: argparse.Namespace, name: str, value: object
+) -> None:
+    current_value = getattr(args, name, None)
+    if current_value is None:
+        setattr(args, name, value)
+        return
+    if name in {"strict_single_copy", "dry_run"} and value and not current_value:
+        setattr(args, name, bool(value))
+
+
+def _apply_sequence_triage_defaults(args: argparse.Namespace) -> None:
     for name, value in SEQUENCE_TRIAGE_DEFAULTS.items():
         if getattr(args, name, None) is None:
             setattr(args, name, value)
 
+
+def _apply_strict_single_copy(args: argparse.Namespace) -> None:
     if args.strict_single_copy:
         args.relaxed_max_copy = 1
         args.relaxed_max_multicopy_species = 0
         args.relaxed_max_multicopy_fraction = 0.0
         args.disable_count_copy_prefilter = False
 
-    missing = [
+
+def _missing_sequence_triage_args(args: argparse.Namespace) -> list[str]:
+    return [
         name
         for name in SEQUENCE_TRIAGE_REQUIRED_ARGS
         if getattr(args, name, None) is None
     ]
+
+
+def _validate_sequence_triage_args(args: argparse.Namespace) -> None:
+    missing = _missing_sequence_triage_args(args)
     if missing:
         raise SystemExit(
             "flag-sequence-targets requires these options via CLI or --config: "
@@ -269,12 +269,24 @@ def prepare_sequence_triage_args(args: argparse.Namespace) -> None:
         )
 
 
+def prepare_sequence_triage_args(args: argparse.Namespace) -> None:
+    _write_sequence_triage_template_if_requested(args)
+    _merge_sequence_triage_config(args)
+    discover_sequence_triage_orthofinder_paths(args)
+    apply_sequence_triage_outdir(args)
+    _apply_sequence_triage_defaults(args)
+    _apply_strict_single_copy(args)
+    _validate_sequence_triage_args(args)
+
+
 def cmd_flag_sequence_targets(args: argparse.Namespace) -> None:
     from orthoglmm.sequence_triage import run_sequence_triage
 
     prepare_sequence_triage_args(args)
     if getattr(args, "dry_run", False):
-        print(json.dumps(resolved_sequence_triage_config(args), indent=2, sort_keys=True))
+        print(
+            json.dumps(resolved_sequence_triage_config(args), indent=2, sort_keys=True)
+        )
         return
     out = run_sequence_triage(**sequence_triage_kwargs(args))
     for label, path in out.items():
