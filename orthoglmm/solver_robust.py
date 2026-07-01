@@ -259,6 +259,13 @@ class SolverOptionsRequest:
     solver_backend: str
 
 
+@dataclass(frozen=True)
+class RequiredSolverArrays:
+    x_pheno: np.ndarray
+    y: np.ndarray
+    P_cov: np.ndarray
+
+
 def _failed_solver_result(request: FailedSolverRequest) -> dict:
     diagnostics = dict(request.input_diagnostics)
     return {
@@ -931,6 +938,32 @@ def _reject_unknown_options(options: dict) -> None:
         raise TypeError(f"unexpected keyword argument(s): {names}")
 
 
+def _required_solver_arrays(
+    x_pheno: np.ndarray,
+    y: np.ndarray | None,
+    P_cov: np.ndarray | None,
+) -> RequiredSolverArrays:
+    return RequiredSolverArrays(
+        x_pheno=x_pheno,
+        y=_require_array_arg("y", y),
+        P_cov=_require_array_arg("P_cov", P_cov),
+    )
+
+
+def _pop_common_solver_options(
+    options: dict,
+    *,
+    ridge_lambda_default: float,
+) -> dict:
+    return {
+        "family": options.pop("family", "bernoulli"),
+        "ridge_lambda": options.pop("ridge_lambda", ridge_lambda_default),
+        "rho_blend": options.pop("rho_blend", 0.0),
+        "neff_threshold": options.pop("neff_threshold", 15.0),
+        "max_iter": options.pop("max_iter", None),
+    }
+
+
 def _solve_call_from_options(
     x_pheno: np.ndarray,
     y: np.ndarray | None,
@@ -938,19 +971,17 @@ def _solve_call_from_options(
     options: dict,
 ) -> RobustSolveCall:
     opts = dict(options)
+    arrays = _required_solver_arrays(x_pheno, y, P_cov)
+    common_options = _pop_common_solver_options(opts, ridge_lambda_default=0.25)
     call = RobustSolveCall(
-        x_pheno=x_pheno,
-        y=_require_array_arg("y", y),
-        P_cov=_require_array_arg("P_cov", P_cov),
+        x_pheno=arrays.x_pheno,
+        y=arrays.y,
+        P_cov=arrays.P_cov,
         offset=opts.pop("offset", None),
         covariates=opts.pop("covariates", None),
         weights=opts.pop("weights", None),
-        family=opts.pop("family", "bernoulli"),
-        ridge_lambda=opts.pop("ridge_lambda", 0.25),
-        neff_threshold=opts.pop("neff_threshold", 15.0),
-        max_iter=opts.pop("max_iter", None),
+        **common_options,
         options=opts.pop("options", None),
-        rho_blend=opts.pop("rho_blend", 0.0),
         pad_to_n=opts.pop("pad_to_n", None),
         solver_backend=opts.pop("solver_backend", "auto"),
     )
@@ -988,18 +1019,16 @@ def _null_permutation_call_from_options(
     options: dict,
 ) -> NullPermutationCall:
     opts = dict(options)
+    arrays = _required_solver_arrays(x_pheno, y, P_cov)
+    common_options = _pop_common_solver_options(opts, ridge_lambda_default=0.10)
     call = NullPermutationCall(
-        x_pheno=x_pheno,
-        y=_require_array_arg("y", y),
-        P_cov=_require_array_arg("P_cov", P_cov),
-        family=opts.pop("family", "bernoulli"),
-        ridge_lambda=opts.pop("ridge_lambda", 0.10),
-        rho_blend=opts.pop("rho_blend", 0.0),
-        neff_threshold=opts.pop("neff_threshold", 15.0),
+        x_pheno=arrays.x_pheno,
+        y=arrays.y,
+        P_cov=arrays.P_cov,
+        **common_options,
         n_perms=opts.pop("n_perms", 1000),
         chunk=opts.pop("chunk", 128),
         seed=opts.pop("seed", 0),
-        max_iter=opts.pop("max_iter", None),
     )
     _reject_unknown_options(opts)
     return call

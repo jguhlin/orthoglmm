@@ -1,4 +1,4 @@
-import importlib.util
+import importlib
 from collections import namedtuple
 from pathlib import Path
 import sys
@@ -9,11 +9,7 @@ import pandas as pd
 import pytest
 
 
-_MOD_PATH = Path(__file__).resolve().parents[1] / "scripts" / "verify_candidates.py"
-_SPEC = importlib.util.spec_from_file_location("verify_candidates", str(_MOD_PATH))
-assert _SPEC is not None and _SPEC.loader is not None
-vc = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(vc)
+vc = importlib.import_module("scripts.verify_candidates")
 
 
 def test_load_trait_binary_and_missing(tmp_path: Path):

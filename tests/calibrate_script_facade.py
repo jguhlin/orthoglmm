@@ -1,5 +1,5 @@
 # ruff: noqa: F401
-import importlib.util
+import importlib
 import json
 import os
 import subprocess
@@ -75,10 +75,7 @@ _SUBPROCESS_ENV["PYTHONPATH"] = (
     str(_REPO_ROOT) + os.pathsep + _SUBPROCESS_ENV.get("PYTHONPATH", "")
 )
 
-_SPEC = importlib.util.spec_from_file_location("calibrate_script", _CALIBRATE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MODULE)
+_MODULE = importlib.import_module("scripts.calibrate")
 
 bh_fdr = _MODULE.bh_fdr
 rank_top_candidates = _MODULE.rank_top_candidates
