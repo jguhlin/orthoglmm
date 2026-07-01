@@ -36,7 +36,10 @@ from scripts.prepare_data import build_parser as build_prepare_parser
 from scripts.prepare_data import main as prepare_data_main
 from scripts.summarize_candidates import build_parser as build_summary_parser
 from scripts.summarize_candidates import main as summarize_candidates
-from scripts.validate_count_matrix import validate_count_matrix
+from scripts.validate_count_matrix import (
+    CountMatrixValidationRequest,
+    validate_count_matrix,
+)
 from scripts.validate_count_matrix import main as validate_count_matrix_main
 
 
@@ -311,17 +314,44 @@ def test_validate_count_matrix_direct_error_paths(
     counts = tmp_path / "counts.tsv"
     counts.write_text("OG\tA\tB\nOG1\t1\tinf\n")
 
-    assert validate_count_matrix(str(counts), str(species), sep="\t") == 1
+    assert (
+        validate_count_matrix(
+            CountMatrixValidationRequest(
+                count_matrix=str(counts),
+                species_list_file=str(species),
+                sep="\t",
+            )
+        )
+        == 1
+    )
     assert "NaN or infinite" in capsys.readouterr().out
 
     empty_species = tmp_path / "empty.txt"
     empty_species.write_text("")
-    assert validate_count_matrix(str(counts), str(empty_species), sep="\t") == 1
+    assert (
+        validate_count_matrix(
+            CountMatrixValidationRequest(
+                count_matrix=str(counts),
+                species_list_file=str(empty_species),
+                sep="\t",
+            )
+        )
+        == 1
+    )
     assert "species_list is empty" in capsys.readouterr().out
 
     one_column = tmp_path / "one_column.tsv"
     one_column.write_text("OG\nOG1\n")
-    assert validate_count_matrix(str(one_column), str(species), sep="\t") == 1
+    assert (
+        validate_count_matrix(
+            CountMatrixValidationRequest(
+                count_matrix=str(one_column),
+                species_list_file=str(species),
+                sep="\t",
+            )
+        )
+        == 1
+    )
     assert "at least 2 columns" in capsys.readouterr().out
 
 
@@ -336,11 +366,13 @@ def test_validate_count_matrix_success_warnings_and_main(
     pheno.write_text("Taxon\tTrait\nA\t1\n")
 
     rc = validate_count_matrix(
-        str(counts),
-        str(species),
-        phenotype_file=str(pheno),
-        phenotype_species_col="Species",
-        sep="\t",
+        CountMatrixValidationRequest(
+            count_matrix=str(counts),
+            species_list_file=str(species),
+            phenotype_file=str(pheno),
+            phenotype_species_col="Species",
+            sep="\t",
+        )
     )
     out = capsys.readouterr().out
     assert rc == 0
@@ -371,10 +403,12 @@ def test_validate_count_matrix_success_warnings_and_main(
     pheno.write_text("Species\tTrait\nA\t1\nB\t0\nC\t1\n")
     assert (
         validate_count_matrix(
-            str(clean_counts),
-            str(species),
-            phenotype_file=str(pheno),
-            sep="\t",
+            CountMatrixValidationRequest(
+                count_matrix=str(clean_counts),
+                species_list_file=str(species),
+                phenotype_file=str(pheno),
+                sep="\t",
+            )
         )
         == 0
     )

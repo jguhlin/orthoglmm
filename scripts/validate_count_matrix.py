@@ -23,6 +23,15 @@ class _CountMatrixHeader:
     species_cols: list[str]
 
 
+@dataclass(frozen=True)
+class CountMatrixValidationRequest:
+    count_matrix: str
+    species_list_file: str
+    phenotype_file: str | None = None
+    phenotype_species_col: str = "Species"
+    sep: str | None = None
+
+
 def _load_species_list(path: str) -> list[str]:
     return [
         line.strip()
@@ -91,19 +100,13 @@ def _print_phenotype_species_check(
         print("  Missing (first 10):", ", ".join(missing_in_pheno[:10]))
 
 
-def validate_count_matrix(
-    count_matrix: str,
-    species_list_file: str,
-    phenotype_file: str | None = None,
-    phenotype_species_col: str = "Species",
-    sep: str | None = None,
-) -> int:
-    species_list = _load_species_list(species_list_file)
+def validate_count_matrix(request: CountMatrixValidationRequest) -> int:
+    species_list = _load_species_list(request.species_list_file)
     if not species_list:
         print("ERROR: species_list is empty")
         return 1
 
-    header = _read_count_matrix_header(count_matrix, sep)
+    header = _read_count_matrix_header(request.count_matrix, request.sep)
     if header is None:
         return 1
 
@@ -111,15 +114,17 @@ def validate_count_matrix(
     print(f"Species columns in matrix: {len(header.species_cols)}")
     _print_species_alignment(species_list, header.species_cols)
 
-    saw_negative = _validate_count_values(count_matrix, sep, header.species_cols)
+    saw_negative = _validate_count_values(
+        request.count_matrix, request.sep, header.species_cols
+    )
     if saw_negative is None:
         return 1
     if saw_negative:
         print("WARNING: count matrix contains negative values")
 
-    if phenotype_file:
+    if request.phenotype_file:
         _print_phenotype_species_check(
-            phenotype_file, phenotype_species_col, species_list
+            request.phenotype_file, request.phenotype_species_col, species_list
         )
 
     print("Validation complete.")
@@ -154,11 +159,13 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
 
     rc = validate_count_matrix(
-        args.count_matrix,
-        args.species_list,
-        phenotype_file=args.phenotype_file,
-        phenotype_species_col=args.phenotype_species_col,
-        sep=args.sep,
+        CountMatrixValidationRequest(
+            count_matrix=args.count_matrix,
+            species_list_file=args.species_list,
+            phenotype_file=args.phenotype_file,
+            phenotype_species_col=args.phenotype_species_col,
+            sep=args.sep,
+        )
     )
     raise SystemExit(rc)
 
