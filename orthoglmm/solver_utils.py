@@ -166,31 +166,25 @@ def get_bridge_weights(
     return np.asarray(weights, dtype=np.float64)
 
 
+def _safe_vector(values: Optional[Array], n: int, *, name: str, fill: float) -> Array:
+    if values is None:
+        return jnp.full((n,), fill, dtype=jnp.float64)
+    arr = jnp.asarray(values, dtype=jnp.float64)
+    if arr.shape[0] != n:
+        raise ValueError(f"{name} shape {arr.shape} does not match n={n}")
+    return arr
+
+
 def _safe_offset(offset: Optional[Array], n: int) -> Array:
-    if offset is None:
-        return jnp.zeros((n,), dtype=jnp.float64)
-    off = jnp.asarray(offset, dtype=jnp.float64)
-    if off.shape[0] != n:
-        raise ValueError(f"offset shape {off.shape} does not match n={n}")
-    return off
+    return _safe_vector(offset, n, name="offset", fill=0.0)
 
 
 def _safe_mask(mask: Optional[Array], n: int) -> Array:
-    if mask is None:
-        return jnp.ones((n,), dtype=jnp.float64)
-    m = jnp.asarray(mask, dtype=jnp.float64)
-    if m.shape[0] != n:
-        raise ValueError(f"mask shape {m.shape} does not match n={n}")
-    return m
+    return _safe_vector(mask, n, name="mask", fill=1.0)
 
 
 def _safe_weights(weights: Optional[Array], n: int) -> Array:
-    if weights is None:
-        return jnp.ones((n,), dtype=jnp.float64)
-    w = jnp.asarray(weights, dtype=jnp.float64)
-    if w.shape[0] != n:
-        raise ValueError(f"weights shape {w.shape} does not match n={n}")
-    return w
+    return _safe_vector(weights, n, name="weights", fill=1.0)
 
 
 def _safe_covariates(
