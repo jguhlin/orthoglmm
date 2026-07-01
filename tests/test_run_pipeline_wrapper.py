@@ -81,30 +81,47 @@ def test_run_pipeline_requires_species_tree_for_fixed_trait_clade(tmp_path: Path
     )
 
 
-def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
+def _pipeline_args_with_species_tree(tmp_path: Path) -> list[str]:
+    return [
+        "--species-list",
+        "species.txt",
+        "--cov-matrix",
+        "cov.txt",
+        "--phenotype-file",
+        "traits.tsv",
+        "--phenotype-columns",
+        "TraitA",
+        "TraitB",
+        "--count-matrix",
+        "counts.tsv",
+        "--covariate-columns",
+        "GC",
+        "BUSCO",
+        "--species-tree",
+        "species.nwk",
+        "--outdir",
+        str(tmp_path),
+    ]
+
+
+def _pipeline_args_without_species_tree() -> list[str]:
+    return [
+        "--species-list",
+        "species.txt",
+        "--cov-matrix",
+        "cov.txt",
+        "--phenotype-file",
+        "traits.tsv",
+        "--phenotype-columns",
+        "TraitA",
+        "--count-matrix",
+        "counts.tsv",
+    ]
+
+
+def test_run_pipeline_parser_defaults_to_clade_nulls_with_species_tree(tmp_path: Path):
     parser = build_parser()
-    args = parser.parse_args(
-        [
-            "--species-list",
-            "species.txt",
-            "--cov-matrix",
-            "cov.txt",
-            "--phenotype-file",
-            "traits.tsv",
-            "--phenotype-columns",
-            "TraitA",
-            "TraitB",
-            "--count-matrix",
-            "counts.tsv",
-            "--covariate-columns",
-            "GC",
-            "BUSCO",
-            "--species-tree",
-            "species.nwk",
-            "--outdir",
-            str(tmp_path),
-        ]
-    )
+    args = parser.parse_args(_pipeline_args_with_species_tree(tmp_path))
 
     validate_pipeline_args(args, parser)
     assert args.solver_null_scheme == "auto"
@@ -117,21 +134,11 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
     assert args.covariate_columns == ["GC", "BUSCO"]
     assert args.count_matrix == "counts.tsv"
 
+
+def test_run_pipeline_validation_requires_tree_for_clade_nulls():
+    parser = build_parser()
     missing_tree = parser.parse_args(
-        [
-            "--species-list",
-            "species.txt",
-            "--cov-matrix",
-            "cov.txt",
-            "--phenotype-file",
-            "traits.tsv",
-            "--phenotype-columns",
-            "TraitA",
-            "--count-matrix",
-            "counts.tsv",
-            "--solver-null-scheme",
-            "clade",
-        ]
+        [*_pipeline_args_without_species_tree(), "--solver-null-scheme", "clade"]
     )
     try:
         validate_pipeline_args(missing_tree, parser)
@@ -142,20 +149,10 @@ def test_run_pipeline_parser_and_validation_in_process(tmp_path: Path):
             "expected parser error for clade calibration without species tree"
         )
 
-    no_tree_auto = parse_pipeline_args(
-        [
-            "--species-list",
-            "species.txt",
-            "--cov-matrix",
-            "cov.txt",
-            "--phenotype-file",
-            "traits.tsv",
-            "--phenotype-columns",
-            "TraitA",
-            "--count-matrix",
-            "counts.tsv",
-        ]
-    )
+
+def test_run_pipeline_auto_nulls_without_species_tree_use_phylo_matched():
+    no_tree_auto = parse_pipeline_args(_pipeline_args_without_species_tree())
+
     assert _resolve_pipeline_solver_null_scheme(no_tree_auto) == "phylo_matched"
     assert _resolve_pipeline_solver_null_binning(no_tree_auto) == "matched"
 
