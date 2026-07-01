@@ -166,9 +166,9 @@ def _load_mapping(
             raise SystemExit(f"{path}: missing mapping columns {left}, {right}")
 
     mapping: dict[str, str] = {}
-    for _, row in df.iterrows():
-        src = str(row[left]).strip()
-        dst = str(row[right]).strip()
+    for raw_src, raw_dst in df[[left, right]].itertuples(index=False, name=None):
+        src = str(raw_src).strip()
+        dst = str(raw_dst).strip()
         if not src or not dst:
             continue
         key = src.casefold() if casefold else src
@@ -251,9 +251,11 @@ def _canonical_species_list(
         _apply_name_map(s, alias_map, casefold=casefold) for s in species_input
     ]
     seen: set[str] = set()
+    duplicate_seen: set[str] = set()
     dupes: list[str] = []
     for species in species_canonical:
-        if species in seen and species not in dupes:
+        if species in seen and species not in duplicate_seen:
+            duplicate_seen.add(species)
             dupes.append(species)
         seen.add(species)
     if dupes:
@@ -323,6 +325,65 @@ def _load_genus_options(args: argparse.Namespace) -> tuple[dict[str, str], list[
     return genus_map, genus_seps
 
 
+def _genus_leaf_nodes(
+    tree,
+    *,
+    genus_map: dict[str, str],
+    genus_seps: list[str],
+    genus_casefold: bool,
+) -> dict[str, list]:
+    genus_to_nodes: dict[str, list] = {}
+    for leaf in tree.leaf_node_iter():
+        label = leaf.taxon.label if leaf.taxon is not None else None
+        if not label:
+            continue
+        genus = _infer_genus(label, genus_map, genus_seps, genus_casefold)
+        genus_to_nodes.setdefault(genus, []).append(leaf)
+    for nodes in genus_to_nodes.values():
+        nodes.sort(key=lambda n: (n.taxon.label if n.taxon else ""))
+    return genus_to_nodes
+
+
+def _select_graft_donor(
+    genus: str,
+    genus_to_nodes: dict[str, list],
+    donor_idx: dict[str, int],
+    donor_policy: str,
+):
+    donors = genus_to_nodes.get(genus) or []
+    if not donors:
+        return None
+    if donor_policy != "cycle":
+        return donors[0]
+    idx = donor_idx.get(genus, 0)
+    donor_idx[genus] = idx + 1
+    return donors[idx % len(donors)]
+
+
+def _graft_branch_length(donor, requested_length: float | None) -> float:
+    if requested_length is not None:
+        return float(requested_length)
+    if donor.edge_length is not None:
+        return float(donor.edge_length)
+    return 1.0
+
+
+def _attach_grafted_leaf(tree, *, species: str, donor, branch_length: float) -> str:
+    import dendropy
+
+    taxon = tree.taxon_namespace.require_taxon(label=species)
+    new_node = dendropy.Node(taxon=taxon, edge_length=branch_length)
+    parent = donor.parent_node
+    if parent is None:
+        new_root = dendropy.Node()
+        tree.seed_node = new_root
+        new_root.add_child(donor)
+        new_root.add_child(new_node)
+    else:
+        parent.add_child(new_node)
+    return donor.taxon.label if donor.taxon else ""
+
+
 def _graft_missing_species(
     tree,
     missing: list[str],
@@ -331,50 +392,30 @@ def _graft_missing_species(
     genus_map: dict[str, str],
     genus_seps: list[str],
 ) -> tuple[dict[str, str], dict[str, str]]:
-    import dendropy
-
     grafted: dict[str, str] = {}
     dropped: dict[str, str] = {}
     if not args.graft_missing or not missing:
         return grafted, dropped
 
-    genus_to_nodes: dict[str, list] = {}
-    for leaf in tree.leaf_node_iter():
-        label = leaf.taxon.label if leaf.taxon is not None else None
-        if not label:
-            continue
-        genus = _infer_genus(label, genus_map, genus_seps, args.genus_casefold)
-        genus_to_nodes.setdefault(genus, []).append(leaf)
-    for _genus, nodes in genus_to_nodes.items():
-        nodes.sort(key=lambda n: (n.taxon.label if n.taxon else ""))
-
+    genus_to_nodes = _genus_leaf_nodes(
+        tree,
+        genus_map=genus_map,
+        genus_seps=genus_seps,
+        genus_casefold=args.genus_casefold,
+    )
     donor_idx: dict[str, int] = {}
     for species in missing:
         genus = _infer_genus(species, genus_map, genus_seps, args.genus_casefold)
-        donors = genus_to_nodes.get(genus) or []
-        if not donors:
+        donor = _select_graft_donor(genus, genus_to_nodes, donor_idx, args.donor_policy)
+        if donor is None:
             dropped[species] = "no_genus_match"
             continue
-        if args.donor_policy == "cycle":
-            idx = donor_idx.get(genus, 0)
-            donor = donors[idx % len(donors)]
-            donor_idx[genus] = idx + 1
-        else:
-            donor = donors[0]
-        parent = donor.parent_node
-        branch_len = args.graft_branch_length
-        if branch_len is None:
-            branch_len = donor.edge_length if donor.edge_length is not None else 1.0
-        taxon = tree.taxon_namespace.require_taxon(label=species)
-        new_node = dendropy.Node(taxon=taxon, edge_length=float(branch_len))
-        if parent is None:
-            new_root = dendropy.Node()
-            tree.seed_node = new_root
-            new_root.add_child(donor)
-            new_root.add_child(new_node)
-        else:
-            parent.add_child(new_node)
-        grafted[species] = donor.taxon.label if donor.taxon else ""
+        grafted[species] = _attach_grafted_leaf(
+            tree,
+            species=species,
+            donor=donor,
+            branch_length=_graft_branch_length(donor, args.graft_branch_length),
+        )
     return grafted, dropped
 
 
@@ -558,6 +599,69 @@ def _iter_tree_paths(tree_glob: str | None, tree_list: str | None) -> list[Path]
     return sorted(paths)
 
 
+def _rename_tree_leaf_labels(tree, alias_map: dict[str, str], *, casefold: bool) -> int:
+    renamed = 0
+    for leaf in tree.leaf_node_iter():
+        if leaf.taxon is None or leaf.taxon.label is None:
+            continue
+        orig = str(leaf.taxon.label)
+        new = _apply_name_map(orig, alias_map, casefold=casefold)
+        if new != orig:
+            renamed += 1
+            leaf.taxon.label = new
+    return renamed
+
+
+def _prune_tree_to_keep_set(tree, keep_set: set[str] | None) -> int:
+    if keep_set is None:
+        return 0
+    to_prune = []
+    for leaf in tree.leaf_node_iter():
+        if leaf.taxon is None:
+            continue
+        if leaf.taxon.label not in keep_set:
+            to_prune.append(leaf.taxon)
+    if to_prune:
+        tree.prune_taxa(to_prune)
+    return len(to_prune)
+
+
+def _tree_batch_output_path(tree_path: Path, out_dir: Path, suffix: str | None) -> Path:
+    out_name = tree_path.stem + (suffix or "") + tree_path.suffix
+    return out_dir / out_name
+
+
+def _tree_batch_rename_row(
+    *,
+    tree_path: Path,
+    out_path: Path,
+    labels_before: list[str],
+    labels_final: list[str],
+    renamed: int,
+    pruned: int,
+    alias_map_path: str,
+    alias_cols_used: tuple[str, str],
+) -> dict:
+    return {
+        "tree": str(tree_path),
+        "out_tree": str(out_path),
+        "n_tips_before": len(labels_before),
+        "n_tips_after": len(labels_final),
+        "n_renamed": renamed,
+        "n_pruned": pruned,
+        "alias_map": alias_map_path,
+        "alias_cols": ",".join(alias_cols_used),
+    }
+
+
+def _write_tree_batch_report(report: str | None, rows: list[dict]) -> None:
+    if not report:
+        return
+    report_path = Path(report)
+    pd.DataFrame(rows).to_csv(report_path, index=False)
+    print(f"Wrote report: {report_path}")
+
+
 def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
     import dendropy
 
@@ -582,57 +686,36 @@ def cmd_tree_batch_rename(args: argparse.Namespace) -> None:
             path=str(tree_path), schema="newick", preserve_underscores=True
         )
         labels_before = _tree_leaf_labels(tree)
-        renamed = 0
-        for leaf in tree.leaf_node_iter():
-            if leaf.taxon is None or leaf.taxon.label is None:
-                continue
-            orig = str(leaf.taxon.label)
-            new = _apply_name_map(orig, alias_map, casefold=args.alias_casefold)
-            if new != orig:
-                renamed += 1
-                leaf.taxon.label = new
+        renamed = _rename_tree_leaf_labels(
+            tree, alias_map, casefold=args.alias_casefold
+        )
         labels_after = _tree_leaf_labels(tree)
         _ensure_unique_tree_labels(
             labels_after, f"{tree_path}: duplicate tip labels after renaming"
         )
 
-        pruned = 0
-        if keep_set is not None:
-            to_prune = []
-            for leaf in tree.leaf_node_iter():
-                if leaf.taxon is None:
-                    continue
-                if leaf.taxon.label not in keep_set:
-                    to_prune.append(leaf.taxon)
-            pruned = len(to_prune)
-            if to_prune:
-                tree.prune_taxa(to_prune)
+        pruned = _prune_tree_to_keep_set(tree, keep_set)
         labels_final = _tree_leaf_labels(tree)
 
-        suffix = args.suffix or ""
-        out_name = tree_path.stem + suffix + tree_path.suffix
-        out_path = out_dir / out_name
+        out_path = _tree_batch_output_path(tree_path, out_dir, args.suffix)
         if out_path.exists() and not args.overwrite:
             raise SystemExit(f"{out_path} exists; use --overwrite to replace.")
         tree.write(path=str(out_path), schema="newick", suppress_rooting=True)
 
         rows.append(
-            {
-                "tree": str(tree_path),
-                "out_tree": str(out_path),
-                "n_tips_before": len(labels_before),
-                "n_tips_after": len(labels_final),
-                "n_renamed": renamed,
-                "n_pruned": pruned,
-                "alias_map": str(args.alias_map),
-                "alias_cols": ",".join(alias_cols_used),
-            }
+            _tree_batch_rename_row(
+                tree_path=tree_path,
+                out_path=out_path,
+                labels_before=labels_before,
+                labels_final=labels_final,
+                renamed=renamed,
+                pruned=pruned,
+                alias_map_path=str(args.alias_map),
+                alias_cols_used=alias_cols_used,
+            )
         )
 
-    if args.report:
-        report_path = Path(args.report)
-        pd.DataFrame(rows).to_csv(report_path, index=False)
-        print(f"Wrote report: {report_path}")
+    _write_tree_batch_report(args.report, rows)
 
 
 def _iter_tree_inputs(args: argparse.Namespace) -> list[tuple[str, str]]:
