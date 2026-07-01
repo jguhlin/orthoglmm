@@ -18,6 +18,7 @@ from orthoglmm.solver_fit import (  # noqa: E402
     PreparedFitInputs,
 )
 from orthoglmm.solver_inference import (  # noqa: E402
+    FirthRefitRequest,
     apply_firth_refit,
     beta_variance_from_hessian,
     fixed_effect_stats,
@@ -112,24 +113,26 @@ def _apply_optional_firth(
     max_grad: float,
 ) -> tuple[float, float, float, float, float, float, str | None]:
     firth = apply_firth_refit(
-        family=family,
-        opts=opts,
-        alpha_hat=alpha_hat,
-        beta_hat=beta_hat,
-        se_beta=se_beta,
-        z_beta=z_beta,
-        wald_p=wald_p,
-        hessian_ok=hessian_ok,
-        max_grad=max_grad,
-        x=prepared.x,
-        y=prepared.y,
-        mask=prepared.mask,
-        warm=initial.warm_start,
-        best_np=best_np,
-        n_cov=prepared.n_covariates,
-        covariates=prepared.covariates,
-        offset=prepared.offset,
-        weights=prepared.weights,
+        FirthRefitRequest(
+            family=family,
+            opts=opts,
+            alpha_hat=alpha_hat,
+            beta_hat=beta_hat,
+            se_beta=se_beta,
+            z_beta=z_beta,
+            wald_p=wald_p,
+            hessian_ok=hessian_ok,
+            max_grad=max_grad,
+            x=prepared.x,
+            y=prepared.y,
+            mask=prepared.mask,
+            warm=initial.warm_start,
+            best_np=best_np,
+            n_cov=prepared.n_covariates,
+            covariates=prepared.covariates,
+            offset=prepared.offset,
+            weights=prepared.weights,
+        )
     )
     return (
         firth.alpha,
