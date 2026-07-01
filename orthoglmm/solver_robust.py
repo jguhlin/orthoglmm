@@ -138,13 +138,17 @@ class PaddedPqlInputs:
 
 
 @dataclass(frozen=True)
-class RidgePathRequest:
+class RidgeRequestContext:
     robust: RobustInputs
     ridge_lambda: float
+    rho_blend: float
+
+
+@dataclass(frozen=True)
+class RidgePathRequest(RidgeRequestContext):
     n_eff: float
     method: str
     note: str
-    rho_blend: float
     solver_method: str
     solver_condition: str
     extra_fields: dict | None = None
@@ -178,30 +182,21 @@ class PqlOrRidgeRequest:
 
 
 @dataclass(frozen=True)
-class BackendGuardRequest:
-    robust: RobustInputs
+class BackendGuardRequest(RidgeRequestContext):
     solver_backend: str
-    ridge_lambda: float
-    rho_blend: float
     pql_dim_est: int
     max_pql_dim: int
 
 
 @dataclass(frozen=True)
-class EarlyRidgeRequest:
-    robust: RobustInputs
-    ridge_lambda: float
+class EarlyRidgeRequest(RidgeRequestContext):
     n_eff: float
     neff_threshold: float
-    rho_blend: float
 
 
 @dataclass(frozen=True)
-class PaddedDimensionGuardRequest:
-    robust: RobustInputs
-    ridge_lambda: float
+class PaddedDimensionGuardRequest(RidgeRequestContext):
     n_eff: float
-    rho_blend: float
     pql_dim: int
     max_pql_dim: int
 
