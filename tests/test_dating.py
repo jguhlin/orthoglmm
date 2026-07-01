@@ -431,7 +431,7 @@ def test_calculate_elastic_node_ages_with_calibrations(
         )
         # Should return some ages
         assert len(elastic_ages) > 0
-    except Exception as e:
+    except Exception:
         # May fail if calibration nodes don't exist in elastic kernel's node list
         # That's OK for this test - we're just checking it doesn't crash
         pass

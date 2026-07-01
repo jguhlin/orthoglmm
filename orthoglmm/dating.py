@@ -9,6 +9,7 @@ This module provides tools for:
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 import warnings
 from typing import Dict, Optional, Literal, Tuple, Set, List, Any
 from dataclasses import dataclass
@@ -16,13 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import dendropy
 
-# Optional imports for ML ancestral reconstruction
-try:
-    from scipy.optimize import minimize_scalar
-
-    SCIPY_AVAILABLE = True
-except Exception:
-    SCIPY_AVAILABLE = False
+SCIPY_AVAILABLE = find_spec("scipy.optimize") is not None
 
 
 # -----------------------------------------------------------------------------
@@ -336,84 +331,83 @@ def find_trait_origin_node(
             tree_newick, calibration_dict=None, method="sum"
         )
 
-    # Identify species with trait
-    species_with_trait = set()
-    for species, value in trait_map.items():
-        # Binary traits: treat > 0.5 as present
-        # Continuous traits: treat > mean as present
-        if isinstance(value, (int, float, bool)):
-            if float(value) > 0.5:  # Present
-                species_with_trait.add(species)
-        else:
-            warnings.warn(f"Unexpected trait value for {species}: {value}")
+    species_with_trait = _species_with_present_trait(trait_map)
 
     if len(species_with_trait) == 0:
-        # No species have the trait - return root with empty species set
-        seed_node = tree.seed_node
-        root_id = _get_node_identifier(seed_node, "label", tree.seed_node)
-        root_age = node_ages.get(root_id, 0.0) if node_ages else 0.0
-        return root_id, float(root_age), set()
+        return _root_origin(tree, node_ages, set())
 
     if len(species_with_trait) == len(tree.leaf_nodes()):
-        # All species have the trait - root is origin
-        seed_node = tree.seed_node
-        root_id = _get_node_identifier(seed_node, "label", tree.seed_node)
-        root_age = node_ages.get(root_id, 0.0)
-        all_species = {n.taxon.label for n in tree.leaf_nodes() if n.taxon}
-        return root_id, float(root_age), all_species
+        return _root_origin(tree, node_ages, _tree_taxa(tree))
 
-    # Find MRCA of species with trait
-    # Filter to only species that exist in the tree
-    taxa_in_tree = {n.taxon.label for n in tree.leaf_nodes() if n.taxon}
+    taxa_in_tree = _tree_taxa(tree)
     valid_species = species_with_trait.intersection(taxa_in_tree)
 
     if len(valid_species) == 0:
-        # None of the species with trait are in the tree
-        seed_node = tree.seed_node
-        root_id = _get_node_identifier(seed_node, "label", tree.seed_node)
-        root_age = node_ages.get(root_id, 0.0) if node_ages else 0.0
-        return root_id, float(root_age), set()
+        return _root_origin(tree, node_ages, set())
 
     if len(valid_species) < len(species_with_trait):
-        # Some species were not found in the tree
-        missing = species_with_trait - taxa_in_tree
-        warnings.warn(
-            f"Some species with trait not found in tree: {missing}. "
-            f"Using only: {valid_species}",
-            UserWarning,
-        )
+        _warn_missing_trait_species(species_with_trait, taxa_in_tree, valid_species)
 
-    mrca = tree.mrca(taxon_labels=list(valid_species))
-
-    if mrca is None:
-        raise ValueError(f"Could not find MRCA for species: {valid_species}")
-
-    # The trait likely originated in the parent of MRCA
-    # (where the 0→1 transition occurred)
-    if mrca.parent_node is not None:
-        origin_node = mrca.parent_node
-    else:
-        # MRCA is the root - trait was present at root
-        origin_node = mrca
-
-    # Get origin node info
+    mrca = _trait_mrca(tree, valid_species)
+    origin_node = mrca.parent_node if mrca.parent_node is not None else mrca
     origin_id = _get_node_identifier(origin_node, "label", tree.seed_node)
     origin_age = node_ages.get(origin_id, np.nan)
-
-    # Get species in the originating clade
-    species_in_clade = {
-        n.taxon.label for n in origin_node.leaf_nodes() if n.taxon is not None
-    }
-
-    # Verify all species with trait are in this clade
-    if not species_with_trait.issubset(species_in_clade):
-        # This can happen if trait arose multiple times
-        # For now, just use the MRCA's clade
-        species_in_clade = {
-            n.taxon.label for n in mrca.leaf_nodes() if n.taxon is not None
-        }
-
+    species_in_clade = _origin_species_clade(origin_node, mrca, species_with_trait)
     return origin_id, float(origin_age), species_in_clade
+
+
+def _species_with_present_trait(trait_map: Dict[str, float]) -> Set[str]:
+    species_with_trait = set()
+    for species, value in trait_map.items():
+        if isinstance(value, (int, float, bool)):
+            if float(value) > 0.5:
+                species_with_trait.add(species)
+        else:
+            warnings.warn(f"Unexpected trait value for {species}: {value}")
+    return species_with_trait
+
+
+def _tree_taxa(tree: dendropy.Tree) -> Set[str]:
+    return {node.taxon.label for node in tree.leaf_nodes() if node.taxon}
+
+
+def _root_origin(
+    tree: dendropy.Tree, node_ages: Optional[Dict[str, float]], species: Set[str]
+) -> Tuple[str, float, Set[str]]:
+    root_id = _get_node_identifier(tree.seed_node, "label", tree.seed_node)
+    root_age = node_ages.get(root_id, 0.0) if node_ages else 0.0
+    return root_id, float(root_age), species
+
+
+def _warn_missing_trait_species(
+    species_with_trait: Set[str], taxa_in_tree: Set[str], valid_species: Set[str]
+) -> None:
+    missing = species_with_trait - taxa_in_tree
+    warnings.warn(
+        f"Some species with trait not found in tree: {missing}. "
+        f"Using only: {valid_species}",
+        UserWarning,
+    )
+
+
+def _trait_mrca(tree: dendropy.Tree, valid_species: Set[str]) -> dendropy.Node:
+    mrca = tree.mrca(taxon_labels=list(valid_species))
+    if mrca is None:
+        raise ValueError(f"Could not find MRCA for species: {valid_species}")
+    return mrca
+
+
+def _leaf_taxa(node: dendropy.Node) -> Set[str]:
+    return {n.taxon.label for n in node.leaf_nodes() if n.taxon is not None}
+
+
+def _origin_species_clade(
+    origin_node: dendropy.Node, mrca: dendropy.Node, species_with_trait: Set[str]
+) -> Set[str]:
+    species_in_clade = _leaf_taxa(origin_node)
+    if species_with_trait.issubset(species_in_clade):
+        return species_in_clade
+    return _leaf_taxa(mrca)
 
 
 def _fitch_reconstruction(
@@ -438,25 +432,11 @@ def _fitch_reconstruction(
     """
     # First pass: postorder - assign state sets
     for node in tree.postorder_node_iter():
-        if node.is_leaf():
-            # Tip node
-            species = node.taxon.label if node.taxon else None
-            if species is None:
-                node.state_set = {0}  # Missing data assumed as 0
-            else:
-                value = trait_map.get(species, 0)
-                node.state_set = {int(float(value) > 0.5)}
-        else:
-            # Internal node: intersection of children
-            child_sets = [c.state_set for c in node.child_node_iter()]
-            intersection = set.intersection(*child_sets)
-            node.state_set = intersection if intersection else set.union(*child_sets)
+        node.state_set = _fitch_postorder_state(node, trait_map)
 
     # Second pass: preorder - resolve ambiguous nodes
     for node in tree.preorder_node_iter():
-        if node.parent_node is not None and len(node.state_set) > 1:
-            parent_set = node.parent_node.state_set
-            node.state_set = node.state_set.intersection(parent_set)
+        node.state_set = _resolve_fitch_state_from_parent(node)
 
     # Extract into dict
     result = {}
@@ -465,6 +445,26 @@ def _fitch_reconstruction(
         result[node_id] = node.state_set
 
     return result
+
+
+def _fitch_postorder_state(
+    node: dendropy.Node, trait_map: Dict[str, float]
+) -> Set[int]:
+    if node.is_leaf():
+        species = node.taxon.label if node.taxon else None
+        if species is None:
+            return {0}
+        value = trait_map.get(species, 0)
+        return {int(float(value) > 0.5)}
+    child_sets = [child.state_set for child in node.child_node_iter()]
+    intersection = set.intersection(*child_sets)
+    return intersection if intersection else set.union(*child_sets)
+
+
+def _resolve_fitch_state_from_parent(node: dendropy.Node) -> Set[int]:
+    if node.parent_node is None or len(node.state_set) <= 1:
+        return node.state_set
+    return node.state_set.intersection(node.parent_node.state_set)
 
 
 # -----------------------------------------------------------------------------
@@ -527,45 +527,13 @@ def reconstruct_ancestral_states(
     tree = _load_rooted_tree(tree_newick)
 
     # Detect if trait is binary or continuous
-    values = [float(v) for v in trait_map.values() if isinstance(v, (int, float, bool))]
-    is_binary = all(v in [0.0, 1.0] for v in values)
+    is_binary = _is_binary_trait_map(trait_map)
 
     if method == "fitch":
-        if not is_binary:
-            warnings.warn(
-                "Trait is not binary (not all 0/1). Converting to binary using threshold 0.5.",
-                UserWarning,
-            )
-            # Convert to binary
-            trait_map_binary = {k: (float(v) > 0.5) for k, v in trait_map.items()}
-        else:
-            trait_map_binary = trait_map
+        trait_map_binary = _binary_trait_map(trait_map, is_binary=is_binary)
+        return _format_fitch_states(_fitch_reconstruction(tree, trait_map_binary))
 
-        # Run Fitch reconstruction
-        fitch_states = _fitch_reconstruction(tree, trait_map_binary)
-
-        # Format output
-        result = {}
-        for node_id, state_set in fitch_states.items():
-            if len(state_set) == 1:
-                state = list(state_set)[0]
-                result[node_id] = {
-                    "state": state,
-                    "probability": 1.0 if state == 1 else 0.0,
-                    "certainty": 1.0,
-                }
-            else:
-                # Ambiguous
-                p1 = 1.0 / len(state_set)
-                result[node_id] = {
-                    "state": sorted(state_set),  # List of possible states
-                    "probability": {s: p1 for s in state_set},
-                    "certainty": 0.0,
-                }
-
-        return result
-
-    elif method == "ml":
+    if method == "ml":
         # ML ancestral reconstruction
         if not SCIPY_AVAILABLE:
             raise ImportError(
@@ -583,8 +551,49 @@ def reconstruct_ancestral_states(
             tree_newick, trait_map, method="fitch", node_label_format=node_label_format
         )
 
-    else:
-        raise ValueError(f"Unknown method: {method}")
+    raise ValueError(f"Unknown method: {method}")
+
+
+def _is_binary_trait_map(trait_map: Dict[str, float]) -> bool:
+    values = [float(v) for v in trait_map.values() if isinstance(v, (int, float, bool))]
+    return all(value in [0.0, 1.0] for value in values)
+
+
+def _binary_trait_map(
+    trait_map: Dict[str, float], *, is_binary: bool
+) -> Dict[str, float]:
+    if is_binary:
+        return trait_map
+    warnings.warn(
+        "Trait is not binary (not all 0/1). Converting to binary using threshold 0.5.",
+        UserWarning,
+    )
+    return {key: (float(value) > 0.5) for key, value in trait_map.items()}
+
+
+def _format_fitch_states(
+    fitch_states: Dict[str, Set[int]],
+) -> Dict[str, Dict[str, Any]]:
+    return {
+        node_id: _format_fitch_state_set(state_set)
+        for node_id, state_set in fitch_states.items()
+    }
+
+
+def _format_fitch_state_set(state_set: Set[int]) -> Dict[str, Any]:
+    if len(state_set) == 1:
+        state = list(state_set)[0]
+        return {
+            "state": state,
+            "probability": 1.0 if state == 1 else 0.0,
+            "certainty": 1.0,
+        }
+    p1 = 1.0 / len(state_set)
+    return {
+        "state": sorted(state_set),
+        "probability": {state: p1 for state in state_set},
+        "certainty": 0.0,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -627,62 +636,18 @@ def calculate_elastic_node_ages(
     >>> scalars = kernel.init_scalars()
     >>> ages = calculate_elastic_node_ages(kernel, scalars)
     """
-    stretched_lengths = np.asarray(elastic_kernel.base_lengths, dtype=float) * np.exp(
-        np.asarray(log_branch_scalars, dtype=float)
+    tree = _elastic_kernel_tree(elastic_kernel)
+    branch_nodes = _branch_nodes(tree)
+    per_edge_lengths = _elastic_per_edge_lengths(
+        elastic_kernel, log_branch_scalars, branch_nodes
     )
-
-    tree = dendropy.Tree.get(
-        path=(
-            str(elastic_kernel._tree_path)
-            if hasattr(elastic_kernel, "_tree_path")
-            else ""
-        ),
-        schema="newick",
-        preserve_underscores=True,
-        rooting="force-rooted",
-    )
-    branch_nodes = [
-        node for node in tree.postorder_node_iter() if node.parent_node is not None
-    ]
-    n_branch_nodes = len(branch_nodes)
-    if stretched_lengths.shape[0] == 2 * n_branch_nodes:
-        per_edge_lengths = stretched_lengths[::2]
-    elif stretched_lengths.shape[0] == n_branch_nodes:
-        per_edge_lengths = stretched_lengths
-    else:
-        per_edge_lengths = np.array(
-            [
-                float(
-                    node.edge.length
-                    if node.edge and node.edge.length is not None
-                    else 0.0
-                )
-                for node in branch_nodes
-            ],
-            dtype=float,
-        )
-    branch_length_by_node = {
-        id(node): float(length) for node, length in zip(branch_nodes, per_edge_lengths)
-    }
+    branch_length_by_node = _branch_length_by_node(branch_nodes, per_edge_lengths)
 
     # Compute node ages using stretched branch lengths
     node_ages = {}
     for node in tree.postorder_node_iter():
-        distance = 0.0
-        curr = node
-
-        while curr.parent_node is not None:
-            edge_length = branch_length_by_node.get(id(curr))
-            if edge_length is None:
-                edge_length = curr.edge.length if curr.edge else 0.0
-                if edge_length is None:
-                    edge_length = 0.0
-            distance += float(edge_length)
-
-            curr = curr.parent_node
-
         node_id = _get_node_identifier(node, node_label_format, tree.seed_node)
-        node_ages[node_id] = distance
+        node_ages[node_id] = _elastic_distance_from_root(node, branch_length_by_node)
 
     # Apply calibrations if provided
     if calibration_dict is not None and len(calibration_dict) > 0:
@@ -691,6 +656,62 @@ def calculate_elastic_node_ages(
         )
 
     return node_ages
+
+
+def _elastic_kernel_tree(elastic_kernel) -> dendropy.Tree:
+    tree_path = (
+        str(elastic_kernel._tree_path) if hasattr(elastic_kernel, "_tree_path") else ""
+    )
+    return dendropy.Tree.get(
+        path=tree_path,
+        schema="newick",
+        preserve_underscores=True,
+        rooting="force-rooted",
+    )
+
+
+def _branch_nodes(tree: dendropy.Tree) -> list[dendropy.Node]:
+    return [node for node in tree.postorder_node_iter() if node.parent_node is not None]
+
+
+def _elastic_per_edge_lengths(
+    elastic_kernel, log_branch_scalars: np.ndarray, branch_nodes: list[dendropy.Node]
+) -> np.ndarray:
+    stretched_lengths = np.asarray(elastic_kernel.base_lengths, dtype=float) * np.exp(
+        np.asarray(log_branch_scalars, dtype=float)
+    )
+    n_branch_nodes = len(branch_nodes)
+    if stretched_lengths.shape[0] == 2 * n_branch_nodes:
+        return stretched_lengths[::2]
+    if stretched_lengths.shape[0] == n_branch_nodes:
+        return stretched_lengths
+    return np.array([_node_edge_length(node) for node in branch_nodes], dtype=float)
+
+
+def _branch_length_by_node(
+    branch_nodes: list[dendropy.Node], per_edge_lengths: np.ndarray
+) -> dict[int, float]:
+    return {
+        id(node): float(length) for node, length in zip(branch_nodes, per_edge_lengths)
+    }
+
+
+def _node_edge_length(node: dendropy.Node) -> float:
+    edge_length = (
+        node.edge.length if node.edge and node.edge.length is not None else 0.0
+    )
+    return float(edge_length)
+
+
+def _elastic_distance_from_root(
+    node: dendropy.Node, branch_length_by_node: dict[int, float]
+) -> float:
+    distance = 0.0
+    curr = node
+    while curr.parent_node is not None:
+        distance += float(branch_length_by_node.get(id(curr), _node_edge_length(curr)))
+        curr = curr.parent_node
+    return distance
 
 
 # -----------------------------------------------------------------------------
