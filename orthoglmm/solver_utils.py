@@ -21,6 +21,12 @@ import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 
 Array = jax.Array
+NUMERICAL_LINEAR_ALGEBRA_ERRORS = (
+    FloatingPointError,
+    np.linalg.LinAlgError,
+    RuntimeError,
+    ValueError,
+)
 
 
 class TupleBackedDataclass:

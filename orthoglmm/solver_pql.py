@@ -17,14 +17,10 @@ import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 from jax import jit  # noqa: E402
 
+from orthoglmm.solver_utils import NUMERICAL_LINEAR_ALGEBRA_ERRORS  # noqa: E402
+
 Array = jax.Array
 Family = Literal["bernoulli", "poisson", "gaussian"]
-_NUMERICAL_LINEAR_ALGEBRA_ERRORS = (
-    FloatingPointError,
-    np.linalg.LinAlgError,
-    RuntimeError,
-    ValueError,
-)
 
 
 @dataclass(frozen=True)
@@ -352,7 +348,7 @@ def _grad_hess_metrics(
         e_beta = jnp.zeros((H.shape[0],), dtype=H.dtype).at[1].set(1.0)
         beta_col = jsp.linalg.cho_solve((L_H, True), e_beta)
         var_beta_full = float(beta_col[1])
-    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         hess_ok = False
 
     # Profile fallback via Schur complement if full inversion is bad.
@@ -366,7 +362,7 @@ def _grad_hess_metrics(
         S = H_ff - H_fr @ jnp.linalg.solve(H_rr, H_fr.T)
         S_reg = S + jitter * jnp.eye(S.shape[0])
         var_beta_profile = float(jnp.linalg.inv(S_reg)[1, 1])
-    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         hess_ok = False
 
     # Choose variance: prefer full if finite and not absurdly large.

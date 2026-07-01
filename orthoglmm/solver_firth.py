@@ -15,13 +15,9 @@ import jax.numpy as jnp  # noqa: E402
 import jax.scipy as jsp  # noqa: E402
 from jax import jit  # noqa: E402
 
+from orthoglmm.solver_utils import NUMERICAL_LINEAR_ALGEBRA_ERRORS  # noqa: E402
+
 Array = jax.Array
-_NUMERICAL_LINEAR_ALGEBRA_ERRORS = (
-    FloatingPointError,
-    np.linalg.LinAlgError,
-    RuntimeError,
-    ValueError,
-)
 
 
 @dataclass(frozen=True)
@@ -155,7 +151,7 @@ def _solve_firth(
         H_reg = H + (jitter + 1e-9) * jnp.eye(H.shape[0])
         try:
             step = jsp.linalg.solve(H_reg, g)
-        except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
             jitter *= 10.0
             continue
         beta_new = beta - step
@@ -172,7 +168,7 @@ def _solve_firth(
         H_reg = H + jitter * jnp.eye(H.shape[0])
         cov = jsp.linalg.inv(H_reg)
         cov_ok = True
-    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         cov = None
     return (
         np.asarray(beta),
@@ -214,7 +210,7 @@ def _solve_firth_dynamic(
                 ridge_lambda,
                 float(jitter),
             )
-        except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
             jitter *= 10.0
             continue
         step_norm_f = float(step_norm)
@@ -245,7 +241,7 @@ def _solve_firth_dynamic(
         )
         cov_np = np.asarray(cov)
         cov_ok = bool(np.all(np.isfinite(cov_np)))
-    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         cov = None
     return (
         np.asarray(beta),

@@ -15,14 +15,9 @@ import jax.scipy as jsp  # noqa: E402
 
 from orthoglmm.solver_firth import _run_firth_refit  # noqa: E402
 from orthoglmm.solver_pql import _pql_loss_dynamic  # noqa: E402
+from orthoglmm.solver_utils import NUMERICAL_LINEAR_ALGEBRA_ERRORS  # noqa: E402
 from orthoglmm.statistics import two_sided_p_from_z  # noqa: E402
 
-_NUMERICAL_LINEAR_ALGEBRA_ERRORS = (
-    FloatingPointError,
-    np.linalg.LinAlgError,
-    RuntimeError,
-    ValueError,
-)
 _FIRTH_REFIT_ERRORS = (
     ArithmeticError,
     FloatingPointError,
@@ -112,7 +107,7 @@ def beta_variance_from_hessian(
         e_beta = jnp.zeros((hessian.shape[0],), dtype=hessian.dtype).at[1].set(1.0)
         beta_col = jsp.linalg.cho_solve((chol, True), e_beta)
         var_beta = float(beta_col[1])
-    except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+    except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
         hessian_ok = False
         h_reg = hessian + opts.hessian_jitter * jnp.eye(hessian.shape[0])
         var_beta = float("nan")
@@ -125,7 +120,7 @@ def beta_variance_from_hessian(
             schur = h_ff - h_fr @ jnp.linalg.solve(h_rr, h_fr.T)
             schur_reg = schur + opts.hessian_jitter * jnp.eye(schur.shape[0])
             var_beta = float(jnp.linalg.inv(schur_reg)[1, 1])
-        except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
             hessian_ok = False
 
     if (not np.isfinite(var_beta)) or var_beta <= 0:
@@ -138,7 +133,7 @@ def beta_variance_from_hessian(
             second = (f_plus - 2 * f0 + f_minus) / (eps**2)
             if np.isfinite(second) and second > 0:
                 var_beta = float(1.0 / (second + 1e-8))
-        except _NUMERICAL_LINEAR_ALGEBRA_ERRORS:
+        except NUMERICAL_LINEAR_ALGEBRA_ERRORS:
             hessian_ok = False
     return var_beta, hessian_ok
 
