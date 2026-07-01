@@ -1767,15 +1767,18 @@ def _sequence_signal_gates_pass(row: pd.Series | dict) -> bool:
 
 
 def _row_signal_fdrs(row: pd.Series | dict) -> list[tuple[str, float]]:
-    signal_fdrs: list[tuple[str, float]] = []
-    for assay, _p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS:
-        try:
-            fdr = float(row.get(fdr_col, float("nan")))
-        except (TypeError, ValueError):
-            fdr = float("nan")
-        if np.isfinite(fdr):
-            signal_fdrs.append((assay, fdr))
-    return signal_fdrs
+    return [
+        (assay, fdr)
+        for assay, _p_col, fdr_col in SEQUENCE_SIGNAL_ASSAYS
+        if np.isfinite(fdr := _row_float(row, fdr_col))
+    ]
+
+
+def _row_float(row: pd.Series | dict, key: str) -> float:
+    try:
+        return float(row.get(key, float("nan")))
+    except (TypeError, ValueError):
+        return float("nan")
 
 
 def _row_signal_summary(
