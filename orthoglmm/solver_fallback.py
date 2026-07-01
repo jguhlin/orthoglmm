@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal, NamedTuple, Optional
 
 import numpy as np
 
@@ -10,18 +10,26 @@ import jax
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
-import jax.scipy as jsp
-from jax.scipy import stats as jstats
+import jax.numpy as jnp  # noqa: E402
+import jax.scipy as jsp  # noqa: E402
+from jax.scipy import stats as jstats  # noqa: E402
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson", "gaussian"]
 
 try:
     from sklearn.linear_model import LogisticRegression, PoissonRegressor
-except Exception:
+except ImportError:
     LogisticRegression = None
     PoissonRegressor = None
+
+
+class FallbackInputs(NamedTuple):
+    x: np.ndarray
+    y: np.ndarray
+    covariates: Optional[np.ndarray]
+    sample_weight: Optional[np.ndarray]
+    diag: dict
 
 
 def _warm_start(x_np: np.ndarray, y_np: np.ndarray, family: Family) -> np.ndarray:
@@ -109,9 +117,7 @@ def _failed_fallback_result(
     error: str,
     *,
     method: str = "fallback_ridge",
-    n_input_observations: int,
-    n_solver_observations: int,
-    n_solver_dropped_nonfinite: int = 0,
+    input_diag: dict,
 ) -> dict:
     return {
         "beta": float("nan"),
@@ -128,9 +134,9 @@ def _failed_fallback_result(
         "hessian_ok": False,
         "method": method,
         "error": error,
-        "n_input_observations": int(n_input_observations),
-        "n_solver_observations": int(n_solver_observations),
-        "n_solver_dropped_nonfinite": int(n_solver_dropped_nonfinite),
+        "n_input_observations": int(input_diag["n_input_observations"]),
+        "n_solver_observations": int(input_diag["n_solver_observations"]),
+        "n_solver_dropped_nonfinite": int(input_diag["n_solver_dropped_nonfinite"]),
     }
 
 
@@ -139,42 +145,71 @@ def _finite_fallback_inputs(
     y_arr: np.ndarray,
     covariates: Optional[np.ndarray],
     sample_weight: Optional[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], dict]:
+) -> FallbackInputs:
     n_input = int(x_arr.shape[0])
     mask = np.isfinite(x_arr) & np.isfinite(y_arr)
-    cov_np = None
-    if covariates is not None:
-        cov_np = np.asarray(covariates, dtype=float)
-        if cov_np.ndim == 1:
-            cov_np = cov_np.reshape(-1, 1)
-        if cov_np.shape[0] != n_input:
-            raise ValueError(
-                f"covariates shape {cov_np.shape} does not match n={n_input}"
-            )
+    cov_np = _normalize_fallback_covariates(covariates, n_input)
+    sw = _normalize_fallback_weights(sample_weight, n_input)
+    if cov_np is not None:
         mask &= np.all(np.isfinite(cov_np), axis=1)
-    sw = None
-    if sample_weight is not None:
-        sw = np.asarray(sample_weight, dtype=float).reshape(-1)
-        if sw.shape[0] != n_input:
-            raise ValueError(
-                f"sample_weight length {sw.shape[0]} does not match n={n_input}"
-            )
+    if sw is not None:
         mask &= np.isfinite(sw)
 
-    diag = {
-        "n_input_observations": n_input,
-        "n_solver_observations": int(np.sum(mask)),
-        "n_solver_dropped_nonfinite": int(n_input - np.sum(mask)),
-    }
+    return _filtered_fallback_inputs(x_arr, y_arr, cov_np, sw, mask)
+
+
+def _normalize_fallback_covariates(
+    covariates: Optional[np.ndarray], n_input: int
+) -> Optional[np.ndarray]:
+    if covariates is None:
+        return None
+    cov_np = np.asarray(covariates, dtype=float)
+    if cov_np.ndim == 1:
+        cov_np = cov_np.reshape(-1, 1)
+    if cov_np.shape[0] != n_input:
+        raise ValueError(f"covariates shape {cov_np.shape} does not match n={n_input}")
+    return cov_np
+
+
+def _normalize_fallback_weights(
+    sample_weight: Optional[np.ndarray], n_input: int
+) -> Optional[np.ndarray]:
+    if sample_weight is None:
+        return None
+    sw = np.asarray(sample_weight, dtype=float).reshape(-1)
+    if sw.shape[0] != n_input:
+        raise ValueError(
+            f"sample_weight length {sw.shape[0]} does not match n={n_input}"
+        )
+    return sw
+
+
+def _filtered_fallback_inputs(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    cov_np: Optional[np.ndarray],
+    sw: Optional[np.ndarray],
+    mask: np.ndarray,
+) -> FallbackInputs:
+    diag = _fallback_input_diag(int(x_arr.shape[0]), mask)
     if np.all(mask):
-        return x_arr, y_arr, cov_np, sw, diag
-    return (
+        return FallbackInputs(x_arr, y_arr, cov_np, sw, diag)
+    return FallbackInputs(
         x_arr[mask],
         y_arr[mask],
         None if cov_np is None else cov_np[mask],
         None if sw is None else sw[mask],
         diag,
     )
+
+
+def _fallback_input_diag(n_input: int, mask: np.ndarray) -> dict:
+    n_solver = int(np.sum(mask))
+    return {
+        "n_input_observations": n_input,
+        "n_solver_observations": n_solver,
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
 
 
 def _fallback_feature_matrix(
@@ -212,7 +247,7 @@ def _ridge_se_from_weights(
     try:
         cov = np.linalg.inv(H)
         return float(np.sqrt(cov[1, 1]))
-    except Exception:
+    except np.linalg.LinAlgError:
         return float("nan")
 
 
@@ -290,71 +325,61 @@ def solve_ridge_fallback(
         raise ValueError(
             f"x_pheno length {x_arr.shape[0]} != y length {y_arr.shape[0]}"
         )
-    x_arr, y_arr, cov_np, sw, input_diag = _finite_fallback_inputs(
-        x_arr, y_arr, covariates, sample_weight
-    )
-    if x_arr.size < 3:
+    inputs = _finite_fallback_inputs(x_arr, y_arr, covariates, sample_weight)
+    if inputs.x.size < 3:
         return _failed_fallback_result(
             "fewer than three finite observations after filtering",
-            n_input_observations=input_diag["n_input_observations"],
-            n_solver_observations=input_diag["n_solver_observations"],
-            n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
+            input_diag=inputs.diag,
         )
 
-    X_feat = _fallback_feature_matrix(x_arr, cov_np)
-    solved = _solve_fallback_coefficients(
-        family, X_feat, y_arr, sw, ridge_lambda, input_diag
-    )
+    X_feat = _fallback_feature_matrix(inputs.x, inputs.covariates)
+    solved = _solve_fallback_coefficients(family, X_feat, inputs, ridge_lambda)
     if isinstance(solved, dict):
         return solved
     beta, se, n_iter = solved
-    return _successful_fallback_result(beta, se, n_iter, input_diag)
+    return _successful_fallback_result(beta, se, n_iter, inputs.diag)
 
 
 def _solve_fallback_coefficients(
     family: Family,
     X_feat: np.ndarray,
-    y_arr: np.ndarray,
-    sw: Optional[np.ndarray],
+    inputs: FallbackInputs,
     ridge_lambda: float,
-    input_diag: dict,
 ) -> FallbackSolve:
     if family == "bernoulli":
-        return _solve_bernoulli_fallback(X_feat, y_arr, sw, ridge_lambda, input_diag)
+        return _solve_bernoulli_fallback(X_feat, inputs, ridge_lambda)
     if family == "poisson":
-        return _solve_poisson_fallback(X_feat, y_arr, sw, ridge_lambda)
+        return _solve_poisson_fallback(X_feat, inputs, ridge_lambda)
     if family == "gaussian":
-        beta, se = _solve_gaussian_ridge(X_feat, y_arr, sw, ridge_lambda)
+        beta, se = _solve_gaussian_ridge(
+            X_feat, inputs.y, inputs.sample_weight, ridge_lambda
+        )
         return beta, se, 0
     return {"error": f"Unsupported family {family}", "method": "fallback_ridge"}
 
 
 def _solve_bernoulli_fallback(
     X_feat: np.ndarray,
-    y_arr: np.ndarray,
-    sw: Optional[np.ndarray],
+    inputs: FallbackInputs,
     ridge_lambda: float,
-    input_diag: dict,
 ) -> FallbackSolve:
     if LogisticRegression is None:
         return {"error": "sklearn not installed", "method": "fallback_ridge"}
-    vals = np.unique(y_arr[np.isfinite(y_arr)])
+    vals = np.unique(inputs.y[np.isfinite(inputs.y)])
     if vals.size < 2:
         return _failed_fallback_result(
             "bernoulli response has fewer than two classes after filtering",
-            n_input_observations=input_diag["n_input_observations"],
-            n_solver_observations=input_diag["n_solver_observations"],
-            n_solver_dropped_nonfinite=input_diag["n_solver_dropped_nonfinite"],
+            input_diag=inputs.diag,
         )
     C_val = 1.0 / max(ridge_lambda, 1e-4)
     model = LogisticRegression(
         fit_intercept=True, C=C_val, solver="lbfgs", max_iter=500
     )
-    model.fit(X_feat, y_arr, sample_weight=sw)
+    model.fit(X_feat, inputs.y, sample_weight=inputs.sample_weight)
     beta = float(model.coef_[0][0])
     work_w = model.predict_proba(X_feat)[:, 1]
     work_w = work_w * (1 - work_w) + 1e-8
-    work_w = _apply_optional_weights(work_w, sw)
+    work_w = _apply_optional_weights(work_w, inputs.sample_weight)
     se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
     n_iter = int(np.atleast_1d(getattr(model, "n_iter_", [0]))[0])
     return beta, se, n_iter
@@ -362,16 +387,15 @@ def _solve_bernoulli_fallback(
 
 def _solve_poisson_fallback(
     X_feat: np.ndarray,
-    y_arr: np.ndarray,
-    sw: Optional[np.ndarray],
+    inputs: FallbackInputs,
     ridge_lambda: float,
 ) -> FallbackSolve:
     if PoissonRegressor is None:
         return {"error": "sklearn not installed", "method": "fallback_ridge"}
     model = PoissonRegressor(alpha=ridge_lambda, fit_intercept=True, max_iter=500)
-    model.fit(X_feat, y_arr, sample_weight=sw)
+    model.fit(X_feat, inputs.y, sample_weight=inputs.sample_weight)
     beta = float(model.coef_[0])
-    work_w = _apply_optional_weights(model.predict(X_feat) + 1e-8, sw)
+    work_w = _apply_optional_weights(model.predict(X_feat) + 1e-8, inputs.sample_weight)
     se = _ridge_se_from_weights(X_feat, work_w, ridge_lambda)
     n_iter = int(getattr(model, "n_iter_", 0))
     return beta, se, n_iter
