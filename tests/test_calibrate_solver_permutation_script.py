@@ -1,84 +1,21 @@
 """Solver-permutation calibration script tests split from test_calibrate_script."""
 
-import test_calibrate_script as _base
+# ruff: noqa: F405
 
-for _name, _value in vars(_base).items():
-    if not _name.startswith(("__", "test_")):
-        globals()[_name] = _value
+from calibrate_script_facade import *  # noqa: F403
 
 
 def test_solver_permutation_phylo_matched_binned_outputs_metadata(tmp_path: Path):
-    prep_path = tmp_path / "prep.npz"
-    np.savez(
-        prep_path,
-        species_list=np.array(["A_a", "B_b", "C_c", "D_d"], dtype=str),
-        phylo_cov=np.eye(4, dtype=float),
-        phenotype=np.array([1.0, 0.0, 1.0, 0.0], dtype=float),
-        busco=np.array([]),
-        covariates=np.empty((4, 0)),
-        bridge_weights=np.ones(4, dtype=float),
-        pc_covariates=np.empty((4, 0)),
-        n_eff=np.array([4.0], dtype=float),
-    )
-    gw = pd.DataFrame(
-        {
-            "orthogroup_id": ["OG1", "OG1", "OG2", "OG2", "OG3", "OG3"],
-            "test_mode": [
-                "presence_absence",
-                "copy_number",
-                "presence_absence",
-                "copy_number",
-                "presence_absence",
-                "copy_number",
-            ],
-            "z_score": [0.2, 0.3, 0.8, 0.4, 1.0, 0.7],
-            "wald_p": [0.8, 0.7, 0.4, 0.6, 0.3, 0.5],
-        }
-    )
-    gw_path = tmp_path / "genome.csv"
-    gw.to_csv(gw_path, index=False)
-    count_path = tmp_path / "counts.tsv"
-    pd.DataFrame(
-        {
-            "orthogroup_id": ["OG1", "OG2", "OG3"],
-            "A_a": [1, 1, 0],
-            "B_b": [0, 1, 1],
-            "C_c": [0, 0, 2],
-            "D_d": [0, 0, 3],
-        }
-    ).to_csv(count_path, sep="\t", index=False)
-
+    prep_path, gw_path, count_path = _write_tiny_solver_calibration_inputs(tmp_path)
     out_prefix = tmp_path / "cal"
     proc = subprocess.run(
         [
-            sys.executable,
-            str(_CALIBRATE_PATH),
-            "--genome-wide",
-            str(gw_path),
-            "--prep-npz",
-            str(prep_path),
-            "--calibration-backend",
-            "solver_permutation",
-            "--count-matrix",
-            str(count_path),
-            "--solver-null-scheme",
-            "phylo_matched",
-            "--solver-null-binning",
-            "matched",
-            "--solver-null-ogs",
-            "3",
-            "--solver-null-perms",
-            "2",
-            "--solver-null-min-pool",
-            "1",
-            "--solver-presence-bins",
-            "3",
-            "--solver-copy-bins",
-            "2",
-            "--solver-reps-per-bin",
-            "1",
-            "--rho-blend",
-            "1.0",
+            *_tiny_solver_calibration_common_args(
+                prep_path,
+                gw_path,
+                count_path,
+                solver_null_binning="matched",
+            ),
             "--out-prefix",
             str(out_prefix),
         ],
@@ -1274,8 +1211,8 @@ def test_apply_solver_pools_to_df_neutralizes_not_testable_rows():
     assert const["fdr"] == 1.0
     assert const["empirical_q"] == 1.0
     assert const["calibration_status"] == "not_testable"
-    assert const["calibration_failed"] == False
-    assert const["solver_failed"] == False
+    assert not const["calibration_failed"]
+    assert not const["solver_failed"]
     assert payload["presence_absence"]["not_testable_rows"] == 1
     assert "OG_const" not in set(top["orthogroup_id"])
 
