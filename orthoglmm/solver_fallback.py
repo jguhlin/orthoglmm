@@ -15,6 +15,10 @@ import jax.scipy as jsp  # noqa: E402
 from jax.scipy import stats as jstats  # noqa: E402
 
 from orthoglmm.solver_output import failed_solver_result_fields  # noqa: E402
+from orthoglmm.solver_utils import (  # noqa: E402
+    _optional_covariate_matrix,
+    finite_input_diagnostics,
+)
 
 Array = jax.Array
 Family = Literal["bernoulli", "poisson", "gaussian"]
@@ -144,7 +148,7 @@ def _finite_fallback_inputs(
 ) -> FallbackInputs:
     n_input = int(x_arr.shape[0])
     mask = np.isfinite(x_arr) & np.isfinite(y_arr)
-    cov_np = _normalize_fallback_covariates(covariates, n_input)
+    cov_np = _optional_covariate_matrix(covariates, n_input)
     sw = _normalize_fallback_weights(sample_weight, n_input)
     if cov_np is not None:
         mask &= np.all(np.isfinite(cov_np), axis=1)
@@ -152,19 +156,6 @@ def _finite_fallback_inputs(
         mask &= np.isfinite(sw)
 
     return _filtered_fallback_inputs(_FallbackArrays(x_arr, y_arr, cov_np, sw), mask)
-
-
-def _normalize_fallback_covariates(
-    covariates: Optional[np.ndarray], n_input: int
-) -> Optional[np.ndarray]:
-    if covariates is None:
-        return None
-    cov_np = np.asarray(covariates, dtype=float)
-    if cov_np.ndim == 1:
-        cov_np = cov_np.reshape(-1, 1)
-    if cov_np.shape[0] != n_input:
-        raise ValueError(f"covariates shape {cov_np.shape} does not match n={n_input}")
-    return cov_np
 
 
 def _normalize_fallback_weights(
@@ -184,7 +175,7 @@ def _filtered_fallback_inputs(
     arrays: _FallbackArrays,
     mask: np.ndarray,
 ) -> FallbackInputs:
-    diag = _fallback_input_diag(int(arrays.x.shape[0]), mask)
+    diag = finite_input_diagnostics(int(arrays.x.shape[0]), mask)
     if np.all(mask):
         return FallbackInputs(
             arrays.x, arrays.y, arrays.covariates, arrays.sample_weight, diag
@@ -196,15 +187,6 @@ def _filtered_fallback_inputs(
         None if arrays.sample_weight is None else arrays.sample_weight[mask],
         diag,
     )
-
-
-def _fallback_input_diag(n_input: int, mask: np.ndarray) -> dict:
-    n_solver = int(np.sum(mask))
-    return {
-        "n_input_observations": n_input,
-        "n_solver_observations": n_solver,
-        "n_solver_dropped_nonfinite": int(n_input - n_solver),
-    }
 
 
 def _fallback_feature_matrix(

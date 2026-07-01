@@ -228,6 +228,15 @@ def _optional_covariate_matrix(
     return cov
 
 
+def finite_input_diagnostics(n_input: int, mask: np.ndarray) -> dict:
+    n_solver = int(np.sum(mask))
+    return {
+        "n_input_observations": n_input,
+        "n_solver_observations": n_solver,
+        "n_solver_dropped_nonfinite": int(n_input - n_solver),
+    }
+
+
 def _checked_covariance(P_cov: np.ndarray, n: int) -> np.ndarray:
     P_arr = np.asarray(P_cov, dtype=np.float64)
     if P_arr.shape[0] != n or P_arr.shape[1] != n:

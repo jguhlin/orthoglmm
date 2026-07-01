@@ -27,6 +27,7 @@ from orthoglmm.solver_utils import (  # noqa: E402
     _array_content_cache_key,
     _pad_inputs_for_solver,
     calculate_neff_from_cov,
+    finite_input_diagnostics,
 )
 from orthoglmm.statistics import (  # noqa: E402
     covariance_to_correlation,
@@ -324,15 +325,6 @@ def _optional_observed_covariates(
     return cov_arr, np.all(np.isfinite(cov_arr), axis=1)
 
 
-def _finite_input_diagnostics(n_input: int, mask: np.ndarray) -> dict:
-    n_solver = int(np.sum(mask))
-    return {
-        "n_input_observations": n_input,
-        "n_solver_observations": n_solver,
-        "n_solver_dropped_nonfinite": int(n_input - n_solver),
-    }
-
-
 def _apply_finite_solver_mask(context: FiniteMaskContext) -> FiniteSolverInputs:
     mask = context.mask
     if np.all(mask):
@@ -384,7 +376,7 @@ def _finite_solver_inputs(inputs: RawSolverInputs) -> FiniteSolverInputs:
             covariates=cov_arr,
             weights=weights_arr,
             mask=mask,
-            diagnostics=_finite_input_diagnostics(n_input, mask),
+            diagnostics=finite_input_diagnostics(n_input, mask),
         )
     )
 
