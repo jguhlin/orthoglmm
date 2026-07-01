@@ -6,6 +6,10 @@ import pandas as pd
 from orthoglmm import concat_results
 
 
+def test_summarize_records_accepts_empty_input():
+    assert concat_results._summarize_records([]) == ([], [])
+
+
 def test_summarize_records_dispatches_deterministic_and_structured_rows():
     deterministic_rows = [
         {

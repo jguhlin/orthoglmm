@@ -33,6 +33,31 @@ from orthoglmm.concat_nodes import (
     _process_nodes_df,
 )
 
+__all__ = [
+    "_CHI2_MEDIAN_1DF",
+    "_add_main_empirical_pvalues",
+    "_add_main_gate_and_priority",
+    "_apply_main_isotonic_calibrator",
+    "_canary_pvalue_map",
+    "_fill_main_iso_for_test",
+    "_finite_numeric_array",
+    "_iso_eval",
+    "_iso_eval_main",
+    "_load_main_calibrator_maps",
+    "_main_iso_z_column",
+    "_refresh_main_iso_fdr",
+    "LEGACY_PREFIX_MAP",
+    "MAIN_TEST_CONFIGS",
+    "add_inference_stats",
+    "build_parser",
+    "lambda_gc",
+    "load_json",
+    "main",
+    "summarize_main_tests",
+    "summarize_main_tests_deterministic",
+    "summarize_node_tests",
+]
+
 
 @dataclass(frozen=True)
 class _MainTestConfig:
@@ -101,6 +126,8 @@ LEGACY_PREFIX_MAP = {
     "phenotype_vs_gene_random_slope": "pa_rs",
 }
 
+_DETERMINISTIC_MAIN_MODELS = {"presence", "copynumber"}
+
 
 def load_json(path: Path):
     try:
@@ -126,18 +153,22 @@ def summarize_main_tests_deterministic(
     main_rows: list[dict] = []
     node_rows: list[dict] = []
     for r in rows:
-        og = r.get("orthogroup_id")
-        model = r.get("model")
-        if not og or not model:
-            continue
-        if model in ("presence", "copynumber"):
-            main_rows.append(_deterministic_main_row(r, og, model))
-        elif model == "node":
-            node_rows.append(_deterministic_node_row(r, og))
-        else:
-            # error / other rows are ignored here
-            continue
+        _append_deterministic_row(r, main_rows, node_rows)
     return main_rows, node_rows
+
+
+def _append_deterministic_row(
+    row: dict, main_rows: list[dict], node_rows: list[dict]
+) -> None:
+    og = row.get("orthogroup_id")
+    model = row.get("model")
+    if not og or not model:
+        return
+    if model in _DETERMINISTIC_MAIN_MODELS:
+        main_rows.append(_deterministic_main_row(row, og, model))
+        return
+    if model == "node":
+        node_rows.append(_deterministic_node_row(row, og))
 
 
 def _deterministic_main_row(r: dict, og: str, model: str) -> dict:
@@ -358,17 +389,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _summarize_records(recs: list) -> tuple[list[dict], list[dict]]:
+    if not recs:
+        return [], []
+    if isinstance(recs[0], list):
+        return _summarize_deterministic_records(recs)
+    return _summarize_structured_records(recs)
+
+
+def _summarize_deterministic_records(recs: list) -> tuple[list[dict], list[dict]]:
     main_rows: list[dict] = []
     node_rows: list[dict] = []
-    is_det = isinstance(recs[0], list)
-    if is_det:
-        for rows in recs:
-            if isinstance(rows, list):
-                mr, nr = summarize_main_tests_deterministic(rows)
-                main_rows.extend(mr)
-                node_rows.extend(nr)
-        return main_rows, node_rows
+    for rows in recs:
+        if not isinstance(rows, list):
+            continue
+        mr, nr = summarize_main_tests_deterministic(rows)
+        main_rows.extend(mr)
+        node_rows.extend(nr)
+    return main_rows, node_rows
 
+
+def _summarize_structured_records(recs: list[dict]) -> tuple[list[dict], list[dict]]:
+    main_rows: list[dict] = []
+    node_rows: list[dict] = []
     for rec in recs:
         main_rows.extend(summarize_main_tests(rec))
         node_rows.extend(summarize_node_tests(rec))
