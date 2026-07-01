@@ -6,6 +6,9 @@ import numpy as np
 from scipy import stats
 
 CHI2_MEDIAN_1DF = float(stats.chi2.ppf(0.5, 1))
+_MID_P_ABS_UPPER = ("upper", True)
+_MID_P_UPPER = ("upper", False)
+_MID_P_LOWER = ("lower", False)
 
 
 def _as_float_array(values) -> np.ndarray:
@@ -176,36 +179,13 @@ def uniform_ks(pvals) -> dict[str, float | int]:
 def mid_p_from_abs(obs_z: float, null_z) -> float:
     """Two-sided empirical mid-p using absolute z-scores."""
 
-    pool = np.abs(_as_float_array(null_z).reshape(-1))
-    pool = pool[np.isfinite(pool)]
-    try:
-        obs = abs(float(obs_z))
-    except (TypeError, ValueError):
-        return float("nan")
-    if pool.size == 0 or not np.isfinite(obs):
-        return float("nan")
-    gt = int(np.sum(pool > obs))
-    eq = int(np.sum(pool == obs))
-    return float((1.0 + gt + 0.5 * eq) / (1.0 + pool.size))
+    return _mid_p_scalar(obs_z, null_z, _MID_P_ABS_UPPER)
 
 
 def mid_p_from_abs_array(obs_z, null_z) -> np.ndarray:
     """Vectorized two-sided empirical mid-p using absolute z-scores."""
 
-    obs = np.abs(_as_float_array(obs_z))
-    pool = np.abs(_as_float_array(null_z).reshape(-1))
-    pool = np.sort(pool[np.isfinite(pool)])
-    out = np.full(obs.shape, np.nan, dtype=float)
-    valid = np.isfinite(obs)
-    if pool.size == 0 or not np.any(valid):
-        return out
-    valid_obs = obs[valid]
-    lo = np.searchsorted(pool, valid_obs, side="left")
-    hi = np.searchsorted(pool, valid_obs, side="right")
-    gt = pool.size - hi
-    eq = hi - lo
-    out[valid] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
-    return out
+    return _mid_p_array(obs_z, null_z, _MID_P_ABS_UPPER)
 
 
 def mid_p_upper(obs: float, vals) -> float:
@@ -215,60 +195,73 @@ def mid_p_upper(obs: float, vals) -> float:
     null pools return NaN.
     """
 
-    pool = _as_float_array(vals).reshape(-1)
-    pool = pool[np.isfinite(pool)]
-    try:
-        obs_f = float(obs)
-    except (TypeError, ValueError):
-        return float("nan")
-    if pool.size == 0 or not np.isfinite(obs_f):
-        return float("nan")
-    gt = int(np.sum(pool > obs_f))
-    eq = int(np.sum(pool == obs_f))
-    return float((1.0 + gt + 0.5 * eq) / (1.0 + pool.size))
+    return _mid_p_scalar(obs, vals, _MID_P_UPPER)
 
 
 def mid_p_upper_array(obs, vals) -> np.ndarray:
     """Vectorized upper-tail empirical mid-p against one null pool."""
 
-    obs_arr = _as_float_array(obs)
-    pool = _as_float_array(vals).reshape(-1)
-    pool = np.sort(pool[np.isfinite(pool)])
-    out = np.full(obs_arr.shape, np.nan, dtype=float)
-    valid = np.isfinite(obs_arr)
-    if pool.size == 0 or not np.any(valid):
-        return out
-    valid_obs = obs_arr[valid]
-    lo = np.searchsorted(pool, valid_obs, side="left")
-    hi = np.searchsorted(pool, valid_obs, side="right")
-    gt = pool.size - hi
-    eq = hi - lo
-    out[valid] = (1.0 + gt + 0.5 * eq) / (1.0 + pool.size)
-    return out
+    return _mid_p_array(obs, vals, _MID_P_UPPER)
 
 
 def mid_p_lower(obs: float, vals) -> float:
     """Lower-tail empirical mid-p with +1 smoothing."""
 
-    pool = _as_float_array(vals).reshape(-1)
-    pool = pool[np.isfinite(pool)]
-    try:
-        obs_f = float(obs)
-    except (TypeError, ValueError):
-        return float("nan")
-    if pool.size == 0 or not np.isfinite(obs_f):
-        return float("nan")
-    lt = int(np.sum(pool < obs_f))
-    eq = int(np.sum(pool == obs_f))
-    return float((1.0 + lt + 0.5 * eq) / (1.0 + pool.size))
+    return _mid_p_scalar(obs, vals, _MID_P_LOWER)
 
 
 def mid_p_lower_array(obs, vals) -> np.ndarray:
     """Vectorized lower-tail empirical mid-p against one null pool."""
 
-    obs_arr = _as_float_array(obs)
+    return _mid_p_array(obs, vals, _MID_P_LOWER)
+
+
+def _finite_mid_p_pool(
+    vals, mode: tuple[str, bool], *, sort: bool = False
+) -> np.ndarray:
+    _, absolute = mode
     pool = _as_float_array(vals).reshape(-1)
-    pool = np.sort(pool[np.isfinite(pool)])
+    if absolute:
+        pool = np.abs(pool)
+    pool = pool[np.isfinite(pool)]
+    if sort:
+        pool = np.sort(pool)
+    return pool
+
+
+def _finite_mid_p_observation(obs, mode: tuple[str, bool]) -> float:
+    _, absolute = mode
+    try:
+        obs_f = float(obs)
+    except (TypeError, ValueError):
+        return float("nan")
+    if absolute:
+        obs_f = abs(obs_f)
+    return obs_f if np.isfinite(obs_f) else float("nan")
+
+
+def _mid_p_scalar(obs: float, vals, mode: tuple[str, bool]) -> float:
+    tail, _ = mode
+    pool = _finite_mid_p_pool(vals, mode)
+    obs_f = _finite_mid_p_observation(obs, mode)
+    if pool.size == 0 or not np.isfinite(obs_f):
+        return float("nan")
+    if tail == "upper":
+        extreme = int(np.sum(pool > obs_f))
+    elif tail == "lower":
+        extreme = int(np.sum(pool < obs_f))
+    else:
+        raise ValueError("tail must be 'upper' or 'lower'")
+    eq = int(np.sum(pool == obs_f))
+    return float((1.0 + extreme + 0.5 * eq) / (1.0 + pool.size))
+
+
+def _mid_p_array(obs, vals, mode: tuple[str, bool]) -> np.ndarray:
+    tail, absolute = mode
+    obs_arr = _as_float_array(obs)
+    if absolute:
+        obs_arr = np.abs(obs_arr)
+    pool = _finite_mid_p_pool(vals, mode, sort=True)
     out = np.full(obs_arr.shape, np.nan, dtype=float)
     valid = np.isfinite(obs_arr)
     if pool.size == 0 or not np.any(valid):
@@ -276,9 +269,14 @@ def mid_p_lower_array(obs, vals) -> np.ndarray:
     valid_obs = obs_arr[valid]
     lo = np.searchsorted(pool, valid_obs, side="left")
     hi = np.searchsorted(pool, valid_obs, side="right")
-    lt = lo
+    if tail == "upper":
+        extreme = pool.size - hi
+    elif tail == "lower":
+        extreme = lo
+    else:
+        raise ValueError("tail must be 'upper' or 'lower'")
     eq = hi - lo
-    out[valid] = (1.0 + lt + 0.5 * eq) / (1.0 + pool.size)
+    out[valid] = (1.0 + extreme + 0.5 * eq) / (1.0 + pool.size)
     return out
 
 
@@ -326,7 +324,9 @@ def projected_empirical_q_floor(
 
     q, n_current = _q_floor_projection_inputs(current_q_floor, current_null_pool_size)
     n_target = _coerce_finite_float(target_null_pool_size)
-    if q is None or n_current is None or n_target is None or n_target < 0:
+    if q is None or n_current is None:
+        return float("nan")
+    if n_target is None or n_target < 0:
         return float("nan")
     return float(q * (np.floor(n_current) + 1.0) / (np.floor(n_target) + 1.0))
 
@@ -340,7 +340,9 @@ def required_null_pool_size_for_q_floor(
 
     q, n_current = _q_floor_projection_inputs(current_q_floor, current_null_pool_size)
     target = _coerce_finite_float(target_q_floor)
-    if q is None or n_current is None or target is None or not 0.0 < target <= 1.0:
+    if q is None or n_current is None:
+        return -1
+    if target is None or not 0.0 < target <= 1.0:
         return -1
     required = np.ceil(q * (np.floor(n_current) + 1.0) / target - 1.0)
     return int(max(0, required))
