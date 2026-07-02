@@ -183,8 +183,8 @@ process MAKE_NULL_TASKS {
     --species-tree ${params.species_tree} \
     --trait-name ${params.trait} \
     --solver-backend ${params.solver_backend ?: 'reverse_score'} \
-    --solver-null-scheme ${params.solver_null_scheme ?: 'fixed_trait_clade'} \
-    --solver-null-binning ${params.solver_null_binning ?: 'hybrid'} \
+    --solver-null-scheme ${params.solver_null_scheme ?: 'auto'} \
+    --solver-null-binning ${params.solver_null_binning ?: 'auto'} \
     --solver-null-n-chunks ${params.null_chunks} \
     --solver-null-ogs ${params.solver_null_ogs ?: 400} \
     --solver-reps-per-bin ${params.solver_reps_per_bin ?: 10} \
@@ -194,6 +194,12 @@ process MAKE_NULL_TASKS {
   """
 }
 ```
+
+The `auto` values are resolved when `make-tasks` builds the manifest. With
+`params.species_tree`, they become `fixed_trait_clade` plus `hybrid` binning;
+without it, they become `phylo_matched` plus `matched` binning. Nextflow owns
+the scheduling and retry policy. OrthoGLMM owns deterministic task assignment,
+settings hashes, and null-shard validation through the manifest.
 
 Then run chunks with another index channel:
 

@@ -158,8 +158,8 @@ pixi run orthoglmm make-tasks \
   --species-tree "$SPECIES_TREE" \
   --trait-name "$TRAIT" \
   --solver-backend reverse_score \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-null-n-chunks 400 \
   --solver-null-ogs 400 \
   --solver-reps-per-bin 10 \
@@ -168,9 +168,16 @@ pixi run orthoglmm make-tasks \
   --out-prefix "$RUN_ROOT/og/calibrated"
 ```
 
-Use `fixed_trait_clade` only when that null matches the trait question. For
-other binary trait structures, choose the null scheme deliberately and keep it
-matched across all null tasks.
+The `auto` values resolve inside the calibrator before the manifest is written.
+With `--species-tree`, auto becomes `fixed_trait_clade` plus `hybrid` binning.
+Without a species tree, auto becomes `phylo_matched` plus `matched` binning.
+Override these only when you are deliberately comparing null definitions, and
+keep the same resolved settings across all null tasks.
+
+The manifest is the scheduler boundary. `orthoglmm make-tasks` writes
+`manifest.json`, `tasks.parquet`, and deterministic chunk output paths; it does
+not submit SLURM jobs. The array job below maps each SLURM task ID to one
+manifest chunk.
 
 ## 6. Submit Solver-Null Chunks
 

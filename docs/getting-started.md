@@ -63,12 +63,12 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --solver-null-ogs 400 \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000 \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-null-min-pool 1000 \
   --out-prefix runs/test/output/calibrated
 ```
-This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup response vectors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
+This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. With `--species-tree`, `auto` resolves to `fixed_trait_clade` plus `hybrid`: it keeps the observed phenotype fixed and clade-shuffles orthogroup response vectors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
 
 For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated presence bin to avoid empirical p-value floor saturation.
 
@@ -87,8 +87,8 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --solver-null-workers 8 \
   --solver-null-output-dir runs/test/null_chunks \
   --resume \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000
 
@@ -100,8 +100,8 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --species-tree SpeciesTree.tre \
   --solver-null-task apply \
   --solver-null-input 'runs/test/null_chunks/chunk*.parquet' \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --out-prefix runs/test/calibrated
 ```
 

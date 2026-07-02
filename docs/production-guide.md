@@ -337,8 +337,8 @@ pixi run orthoglmm make-tasks \
   --solver-meta "$RUN_ROOT/og/solver_meta.json" \
   --species-tree "$SPECIES_TREE" \
   --trait-name "$TRAIT" \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-null-n-chunks 400 \
   --solver-null-ogs 400 \
   --solver-reps-per-bin 10 \
@@ -347,12 +347,13 @@ pixi run orthoglmm make-tasks \
   --out-prefix "$RUN_ROOT/og/calibrated"
 ```
 
-**Pick the null scheme deliberately.** `--solver-null-scheme` (runbook key
-`SOLVER_NULL_SCHEME`, default `fixed_trait_clade`) materially changes results for
-binary traits. Use `fixed_trait_clade` when the observed trait geometry must be
-preserved, especially for singular or near-singular origins where simulated
-phenotypes are not plausible. Use `phylo_matched` when the inferential question is
-a convergent gain/loss pattern and a matched phenotype null is the better model.
+**Use automatic null selection unless you are comparing null definitions.**
+With `--species-tree`, `--solver-null-scheme auto --solver-null-binning auto`
+resolves to `fixed_trait_clade` plus `hybrid`, preserving the observed trait
+geometry for singular or near-singular origins where simulated phenotypes are
+not plausible. Without a species tree, auto resolves to `phylo_matched` plus
+`matched`. Override the null scheme deliberately when the inferential question
+requires a different null, and record that override in the runbook.
 
 If calibration diagnostics fail or a positive-control signal loses its expected
 direction, rerun the calibration chain with the alternate scheme and keep both

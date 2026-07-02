@@ -58,8 +58,9 @@ follow-up hypotheses, but they should be described as HOG, duplication-retention
 and putative-xenolog burden tests rather than GWAS.
 
 For structured binary traits, include a species tree in the TOML. With
-`solver_null_scheme = "auto"`, this selects `fixed_trait_clade`; otherwise the
-pipeline falls back to `phylo_matched`.
+`solver_null_scheme = "auto"` and `solver_null_binning = "auto"`, this selects
+`fixed_trait_clade` plus `hybrid`; without a species tree the pipeline falls
+back to `phylo_matched` plus `matched`.
 
 Claim supported: genome-content association after phylogenetic calibration.
 

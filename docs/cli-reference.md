@@ -210,7 +210,7 @@ additional null draws/permutations would need to be scheduled. The
 | `--out-prefix` | Prefix for genome-wide/top/calibrator outputs. |
 | `--skip-null-parquet` | Disable writing `_null_chunks.parquet`. |
 
-This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus `fixed_trait_clade` / `hybrid` null reruns for highly structured binary traits. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
+This is the calibration entry point used by the deterministic DAG and Nextflow. The preferred current operational path is explicit `--calibration-backend solver_permutation` plus `--solver-null-scheme auto --solver-null-binning auto`. With a species tree, auto resolves to `fixed_trait_clade` / `hybrid`, which is the production path for highly structured binary traits. Without a species tree, auto resolves to `phylo_matched` / `matched`. For large datasets, run `fit` as an array job, then run one `apply` job over the generated shards. The legacy `parametric` backend remains available for diagnostics only.
 
 Calibrated genome-wide outputs keep legacy columns such as `wald_p`, `p_val_calibrated`, and `fdr`, and also add v1 aliases and diagnostics: `feature_id`, `feature_type`, `trait`, `model_family`, `effect`, `direction`, `empirical_p`, `empirical_q`, `empirical_p_floor`, `empirical_p_floor_censored`, `n_null_replicates`, `calibration_mode`, `calibration_status`, `convergence_status`, `species_mask_id`, `settings_hash`, `tree_hash`, `trait_hash`, `covariate_hash`, `feature_matrix_hash`, `dedup_enabled`, and minimal QC flags such as `testable`, `too_rare`, `nearly_fixed`, `low_effective_sample`, `high_missingness`, `calibration_failed`, `solver_failed`, `convergence_warning`, and `dedup_signature`.
 
@@ -220,6 +220,10 @@ For whole-genome transitions, target about 10,000 nulls per populated presence b
 
 The `orthoglmm` console script exposes scheduler-agnostic wrappers around the
 same trusted solver-null calibration path used by `scripts/calibrate.py`.
+These wrappers split work into manifest chunks for SLURM arrays, Nextflow
+processes, or local workers. They do not submit scheduler jobs by themselves.
+Keep `--solver-null-scheme auto --solver-null-binning auto` in the forwarded
+calibration args unless you are deliberately comparing null definitions.
 
 | Command | Purpose |
 | --- | --- |
@@ -244,8 +248,8 @@ orthoglmm make-tasks \
   --calibration-backend solver_permutation \
   --solver-meta runs/test/solver_meta.json \
   --species-tree SpeciesTree.tre \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-null-n-chunks 64 \
   --solver-null-perms 1000 \
   --solver-reps-per-bin 10 \
@@ -295,6 +299,9 @@ points honestly.
 
 These commands do not introduce a new statistical method. They are manifest and
 execution wrappers over the existing solver-null fit/apply calibration logic.
+The automatic null selection happens inside that existing calibration logic:
+`auto` chooses `fixed_trait_clade` / `hybrid` when `--species-tree` is present
+and `phylo_matched` / `matched` otherwise.
 
 ## Optional Meta-Family Feature Layer
 

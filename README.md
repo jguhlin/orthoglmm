@@ -83,6 +83,71 @@ pixi run pipeline --config run.toml --dry-run
 
 Presets are `smoke` for quick checks, `standard` for routine runs, and `deep` for production validation depth. Any explicit CLI flag overrides the config file and preset-derived defaults.
 
+### Scaling across SLURM or Nextflow
+
+The one-command pipeline is the easiest local path, but very large analyses
+should split the observed scan and solver-null calibration into scheduler
+chunks. The current scheduler-friendly path is manifest based:
+
+```bash
+# observed scan chunks are ordinary solver chunks
+pixi run orthoglmm-solver \
+  --prep-npz RUN/work/prep.npz \
+  --count-matrix counts.tsv \
+  --chunk-index "$SLURM_ARRAY_TASK_ID" \
+  --n-chunks 200 \
+  --output-dir "RUN/og/chunks/chunk_${SLURM_ARRAY_TASK_ID}" \
+  --auto-rho \
+  --resume
+
+# merge observed chunks
+pixi run orthoglmm merge-parquet \
+  RUN/og/chunks/chunk_*/genome_wide_stats.parquet \
+  --output RUN/og/genome_wide_stats.parquet \
+  --source-column shard
+
+# build null task manifest from the merged observed scan
+pixi run orthoglmm make-tasks \
+  --task-output-dir RUN/og/tasks \
+  -- \
+  --genome-wide RUN/og/genome_wide_stats.parquet \
+  --prep-npz RUN/work/prep.npz \
+  --count-matrix counts.tsv \
+  --calibration-backend solver_permutation \
+  --species-tree SpeciesTree.tre \
+  --trait-name Eusocial \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
+  --solver-null-n-chunks 400 \
+  --solver-null-ogs 400 \
+  --solver-reps-per-bin 10 \
+  --solver-null-perms 1000 \
+  --solver-null-min-pool 1000 \
+  --out-prefix RUN/og/calibrated
+
+# run one null chunk per array task, then merge and apply
+pixi run orthoglmm run-tasks \
+  --task-manifest RUN/og/tasks/manifest.json \
+  --chunk-indices "$SLURM_ARRAY_TASK_ID" \
+  --workers 1 \
+  --resume
+
+pixi run orthoglmm merge-null \
+  --task-manifest RUN/og/tasks/manifest.json \
+  --out RUN/og/merged_nulls.parquet
+
+pixi run orthoglmm apply-null \
+  --task-manifest RUN/og/tasks/manifest.json \
+  --null-input RUN/og/merged_nulls.parquet \
+  --out-prefix RUN/og/calibrated
+```
+
+`auto` here means the calibration logic chooses the null scheme and binning:
+with a species tree it resolves to `fixed_trait_clade` plus `hybrid`; without a
+species tree it resolves to `phylo_matched` plus `matched`. It does not yet
+submit SLURM jobs or generate a Nextflow DAG by itself. For complete scheduler
+templates, see `docs/tutorials/slurm.md` and `docs/tutorials/nextflow.md`.
+
 ### Step-by-step (for HPC sharding or fine control)
 
 ```bash
@@ -112,8 +177,8 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --species-tree SpeciesTree.tre \
   --auto-rho \
   --solver-null-ogs 400 \
-  --solver-null-scheme fixed_trait_clade \
-  --solver-null-binning hybrid \
+  --solver-null-scheme auto \
+  --solver-null-binning auto \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000 \
   --solver-null-min-pool 1000 \
@@ -167,7 +232,16 @@ annotation, or sequence-level validation.
 
 Raw p-values from the solver show genomic inflation (lambda_GC >> 1) and are not valid for inference. The solver-permutation calibration corrects this by re-running the solver on matched null inputs and fitting an empirical map from null z-scores to calibrated p-values. Always pass `--calibration-backend solver_permutation` explicitly.
 
-For highly structured binary traits, use `--solver-null-scheme fixed_trait_clade --solver-null-binning hybrid`. This keeps the phenotype fixed and clade-shuffles orthogroup response vectors, uses matched representative bins for presence/absence, and pools copy-number nulls globally because matched copy-number bins were over-conservative in v1 validation. Final production runs for whole-genome transitions should target about 10,000 nulls per populated presence bin; lower-depth runs are useful diagnostics but can saturate tail metrics at the empirical p-value floor.
+For highly structured binary traits, keep `--species-tree` in the run and leave
+`--solver-null-scheme auto --solver-null-binning auto` unless you have a
+specific reason to override it. With a species tree, auto resolves to
+`fixed_trait_clade` plus `hybrid`: it keeps the phenotype fixed and
+clade-shuffles orthogroup response vectors, uses matched representative bins
+for presence/absence, and pools copy-number nulls globally because matched
+copy-number bins were over-conservative in v1 validation. Final production runs
+for whole-genome transitions should target about 10,000 nulls per populated
+presence bin; lower-depth runs are useful diagnostics but can saturate tail
+metrics at the empirical p-value floor.
 
 ### Auto-rho for strong phylogeny
 
