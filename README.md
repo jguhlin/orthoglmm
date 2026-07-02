@@ -7,6 +7,7 @@ Phylogenetic genome-wide association toolkit for orthogroup-level traits. Tests 
 ```bash
 pixi install          # set up environment
 pixi run pytest       # run tests
+pixi run smoke-v1     # run the tiny end-to-end workflow check
 ```
 
 For production analyses, start with `docs/production-guide.md`, then keep

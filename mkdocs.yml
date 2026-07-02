@@ -31,6 +31,12 @@ nav:
   - Getting Started: getting-started.md
   - V1 Quickstart: v1-quickstart.md
   - Production Guide: production-guide.md
+  - Tutorials:
+      - Overview: tutorials/index.md
+      - Run Locally: tutorials/run-local.md
+      - Run On SLURM: tutorials/slurm.md
+      - Run With Nextflow: tutorials/nextflow.md
+      - Interpret Outputs: tutorials/outputs.md
   - Inputs: inputs.md
   - Mathematical Methods: mathematical-methods.md
   - Recommended Research Workflow: research-workflow.md

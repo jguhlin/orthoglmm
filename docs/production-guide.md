@@ -12,6 +12,13 @@ Use this page for production runs. Use [V1 Quickstart](v1-quickstart.md) for a
 tiny command wiring test, and [Mathematical Methods](mathematical-methods.md)
 for equations.
 
+For step-by-step execution examples, see the tutorials:
+
+- [Run A Local Analysis](tutorials/run-local.md)
+- [Run On SLURM](tutorials/slurm.md)
+- [Run With Nextflow](tutorials/nextflow.md)
+- [Interpret Outputs](tutorials/outputs.md)
+
 For AI-assisted operations, use the repo-local Codex skill at
 `.codex/skills/orthoglmm-production/SKILL.md`. It is an operational checklist
 for launching, monitoring, validating, and documenting runs; the guide below
@@ -165,6 +172,11 @@ The runbook scripts write:
 - `provenance/input_hashes.sha256`
 - `provenance/file_hashes.sha256`
 - `provenance/runtime_report.tsv`
+
+For direct CLI runs, OrthoGLMM also records local wall time and process memory
+in `solver_summary.json` and `pipeline_summary.json`. Scheduler accounting
+(`sacct MaxRSS`, Nextflow trace `peak_rss`) remains the best source for
+per-job memory on a cluster.
 
 ## TOML Settings That Matter
 
@@ -377,6 +389,10 @@ pixi run orthoglmm apply-null \
   --task-manifest "$RUN_ROOT/og/tasks/manifest.json" \
   --null-input "$RUN_ROOT/og/merged_nulls.parquet" \
   --out-prefix "$RUN_ROOT/og/calibrated"
+
+pixi run orthoglmm summarize \
+  --results "$RUN_ROOT/og/calibrated_genome_wide_stats.csv" \
+  --out "$RUN_ROOT/og/calibrated_summary.json"
 ```
 
 The calibrated outputs are:

@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import textwrap
 from pathlib import Path
 from typing import Any
 
 
 def build_parser(commands: Any) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="orthoglmm.tools: consolidated utilities")
+    p = argparse.ArgumentParser(
+        description="OrthoGLMM command line tools.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent(
+            """
+            Common workflows:
+              orthoglmm smoke
+                  Run the tiny packaged workflow check.
+
+              orthoglmm pipeline --write-config-template run.toml
+              orthoglmm pipeline --config run.toml --dry-run
+              orthoglmm pipeline --config run.toml
+                  Configure, preview, and run the deterministic pipeline.
+
+              orthoglmm make-tasks --task-output-dir RUN/og/tasks -- ...
+              orthoglmm run-tasks --task-manifest RUN/og/tasks/manifest.json
+              orthoglmm merge-null --task-manifest RUN/og/tasks/manifest.json --out RUN/og/merged_nulls.parquet
+              orthoglmm apply-null --task-manifest RUN/og/tasks/manifest.json --null-input RUN/og/merged_nulls.parquet
+                  Chunk solver-null calibration for SLURM, Nextflow, or local workers.
+            """
+        ).strip(),
+    )
     p.add_argument(
         "--version",
         action="version",
@@ -41,6 +63,49 @@ def build_parser(commands: Any) -> argparse.ArgumentParser:
         help="Treat warnings such as missing optional external commands as failures.",
     )
     p_doctor.set_defaults(func=commands.cmd_doctor)
+
+    p_smoke = sub.add_parser(
+        "smoke",
+        help="Run the tiny V1 end-to-end workflow check.",
+        description=(
+            "Run prepare -> solver -> packed solver-null fit -> apply -> summarize "
+            "against examples/v1_tiny_orthofinder."
+        ),
+    )
+    p_smoke.add_argument(
+        "--output-dir",
+        default=None,
+        help=(
+            "Output directory. Defaults to a temporary "
+            "/tmp/orthoglmm_v1_smoke_* directory."
+        ),
+    )
+    p_smoke.add_argument(
+        "--example-dir",
+        default=None,
+        help=(
+            "Tiny example directory. Defaults to source-checkout examples or "
+            "installed package data."
+        ),
+    )
+    p_smoke.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Delete --output-dir before running when it already exists.",
+    )
+    p_smoke.add_argument(
+        "--solver-null-ogs",
+        type=int,
+        default=4,
+        help="Representative features for the tiny null pool (default: 4).",
+    )
+    p_smoke.add_argument(
+        "--solver-null-perms",
+        type=int,
+        default=4,
+        help="Permutations per representative for the tiny null pool (default: 4).",
+    )
+    p_smoke.set_defaults(func=commands.cmd_smoke)
 
     p_eval = sub.add_parser(
         "evaluate-null", help="Evaluate uniformity of null-suite p-values"
@@ -313,6 +378,33 @@ def build_parser(commands: Any) -> argparse.ArgumentParser:
     p_summary.add_argument("--results", required=True)
     p_summary.add_argument("--out", required=True)
     p_summary.set_defaults(func=commands.cmd_summarize)
+
+    p_merge_parquet = sub.add_parser(
+        "merge-parquet",
+        help="Merge Parquet shards emitted by solver or calibration commands.",
+    )
+    p_merge_parquet.add_argument(
+        "inputs",
+        nargs="+",
+        help="Parquet files, directories, or globs to merge.",
+    )
+    p_merge_parquet.add_argument("--output", required=True, help="Destination Parquet file.")
+    p_merge_parquet.add_argument(
+        "--source-column",
+        default=None,
+        help="Optional column recording each row's source shard path.",
+    )
+    p_merge_parquet.add_argument(
+        "--compression",
+        default="snappy",
+        help="Parquet compression codec (default: snappy).",
+    )
+    p_merge_parquet.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace --output if it already exists.",
+    )
+    p_merge_parquet.set_defaults(func=commands.cmd_merge_parquet)
 
     # Node calibrator from pooled node_canary_null
     p_node = sub.add_parser(

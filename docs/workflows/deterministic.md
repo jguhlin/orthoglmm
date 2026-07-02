@@ -33,7 +33,9 @@ Observed scan chunking is scheduler-native: run the same solver command with
 unique `--output-dir` values plus `--chunk-index` and `--n-chunks`. SLURM can
 use `--chunk-index "$SLURM_ARRAY_TASK_ID"`; Nextflow can set `--output-dir` to
 the process work/publish directory. Each shard writes `solver_summary.json`
-with total, assigned, tested, and result row counts.
+with total, assigned, tested, result row counts, wall time, and process
+max-RSS. See [Run On SLURM](../tutorials/slurm.md) and
+[Run With Nextflow](../tutorials/nextflow.md) for complete scheduler examples.
 
 ## Calibrate (`scripts/calibrate.py`)
 - Preferred current backend: explicitly pass `--calibration-backend solver_permutation`.
@@ -54,4 +56,6 @@ All three deterministic production scripts write `*_provenance.json`. If the sou
 - `pixi run orthoglmm-filter-verify` consumes the calibrated CSV, species tree, and optional branch whitelist.
 - `scripts/summarize_candidates.py` formats reports/plots per orthogroup.
 
-Nextflow’s `filter_verify` mode orchestrates the same commands via `pixi run`. See [Nextflow integration](nextflow.md) for queue/cluster hints.
+The repository `main.nf` still provides a compatibility `filter_verify` mode.
+For current production chunking, use the CLI process pattern in
+[Run With Nextflow](../tutorials/nextflow.md).

@@ -5,6 +5,14 @@ This quickstart uses the synthetic files in
 for checking command wiring, output schemas, packed calibration, resume, and
 Pfam annotation.
 
+To run the core smoke workflow in one command:
+
+```bash
+pixi run smoke-v1
+# or choose an output directory
+pixi run orthoglmm smoke --output-dir runs/v1_tiny_smoke --overwrite
+```
+
 ## Prepare Trait Inputs
 
 ```bash
@@ -99,6 +107,14 @@ The calibrated table is `runs/v1_tiny/calibrated_genome_wide_stats.csv`. For
 v1, use `empirical_p` and `empirical_q` as the final reported inference
 columns. The legacy `p_val_calibrated` and `fdr` columns remain for
 compatibility.
+
+Write a compact run summary:
+
+```bash
+pixi run orthoglmm summarize \
+  --results runs/v1_tiny/calibrated_genome_wide_stats.csv \
+  --out runs/v1_tiny/calibrated_summary.json
+```
 
 ## Optional Pfam Annotation
 

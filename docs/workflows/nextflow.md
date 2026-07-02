@@ -1,9 +1,16 @@
 # Nextflow Integration
 
-`main.nf` wraps the deterministic CLI building blocks so you can launch HPC jobs with consistent environments. It relies on the Pixi environment by default (`-profile pixi`). On the cluster, load Java first, for example `module load java/17`.
+`main.nf` wraps an older deterministic filter/verify path so you can launch HPC jobs with consistent environments. It relies on the Pixi environment by default (`-profile pixi`). On the cluster, load Java first, for example `module load java/17`.
+
+For current production runs with chunked observed scans and solver-rerun
+calibration, use the pattern in [Run With Nextflow](../tutorials/nextflow.md).
+That tutorial wraps `orthoglmm-solver` plus `orthoglmm make-tasks`,
+`run-tasks`, `merge-null`, and `apply-null`.
 
 ## Mode
-Only `filter_verify` is supported. The retired Bayesian/SVI `legacy` and `legacy_matrix` modes now fail fast with a migration error.
+Only `filter_verify` is supported by the repository `main.nf`. The retired
+Bayesian/SVI `legacy` and `legacy_matrix` modes now fail fast with a migration
+error.
 
 ## Common parameters
 - `--gene_trees` glob of OG trees.

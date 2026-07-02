@@ -6,9 +6,20 @@ For full command examples, see [Examples](examples.md).
 Preferred deterministic discovery path:
 `orthoglmm.prepare_data_cli -> pixi run solver -> orthoglmm.calibrate_results_cli --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
 
+For a tiny end-to-end command check:
+
+```bash
+pixi run smoke-v1
+# or
+pixi run orthoglmm smoke
+```
+
 ## `pixi run pipeline` / `pixi run orthoglmm pipeline` (one-command pipeline)
 
 Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotypes with recommended defaults.
+For a complete walkthrough of TOML configs and output interpretation, see
+[Run A Local Analysis](tutorials/run-local.md) and
+[Interpret Outputs](tutorials/outputs.md).
 
 | Flag | Purpose |
 | --- | --- |
@@ -150,6 +161,11 @@ the resulting `solver_summary.json` alongside `genome_wide_stats.*`. A later
 merge/calibration process can glob chunk stats files and continue with the
 existing solver-null `fit`/`apply` chunk commands.
 
+`solver_summary.json` includes `runtime.elapsed_seconds`,
+`runtime.max_rss_mb`, row counts, feature counts, backend counts, and chunk
+window metadata. For scheduler examples, see [Run On SLURM](tutorials/slurm.md)
+and [Run With Nextflow](tutorials/nextflow.md).
+
 ## `python -m orthoglmm.calibrate_results_cli`
 The script path remains as a checkout compatibility shim.
 
@@ -213,6 +229,8 @@ same trusted solver-null calibration path used by `scripts/calibrate.py`.
 | `orthoglmm apply-null --task-manifest DIR/manifest.json --out-prefix PREFIX` | Apply manifest null chunks, or one or more `--null-input` shards/globs, to observed results. |
 | `orthoglmm plan-adaptive-nulls --results calibrated.csv --task-manifest DIR/manifest.json --task-output-dir EXTRA_DIR` | Inspect a pilot calibration and write an additional task manifest for under-resolved null pools. |
 | `orthoglmm summarize --results calibrated_genome_wide_stats.csv --out summary.json` | Summarize modes, calibration status, empirical p/q completeness, null pool sizes, and provenance hashes. |
+| `orthoglmm merge-parquet shard*.parquet --output merged.parquet` | Package-backed Parquet shard merge helper. |
+| `orthoglmm smoke` | Run the tiny V1 prepare → solve → fit nulls → apply → summarize smoke workflow. |
 | `orthoglmm version` / `orthoglmm --version` | Report package version and, for `version`, git state when available. |
 
 Example:
@@ -318,8 +336,30 @@ Append Pfam/HMMER domain summaries to OrthoGLMM result CSVs. This is annotation-
 ## Retired Bayesian pipeline
 The `orthoglmm-pipeline` console script, wrapper shims, and runnable `python -m orthoglmm.pipeline` candidate workflow have been removed. `orthoglmm.pipeline` remains only as a small compatibility module that re-exports selected IO and predictor helpers for old imports, and its CLI exits with a migration message. Use `pixi run pipeline` or the explicit deterministic DAG instead.
 
-## `pixi run orthoglmm-merge-parquet`
-Merge Parquet shards: `pixi run orthoglmm-merge-parquet runs/*/*.parquet --output merged.parquet --source-column shard`.
+## `orthoglmm merge-parquet` / `pixi run orthoglmm-merge-parquet`
+Merge Parquet shards:
+
+```bash
+pixi run orthoglmm merge-parquet runs/*/*.parquet \
+  --output merged.parquet \
+  --source-column shard
+```
+
+The Pixi task `pixi run orthoglmm-merge-parquet ...` calls the same
+package-backed implementation.
+
+## `orthoglmm smoke` / `pixi run smoke-v1`
+Run the synthetic V1 smoke workflow from `examples/v1_tiny_orthofinder`:
+
+```bash
+pixi run smoke-v1
+pixi run orthoglmm smoke --output-dir /tmp/orthoglmm_smoke --overwrite
+```
+
+The smoke command validates that prepare, solver output bundles, packed
+solver-null chunks, calibration apply, and `orthoglmm summarize` all produce the
+expected files and columns. It writes `smoke_summary.json` in the output
+directory.
 
 ## Utility commands
 - `pixi run orthoglmm-tools doctor ...` – check the local environment and validate TOML/YAML/JSON configs before launching runs.

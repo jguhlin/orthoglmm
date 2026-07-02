@@ -167,6 +167,26 @@ def cmd_pipeline(args: argparse.Namespace) -> None:
     _pipeline_main(args.pipeline_args)
 
 
+def cmd_merge_parquet(args: argparse.Namespace) -> None:
+    from orthoglmm.merge_parquet import MergeParquetRequest, _iter_input_paths, merge_parquet
+
+    merge_parquet(
+        MergeParquetRequest(
+            inputs=_iter_input_paths(args.inputs),
+            output=Path(args.output),
+            source_column=args.source_column,
+            compression=args.compression,
+            overwrite=args.overwrite,
+        )
+    )
+
+
+def cmd_smoke(args: argparse.Namespace) -> None:
+    from orthoglmm.smoke import run_smoke
+
+    run_smoke(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     from orthoglmm.tools_parser import build_parser as _build_parser
 

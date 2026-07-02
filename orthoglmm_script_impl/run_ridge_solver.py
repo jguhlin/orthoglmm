@@ -12,6 +12,7 @@ import argparse
 from pathlib import Path
 import json
 import sys
+import time
 
 import numpy as np
 import dendropy
@@ -34,6 +35,7 @@ from orthoglmm.matrix_store import MatrixStore, build_matrix_cache
 from orthoglmm.orthofinder_features import load_orthofinder_features
 from orthoglmm.predictors import generate_predictors_from_tree
 from orthoglmm.provenance import write_provenance
+from orthoglmm.runtime import process_runtime_summary
 from orthoglmm.solver_cli import build_parser
 from orthoglmm.solver_config import (
     build_solver_meta,
@@ -741,12 +743,13 @@ def _build_solver_summary(
     written: list[str],
     n_output_rows: int,
     meta: dict,
+    runtime: dict[str, object] | None = None,
 ) -> dict[str, object]:
     df = _read_solver_result_frame(written)
     id_column = "orthogroup_id" if "orthogroup_id" in df.columns else None
     feature_count = int(df[id_column].nunique()) if id_column else 0
     input_window = meta.get("input_window") or {}
-    return {
+    payload: dict[str, object] = {
         "stage": "solver",
         "input": {
             "kind": _solver_input_kind(args),
@@ -783,6 +786,9 @@ def _build_solver_summary(
             "auto_rho": bool(getattr(args, "auto_rho", False)),
         },
     }
+    if runtime is not None:
+        payload["runtime"] = runtime
+    return payload
 
 
 def _write_solver_summary(
@@ -791,11 +797,16 @@ def _write_solver_summary(
     written: list[str],
     n_output_rows: int,
     meta: dict,
+    runtime: dict[str, object] | None = None,
 ) -> Path:
     summary_path = Path(args.out_summary)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     payload = _build_solver_summary(
-        args=args, written=written, n_output_rows=n_output_rows, meta=meta
+        args=args,
+        written=written,
+        n_output_rows=n_output_rows,
+        meta=meta,
+        runtime=runtime,
     )
     summary_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
@@ -831,6 +842,7 @@ def _write_solver_provenance(
 
 
 def main(args: argparse.Namespace) -> None:
+    started_at = time.time()
     repo_root = Path(__file__).resolve().parents[1]
     _apply_output_dir_defaults(args)
     prep = load_prep_bundle(args.prep_npz)
@@ -860,6 +872,7 @@ def main(args: argparse.Namespace) -> None:
         written=written,
         n_output_rows=n_output_rows,
         meta=meta,
+        runtime=process_runtime_summary(time.time() - started_at),
     )
     _write_solver_provenance(
         args=args,

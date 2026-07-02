@@ -25,12 +25,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
 import textwrap
 import tomllib
 from pathlib import Path
+
+from orthoglmm.runtime import (
+    child_resource_delta,
+    process_runtime_summary,
+    resource_snapshot,
+)
 
 
 _PIPELINE_PRESETS: dict[str, dict[str, int]] = {
@@ -67,7 +74,7 @@ _GENE_SOURCE_DESTS = {
 }
 
 
-def _run(cmd: list[str], label: str) -> None:
+def _run(cmd: list[str], label: str) -> dict[str, object]:
     """Run a subprocess, stream output, and raise on failure."""
     print(f"\n{'='*60}")
     print(f"  {label}")
@@ -81,12 +88,22 @@ def _run(cmd: list[str], label: str) -> None:
         if not env.get("PYTHONPATH")
         else repo_root + os.pathsep + env["PYTHONPATH"]
     )
+    child_before = resource_snapshot(resource.RUSAGE_CHILDREN)
     result = subprocess.run(cmd, check=False, env=env)
     elapsed = time.time() - t0
+    child_after = resource_snapshot(resource.RUSAGE_CHILDREN)
+    record: dict[str, object] = {
+        "label": label,
+        "command": cmd,
+        "elapsed_seconds": elapsed,
+        "returncode": int(result.returncode),
+        "resources": child_resource_delta(child_before, child_after),
+    }
     if result.returncode != 0:
         print(f"\nFAILED ({elapsed:.0f}s): {label}", file=sys.stderr)
         sys.exit(result.returncode)
     print(f"  Done ({elapsed:.0f}s)")
+    return record
 
 
 def _print_step(cmd: list[str], label: str) -> None:
@@ -652,12 +669,15 @@ def _write_pipeline_summary(
     results: dict[str, Path],
     *,
     elapsed: float,
+    step_records: list[dict[str, object]] | None = None,
 ) -> Path:
     root = Path(args.outdir)
     payload: dict[str, object] = {
         "stage": "pipeline",
         "outdir": str(root),
         "elapsed_seconds": elapsed,
+        "runtime": process_runtime_summary(elapsed),
+        "step_records": step_records or [],
         "phenotypes": list(results),
         "calibration": {
             "preset": args.preset,
@@ -695,7 +715,24 @@ def _write_pipeline_summary(
     return summary_path
 
 
-def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
+def _record_step(
+    records: list[dict[str, object]] | None,
+    trait: str,
+    step: str,
+    record: dict[str, object] | None,
+) -> None:
+    if records is None or record is None:
+        return
+    record["trait"] = trait
+    record["step"] = step
+    records.append(record)
+
+
+def run_one_trait(
+    args: argparse.Namespace,
+    trait: str,
+    step_records: list[dict[str, object]] | None = None,
+) -> Path:
     """Run the full pipeline for a single phenotype column."""
     trait_dir = Path(args.outdir) / trait
     work_dir = trait_dir / "work"
@@ -713,7 +750,12 @@ def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
     # ── Step 1: Prepare ──────────────────────────────────────────
     cmd = build_prepare_command(args, trait, prep_prefix)
     runner = _print_step if getattr(args, "dry_run", False) else _run
-    runner(cmd, f"[{trait}] Step 1/4: Prepare data")
+    _record_step(
+        step_records,
+        trait,
+        "prepare",
+        runner(cmd, f"[{trait}] Step 1/5: Prepare data"),
+    )
 
     # ── Step 2: Solve ────────────────────────────────────────────
     cmd = build_solver_command(
@@ -724,21 +766,41 @@ def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
         solver_meta,
         solver_summary,
     )
-    runner(cmd, f"[{trait}] Step 2/5: Deterministic solver")
+    _record_step(
+        step_records,
+        trait,
+        "solver",
+        runner(cmd, f"[{trait}] Step 2/5: Deterministic solver"),
+    )
 
     # ── Step 3: Calibrate ────────────────────────────────────────
     cmd = build_calibrate_command(args, prep_prefix, stats_csv, solver_meta, cal_prefix)
-    runner(cmd, f"[{trait}] Step 3/5: Calibrate (solver-permutation)")
+    _record_step(
+        step_records,
+        trait,
+        "calibrate",
+        runner(cmd, f"[{trait}] Step 3/5: Calibrate (solver-permutation)"),
+    )
 
     # ── Step 4: QQ plots ─────────────────────────────────────────
     qq_dir = str(output_dir / "qq")
     cmd = build_qq_command(cal_prefix, qq_dir)
-    runner(cmd, f"[{trait}] Step 4/5: QQ plots")
+    _record_step(
+        step_records,
+        trait,
+        "qq",
+        runner(cmd, f"[{trait}] Step 4/5: QQ plots"),
+    )
 
     # ── Step 5: Result summary ───────────────────────────────────
     summary_json = str(output_dir / "calibrated_summary.json")
     cmd = build_result_summary_command(cal_prefix + "_genome_wide_stats.csv", summary_json)
-    runner(cmd, f"[{trait}] Step 5/5: Summarize calibrated results")
+    _record_step(
+        step_records,
+        trait,
+        "summarize",
+        runner(cmd, f"[{trait}] Step 5/5: Summarize calibrated results"),
+    )
 
     if getattr(args, "dry_run", False):
         print(f"\n  Dry-run plan for '{trait}' targets: {output_dir}/")
@@ -1156,14 +1218,17 @@ def main(argv: list[str] | None = None) -> None:
 
     t_total = time.time()
     results = {}
+    step_records: list[dict[str, object]] = []
     for trait in args.phenotype_columns:
-        trait_dir = run_one_trait(args, trait)
+        trait_dir = run_one_trait(args, trait, step_records=step_records)
         results[trait] = trait_dir
 
     elapsed = time.time() - t_total
     summary_path = None
     if not args.dry_run:
-        summary_path = _write_pipeline_summary(args, results, elapsed=elapsed)
+        summary_path = _write_pipeline_summary(
+            args, results, elapsed=elapsed, step_records=step_records
+        )
 
     print(f"\n{'='*60}")
     print(f"  Pipeline complete ({elapsed:.0f}s)")

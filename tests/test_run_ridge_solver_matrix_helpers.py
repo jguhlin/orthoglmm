@@ -238,6 +238,13 @@ def test_solver_output_dir_defaults_and_summary(tmp_path: Path):
         written=[str(stats)],
         n_output_rows=2,
         meta=meta,
+        runtime={
+            "elapsed_seconds": 1.25,
+            "pid": 123,
+            "max_rss_mb": 42.0,
+            "user_cpu_seconds": 0.5,
+            "system_cpu_seconds": 0.25,
+        },
     )
     payload = json.loads(summary_path.read_text())
 
@@ -250,6 +257,8 @@ def test_solver_output_dir_defaults_and_summary(tmp_path: Path):
         "presence_absence": 1,
         "copy_number": 1,
     }
+    assert payload["runtime"]["elapsed_seconds"] == 1.25
+    assert payload["runtime"]["max_rss_mb"] == 42.0
 
 
 def test_run_count_matrix_uses_parquet_matrix_cache(tmp_path: Path, capsys):

@@ -18,7 +18,7 @@ dependencies = [
     "pyarrow>=22.0.0,<23",
     "PyYAML>=6.0,<7",
     "scipy>=1.14.1,<1.15",
-    "statsmodels>=0.14.4,<0.15", "hypothesis>=6.148.9,<7",
+    "statsmodels>=0.14.4,<0.15",
 ]
 
 [build-system]
@@ -28,6 +28,26 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 # Auto-discover Python packages (no stale explicit list).
 packages = { find = { include = ["orthoglmm", "orthoglmm.*", "orthoglmm_script_impl", "orthoglmm_script_impl.*"] } }
+
+[tool.setuptools.data-files]
+"share/orthoglmm/examples/v1_tiny_orthofinder" = [
+    "examples/v1_tiny_orthofinder/README.md",
+    "examples/v1_tiny_orthofinder/Pfam-A.hmm.dat",
+    "examples/v1_tiny_orthofinder/count_matrix.tsv",
+    "examples/v1_tiny_orthofinder/covariance.tsv",
+    "examples/v1_tiny_orthofinder/pfam.domtblout",
+    "examples/v1_tiny_orthofinder/proteins.faa",
+    "examples/v1_tiny_orthofinder/species.txt",
+    "examples/v1_tiny_orthofinder/species_tree.nwk",
+    "examples/v1_tiny_orthofinder/traits.csv",
+]
+"share/orthoglmm/examples/v1_tiny_orthofinder/OrthoFinder/Results/Orthogroups" = [
+    "examples/v1_tiny_orthofinder/OrthoFinder/Results/Orthogroups/Orthogroups.GeneCount.tsv",
+    "examples/v1_tiny_orthofinder/OrthoFinder/Results/Orthogroups/Orthogroups.tsv",
+]
+"share/orthoglmm/examples/v1_tiny_orthofinder/OrthoFinder/Results/Phylogenetic_Hierarchical_Orthogroups" = [
+    "examples/v1_tiny_orthofinder/OrthoFinder/Results/Phylogenetic_Hierarchical_Orthogroups/N0.tsv",
+]
 
 [tool.pixi.workspace]
 channels = ["conda-forge", "bioconda"]
@@ -63,7 +83,8 @@ orthoglmm = "python -m orthoglmm.tools"
 orthoglmm-tools = "python -m orthoglmm.tools"
 orthoglmm-filter-verify = "python -m orthoglmm.cli_filter_verify"
 orthoglmm-solver = "python -m orthoglmm.run_ridge_solver_cli"
-orthoglmm-merge-parquet = "env PYTHONPATH=. python scripts/merge_parquet.py"
+orthoglmm-merge-parquet = "python -m orthoglmm.merge_parquet"
+smoke-v1 = "python -m orthoglmm.tools smoke"
 
 [tool.pixi.dependencies]
 arviz = ">=0.21.0,<0.22"

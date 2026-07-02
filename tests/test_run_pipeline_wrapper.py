@@ -656,10 +656,14 @@ def test_run_pipeline_run_helper_success_and_failure(monkeypatch, capsys):
         return Result(0)
 
     monkeypatch.setattr("scripts.run_pipeline.subprocess.run", fake_run)
-    _run(["echo", "ok"], "success step")
+    record = _run(["echo", "ok"], "success step")
     assert len(calls) == 1
     assert calls[0][0:2] == (["echo", "ok"], False)
     assert str(REPO_ROOT) in calls[0][2]["PYTHONPATH"].split(os.pathsep)
+    assert record["label"] == "success step"
+    assert record["returncode"] == 0
+    assert record["elapsed_seconds"] >= 0.0
+    assert "child_max_rss_mb_cumulative" in record["resources"]
     assert "success step" in capsys.readouterr().out
 
     def fake_fail(cmd, check=False, env=None):
@@ -680,10 +684,12 @@ def test_run_pipeline_main_orchestrates_multiple_traits_without_subprocesses(
 ):
     seen_traits = []
 
-    def fake_run_one_trait(args, trait):
+    def fake_run_one_trait(args, trait, step_records=None):
         seen_traits.append((trait, args.outdir))
         path = Path(args.outdir) / trait
         path.mkdir(parents=True)
+        if step_records is not None:
+            step_records.append({"trait": trait, "step": "fake"})
         return path
 
     monkeypatch.setattr("scripts.run_pipeline.run_one_trait", fake_run_one_trait)
