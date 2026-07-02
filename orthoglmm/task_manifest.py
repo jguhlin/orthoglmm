@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import importlib.util
 import json
 import os
 import platform
@@ -19,7 +18,6 @@ from orthoglmm.provenance import git_state, hash_jsonable, sha256_file
 
 
 MANIFEST_VERSION = "solver_null_manifest_v1"
-_CALIBRATE_MODULE_NAME = "orthoglmm_calibrate_script"
 
 
 def _repo_root() -> Path:
@@ -27,17 +25,9 @@ def _repo_root() -> Path:
 
 
 def load_calibrate_module() -> ModuleType:
-    path = _repo_root() / "scripts" / "calibrate.py"
-    existing = sys.modules.get(_CALIBRATE_MODULE_NAME)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(_CALIBRATE_MODULE_NAME, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load calibration script: {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[_CALIBRATE_MODULE_NAME] = module
-    spec.loader.exec_module(module)
-    return module
+    from orthoglmm_script_impl import calibrate
+
+    return calibrate
 
 
 def normalize_forwarded_args(args: Iterable[str]) -> list[str]:

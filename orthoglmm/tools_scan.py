@@ -3,27 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import sys
-from pathlib import Path
 
 
 def _load_run_ridge_solver_module():
-    import importlib.util as importlib_util
+    from orthoglmm_script_impl import run_ridge_solver
 
-    name = "orthoglmm_run_ridge_solver_script"
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    script_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "run_ridge_solver.py"
-    )
-    spec = importlib_util.spec_from_file_location(name, script_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"could not load {script_path}")
-    module = importlib_util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    return run_ridge_solver
 
 
 def _scan_feature_metadata_path(args: argparse.Namespace) -> str | None:

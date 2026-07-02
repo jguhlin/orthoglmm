@@ -243,7 +243,8 @@ def build_prepare_command(
 ) -> list[str]:
     cmd = [
         sys.executable,
-        "scripts/prepare_data.py",
+        "-m",
+        "orthoglmm.prepare_data_cli",
         "--species-list",
         args.species_list,
         "--cov-matrix",
@@ -267,7 +268,8 @@ def build_solver_command(
 ) -> list[str]:
     cmd = [
         sys.executable,
-        "scripts/run_ridge_solver.py",
+        "-m",
+        "orthoglmm.run_ridge_solver_cli",
         "--prep-npz",
         prep_prefix + ".npz",
         "--ridge-lambda",
@@ -298,7 +300,8 @@ def build_calibrate_command(
 ) -> list[str]:
     cmd = [
         sys.executable,
-        "scripts/calibrate.py",
+        "-m",
+        "orthoglmm.calibrate_results_cli",
         "--genome-wide",
         stats_csv,
         "--prep-npz",
@@ -1033,7 +1036,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parse_pipeline_args(user_argv)
 
-    print(f"OrthoGLMM Pipeline")
+    print("OrthoGLMM Pipeline")
     print(f"  Phenotypes: {', '.join(args.phenotype_columns)}")
     print(f"  Output:     {args.outdir}/")
     print(

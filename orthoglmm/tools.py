@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import argparse
 from importlib import import_module
+from pathlib import Path
+import platform
 import shutil
 import sys
+import tomllib
 
 
 _EXPORT_MODULES = (
@@ -119,10 +122,49 @@ def __getattr__(name: str):
 # ---------------------------------- doctor ----------------------------------
 
 
+def _orthoglmm_version() -> str:
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        return version("orthoglmm")
+    except PackageNotFoundError:
+        return _source_tree_version()
+
+
+def _source_tree_version() -> str:
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return "unknown"
+    version = data.get("project", {}).get("version")
+    if isinstance(version, str):
+        return version
+    return "unknown"
+
+
+def cmd_version(args: argparse.Namespace) -> None:
+    from orthoglmm.provenance import git_state
+
+    repo_root = Path(__file__).resolve().parents[1]
+    git = git_state(repo_root)
+    print(f"orthoglmm {_orthoglmm_version()}")
+    print(f"python {platform.python_version()}")
+    if git.get("head"):
+        dirty = " dirty" if git.get("dirty") else ""
+        print(f"git {git.get('head')}{dirty}")
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     from orthoglmm.tools_doctor import cmd_doctor as _cmd_doctor
 
     _cmd_doctor(args, command_finder=shutil.which)
+
+
+def cmd_pipeline(args: argparse.Namespace) -> None:
+    from orthoglmm.pipeline_cli import main as _pipeline_main
+
+    _pipeline_main(args.pipeline_args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -132,8 +174,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "pipeline":
+        from orthoglmm.pipeline_cli import main as _pipeline_main
+
+        _pipeline_main(raw_argv[1:])
+        return
     p = build_parser()
-    args = p.parse_args(argv)
+    args = p.parse_args(raw_argv)
     args.func(args)
 
 

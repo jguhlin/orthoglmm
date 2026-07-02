@@ -3,6 +3,7 @@ import json
 from argparse import Namespace
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from hypothesis import assume, given, strategies as st
@@ -32,12 +33,9 @@ RUN_PIPELINE = REPO_ROOT / "scripts" / "run_pipeline.py"
 
 
 def test_run_pipeline_help_exposes_fixed_trait_clade():
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-
     proc = subprocess.run(
         [sys.executable, str(RUN_PIPELINE), "--help"],
-        env=env,
+        cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
@@ -45,6 +43,84 @@ def test_run_pipeline_help_exposes_fixed_trait_clade():
 
     assert proc.returncode == 0
     assert "fixed_trait_clade" in proc.stdout
+
+
+def test_orthoglmm_pipeline_help_exposes_pipeline_parser():
+    proc = subprocess.run(
+        [sys.executable, "-m", "orthoglmm.tools", "pipeline", "--help"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0
+    assert "Run the full OrthoGLMM deterministic pipeline" in proc.stdout
+    assert "--write-config-template" in proc.stdout
+
+
+def test_orthoglmm_pipeline_template_and_dry_run_cli(tmp_path: Path):
+    template_path = tmp_path / "run.toml"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "orthoglmm.tools",
+            "pipeline",
+            "--write-config-template",
+            str(template_path),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0
+    assert template_path.exists()
+    assert "Wrote pipeline config template" in proc.stdout
+
+    config_path = tmp_path / "dry.toml"
+    config_path.write_text(
+        """
+[inputs]
+species_list = "species.txt"
+cov_matrix = "cov.txt"
+phenotype_file = "traits.tsv"
+phenotype_columns = ["TraitA"]
+
+[gene_data]
+count_matrix = "counts.tsv"
+
+[calibration]
+preset = "smoke"
+
+[output]
+outdir = "runs/from_cli"
+out_format = "csv"
+""",
+        encoding="utf-8",
+    )
+    dry = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "orthoglmm.tools",
+            "pipeline",
+            "--config",
+            str(config_path),
+            "--dry-run",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert dry.returncode == 0
+    assert "dry-run" in dry.stdout
+    assert "-m orthoglmm.prepare_data_cli" in dry.stdout
+    assert "-m orthoglmm.calibrate_results_cli" in dry.stdout
 
 
 def test_run_pipeline_requires_species_tree_for_fixed_trait_clade(tmp_path: Path):
@@ -328,8 +404,8 @@ def test_run_pipeline_template_and_dry_run(tmp_path: Path, capsys):
     )
     out = capsys.readouterr().out
     assert "dry-run" in out
-    assert "scripts/prepare_data.py" in out
-    assert "scripts/calibrate.py" in out
+    assert "orthoglmm.prepare_data_cli" in out
+    assert "orthoglmm.calibrate_results_cli" in out
     assert not (dry_dir / "TraitA").exists()
 
 
@@ -526,9 +602,9 @@ def test_run_one_trait_uses_builders_without_executing_subprocesses(
     assert trait_dir == tmp_path / "Trait"
     assert trait_dir.exists()
     assert len(calls) == 4
-    assert calls[0][0][1] == "scripts/prepare_data.py"
-    assert calls[1][0][1] == "scripts/run_ridge_solver.py"
-    assert calls[2][0][1] == "scripts/calibrate.py"
+    assert calls[0][0][1:3] == ["-m", "orthoglmm.prepare_data_cli"]
+    assert calls[1][0][1:3] == ["-m", "orthoglmm.run_ridge_solver_cli"]
+    assert calls[2][0][1:3] == ["-m", "orthoglmm.calibrate_results_cli"]
     assert calls[3][0][1:3] == ["-m", "orthoglmm.qq_plots"]
     assert all("[Trait]" in label for _, label in calls)
 
@@ -602,3 +678,12 @@ def test_run_pipeline_main_orchestrates_multiple_traits_without_subprocesses(
     assert "Pipeline complete" in out
     assert "TraitA:" in out
     assert "TraitB:" in out
+
+
+def test_installed_console_scripts_target_packaged_modules():
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    scripts = pyproject["project"]["scripts"]
+
+    assert scripts["orthoglmm"] == "orthoglmm.tools:main"
+    assert scripts["orthoglmm-laplace"] == "orthoglmm.run_ridge_solver_cli:main"
+    assert all(not target.startswith("scripts.") for target in scripts.values())

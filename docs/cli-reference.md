@@ -4,9 +4,9 @@ Run commands through Pixi tasks after `pixi install`. Use `--help` for the autho
 For full command examples, see [Examples](examples.md).
 
 Preferred deterministic discovery path:
-`scripts/prepare_data.py -> scripts/run_ridge_solver.py -> scripts/calibrate.py --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
+`orthoglmm.prepare_data_cli -> pixi run orthoglmm-laplace -> orthoglmm.calibrate_results_cli --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
 
-## `pixi run pipeline` / `scripts/run_pipeline.py` (one-command pipeline)
+## `pixi run pipeline` / `pixi run orthoglmm pipeline` (one-command pipeline)
 
 Runs all steps (prepare → solve → calibrate → QQ) for one or more phenotypes with recommended defaults.
 
@@ -94,6 +94,9 @@ pixi run pipeline --config run.toml --dry-run
 ```
 
 ## `scripts/prepare_data.py`
+Prefer `pixi run python -m orthoglmm.prepare_data_cli`; the script path remains
+as a checkout compatibility shim.
+
 | Flag | Purpose |
 | --- | --- |
 | `--species-list` | Text file of species IDs. |
@@ -104,7 +107,7 @@ pixi run pipeline --config run.toml --dry-run
 | `--bridge-scale`, `--bridge-r2-disable` | Tuning for bridge weighting fallback. |
 | `--pc-covariates` | Optional PCA covariates for low-\(n_{eff}\) fallback. |
 
-## `pixi run orthoglmm-laplace` / `scripts/run_ridge_solver.py`
+## `pixi run orthoglmm-laplace`
 Key options:
 - Shared: `--prep-npz`, `--ridge-lambda`, `--rho-blend`, `--auto-rho`, `--neff-threshold`, `--out-format`.
 - `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
@@ -121,7 +124,9 @@ Key options:
   default HOG scan bounded; use `all` only for deliberate exhaustive scans.
 - Checkpointing: `--checkpoint-every` writes to `checkpoints/<out_stem>.checkpoint.csv` by default; use `--checkpoint-path` to override. `--resume` can still read the older sibling `<out>.checkpoint.csv` path with a warning.
 
-## `scripts/calibrate.py`
+## `python -m orthoglmm.calibrate_results_cli`
+The script path remains as a checkout compatibility shim.
+
 | Flag | Purpose |
 | --- | --- |
 | `--genome-wide` | Solver CSV/Parquet. |

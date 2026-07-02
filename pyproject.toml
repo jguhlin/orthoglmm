@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 # Auto-discover Python packages (no stale explicit list).
-packages = { find = { include = ["orthoglmm", "orthoglmm.*"] } }
+packages = { find = { include = ["orthoglmm", "orthoglmm.*", "orthoglmm_script_impl", "orthoglmm_script_impl.*"] } }
 
 [tool.pixi.workspace]
 channels = ["conda-forge", "bioconda"]
@@ -55,13 +55,13 @@ bench-laplace = "python scripts/bench_laplace.py --n 200 --reps 5"
 docs-serve = "env PIXI_CACHE_DIR=.pixi/rattler-cache mkdocs serve --dev-addr 127.0.0.1:8000"
 docs-build = "env PIXI_CACHE_DIR=.pixi/rattler-cache mkdocs build"
 bench-sim-demo = "python benchmarks/simulate_traits.py --species-list species_names.txt --cov-matrix covariance_matrix_new_regularized.txt --n-replicates 2 --lambda 0.8 --trait-prevalence 0.3 --effect-size 0.0 --mode both --output-csv benchmarks/results/demo_sim.csv --summary-csv benchmarks/results/demo_sim_summary.csv"
-pipeline = "python scripts/run_pipeline.py"
+pipeline = "python -m orthoglmm.pipeline_cli"
 sequence-triage = "python -m orthoglmm.tools flag-sequence-targets"
 node-scan = "python -m orthoglmm.tools node-scan"
 orthoglmm = "python -m orthoglmm.tools"
 orthoglmm-tools = "python -m orthoglmm.tools"
 orthoglmm-filter-verify = "python -m orthoglmm.cli_filter_verify"
-orthoglmm-laplace = "env PYTHONPATH=. python scripts/run_ridge_solver.py"
+orthoglmm-laplace = "python -m orthoglmm.run_ridge_solver_cli"
 orthoglmm-merge-parquet = "env PYTHONPATH=. python scripts/merge_parquet.py"
 
 [tool.pixi.dependencies]
@@ -109,8 +109,7 @@ dev = [
 orthoglmm = "orthoglmm.tools:main"
 orthoglmm-tools = "orthoglmm.tools:main"
 orthoglmm-filter-verify = "orthoglmm.cli_filter_verify:main"
-orthoglmm-laplace = "scripts.run_ridge_solver:main"
-orthoglmm-merge-parquet = "scripts.merge_parquet:main"
+orthoglmm-laplace = "orthoglmm.run_ridge_solver_cli:main"
 
 [project.optional-dependencies]
 test = [

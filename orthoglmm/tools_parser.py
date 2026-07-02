@@ -21,6 +21,14 @@ def build_parser(commands: Any) -> argparse.ArgumentParser:
     )
     p_version.set_defaults(func=commands.cmd_version)
 
+    p_pipeline = sub.add_parser(
+        "pipeline",
+        add_help=False,
+        help="Run the full deterministic pipeline from CLI flags or TOML config.",
+    )
+    p_pipeline.add_argument("pipeline_args", nargs=argparse.REMAINDER)
+    p_pipeline.set_defaults(func=commands.cmd_pipeline)
+
     p_doctor = sub.add_parser(
         "doctor", help="Check local environment and TOML/YAML/JSON run configs."
     )

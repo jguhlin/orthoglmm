@@ -25,20 +25,23 @@ For tree prep, sweeps, and residualization walkthroughs, see [Examples](examples
 
 ## 3. Prepare data for the deterministic DAG
 ```bash
-pixi run python scripts/prepare_data.py \
+pixi run python -m orthoglmm.prepare_data_cli \
   --species-list species_names.txt \
-  --cov-matrix covariance_matrix_new_regularized.txt \
+  --cov-matrix phylo_relatedness_matrix.tsv \
   --phenotype-file GC_master.csv \
   --phenotype-column Eusocial \
   --covariate-columns GC \
   --busco-column BUSCO \
-  --output-prefix prep
+  --out-prefix prep
 ```
-Outputs `prep.npz` (arrays) and `prep_meta.json` (metadata). BUSCO completeness is scaled from 0–100 to [0,1], z-scored, and dropped when empty—see [Inputs](inputs.md#phenotypes-covariates) for details.
+Outputs `prep.npz` (arrays) and `prep_meta.json` (metadata). The
+`--cov-matrix` file is the phylogenetic relatedness matrix (PRM) built from the
+species tree. BUSCO completeness is scaled from 0-100 to [0,1], z-scored, and
+dropped when empty; see [Inputs](inputs.md#phenotypes-covariates) for details.
 
 ## 4. Run the Laplace solver
 ```bash
-pixi run python scripts/run_ridge_solver.py \
+pixi run orthoglmm-laplace \
   --prep-npz prep.npz \
   --gene-tree-glob "data/OG*_tree.txt" \
   --auto-rho \
@@ -50,7 +53,7 @@ pixi run python scripts/run_ridge_solver.py \
 
 ## 5. Calibrate against null solver statistics
 ```bash
-pixi run python scripts/calibrate.py \
+pixi run python -m orthoglmm.calibrate_results_cli \
   --genome-wide runs/test/genome_wide_stats.csv \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
@@ -65,14 +68,14 @@ pixi run python scripts/calibrate.py \
   --solver-null-min-pool 1000 \
   --out-prefix runs/test/calibrated
 ```
-This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup predictors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
+This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup response vectors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
 
 For lighter smoke tests, reduce `--solver-reps-per-bin` or `--solver-null-perms`, but final high-structure runs should target about 10,000 nulls per populated presence bin to avoid empirical p-value floor saturation.
 
 For larger calibration fits, split null solves into deterministic packed chunks and apply them afterward:
 
 ```bash
-pixi run python scripts/calibrate.py \
+pixi run python -m orthoglmm.calibrate_results_cli \
   --genome-wide runs/test/genome_wide_stats.csv \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
@@ -89,7 +92,7 @@ pixi run python scripts/calibrate.py \
   --solver-reps-per-bin 10 \
   --solver-null-perms 1000
 
-pixi run python scripts/calibrate.py \
+pixi run python -m orthoglmm.calibrate_results_cli \
   --genome-wide runs/test/genome_wide_stats.csv \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
@@ -102,7 +105,7 @@ pixi run python scripts/calibrate.py \
   --out-prefix runs/test/calibrated
 ```
 
-The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has been removed. Use `scripts/calibrate.py --calibration-backend solver_permutation` for direct genome-wide calibration in the deterministic DAG.
+The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has been removed. Use `python -m orthoglmm.calibrate_results_cli --calibration-backend solver_permutation` for direct genome-wide calibration in the deterministic DAG.
 
 ## 6. Verify candidates
 ```bash

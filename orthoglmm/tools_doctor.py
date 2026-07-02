@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -51,15 +50,9 @@ def _doctor_validate_node_config(path: str | Path) -> None:
 
 
 def _doctor_validate_pipeline_config(path: str | Path) -> None:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_pipeline.py"
-    spec = importlib.util.spec_from_file_location(
-        "_orthoglmm_doctor_pipeline", script_path
-    )
-    if spec is None or spec.loader is None:
-        raise ValueError(f"could not load {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.load_pipeline_config(path)
+    from orthoglmm_script_impl.run_pipeline import load_pipeline_config
+
+    load_pipeline_config(path)
 
 
 def cmd_doctor(
