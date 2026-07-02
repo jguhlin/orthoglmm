@@ -4,7 +4,7 @@ Run commands through Pixi tasks after `pixi install`. Use `--help` for the autho
 For full command examples, see [Examples](examples.md).
 
 Preferred deterministic discovery path:
-`orthoglmm.prepare_data_cli -> pixi run orthoglmm-laplace -> orthoglmm.calibrate_results_cli --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
+`orthoglmm.prepare_data_cli -> pixi run solver -> orthoglmm.calibrate_results_cli --calibration-backend solver_permutation -> pixi run orthoglmm-filter-verify`
 
 ## `pixi run pipeline` / `pixi run orthoglmm pipeline` (one-command pipeline)
 
@@ -107,9 +107,16 @@ as a checkout compatibility shim.
 | `--bridge-scale`, `--bridge-r2-disable` | Tuning for bridge weighting fallback. |
 | `--pc-covariates` | Optional PCA covariates for low-\(n_{eff}\) fallback. |
 
-## `pixi run orthoglmm-laplace`
+## `pixi run solver` / `pixi run orthoglmm-solver`
+Runs the supported deterministic solver. Production scans may use exact PQL,
+ridge, PC-score, or reverse-score backends depending on scale, so the public
+command is intentionally backend-neutral.
+
 Key options:
-- Shared: `--prep-npz`, `--ridge-lambda`, `--rho-blend`, `--auto-rho`, `--neff-threshold`, `--out-format`.
+- Shared: `--prep-npz`, `--output-dir`, `--ridge-lambda`, `--rho-blend`, `--auto-rho`, `--neff-threshold`, `--out-format`.
+- `--output-dir`: writes a self-contained solver bundle: `genome_wide_stats.*`,
+  `solver_meta.json`, `solver_summary.json`, and provenance. Use this for
+  direct CLI runs, SLURM array shards, and Nextflow process outputs.
 - `--auto-rho`: auto-tune rho_blend to achieve target n_eff (recommended; ignores `--rho-blend`).
 - Tree mode: `--gene-tree-glob` or `--gene-tree-list`.
 - Matrix mode (no trees): `--count-matrix` (first column IDs, other columns species) and optional `--count-matrix-sep`.
@@ -123,6 +130,25 @@ Key options:
   `--no-include-xenologs` to disable a class. `--hog-levels auto` keeps the
   default HOG scan bounded; use `all` only for deliberate exhaustive scans.
 - Checkpointing: `--checkpoint-every` writes to `checkpoints/<out_stem>.checkpoint.csv` by default; use `--checkpoint-path` to override. `--resume` can still read the older sibling `<out>.checkpoint.csv` path with a warning.
+
+Scheduler-friendly observed chunks use the same command with deterministic
+row splits:
+
+```bash
+pixi run solver \
+  --prep-npz runs/trait/work/prep.npz \
+  --count-matrix Orthogroups.GeneCount.tsv \
+  --output-dir "runs/trait/chunks/chunk_${SLURM_ARRAY_TASK_ID}" \
+  --chunk-index "${SLURM_ARRAY_TASK_ID}" \
+  --n-chunks 200 \
+  --out-format both \
+  --resume
+```
+
+Nextflow should map each process output directory to `--output-dir` and publish
+the resulting `solver_summary.json` alongside `genome_wide_stats.*`. A later
+merge/calibration process can glob chunk stats files and continue with the
+existing solver-null `fit`/`apply` chunk commands.
 
 ## `python -m orthoglmm.calibrate_results_cli`
 The script path remains as a checkout compatibility shim.
@@ -311,6 +337,6 @@ Merge Parquet shards: `pixi run orthoglmm-merge-parquet runs/*/*.parquet --outpu
 - `pixi run orthoglmm-tools flag-sequence-targets ...` – route near-single-copy, alignment-safe OGs to sequence-model follow-up using terminal/path RER tests and optional stem-clade RER scans. The default allows minor duplicate annotation artifacts; use `--strict-single-copy` for a pure 1:1-only funnel.
 - `pixi run sequence-triage --config sequence_followup.toml` – recommended sequence follow-up interface via a reproducible TOML file. Generate a starter with `pixi run sequence-triage --write-config-template sequence_followup.toml`; inspect it with `--dry-run`.
 - `pixi run node-scan --config node_scan.toml` – recommended internal-node scan interface via TOML. Generate a starter with `pixi run node-scan --write-config-template node_scan.toml`; inspect it with `--dry-run`.
-- `pixi run bench-laplace` – micro-benchmark deterministic solver speed.
+- `pixi run bench-solver` – micro-benchmark deterministic solver speed.
 - `python -m orthoglmm.qq_plots --input ...` – generate QQ plots and λGC tables.
 - `python scripts/summarize_candidates.py` – render PDF/Markdown summaries per candidate list.

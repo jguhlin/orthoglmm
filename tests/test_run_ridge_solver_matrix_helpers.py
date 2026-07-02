@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: F401
 from argparse import Namespace
+import json
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,7 @@ import scripts.run_ridge_solver as ridge_mod
 import orthoglmm.solver_runner as solver_runner
 from scripts.run_ridge_solver import (
     AsyncProgressLogger,
+    _apply_output_dir_defaults,
     build_solver_meta,
     _find_resume_checkpoint,
     _load_resume_rows,
@@ -35,6 +37,7 @@ from scripts.run_ridge_solver import (
     validate_prep_bundle,
     write_checkpoint,
     write_solver_outputs,
+    _write_solver_summary,
 )
 from orthoglmm.feature_matrix import (
     count_feature_matrix_rows,
@@ -172,6 +175,81 @@ def test_run_count_matrix_chunks_and_injects_solver(tmp_path: Path, capsys):
     assert calls == ["OG3"]
     assert rows == [{"orthogroup_id": "OG3"}]
     assert "Chunk 1/2: OGs 2-2 (1 total)" in capsys.readouterr().out
+
+
+def test_solver_output_dir_defaults_and_summary(tmp_path: Path):
+    args = Namespace(
+        output_dir=str(tmp_path / "output"),
+        out_csv="genome_wide_stats.csv",
+        out_meta="solver_meta.json",
+        out_summary=None,
+        count_matrix="counts.tsv",
+        feature_matrix=None,
+        orthofinder_results=None,
+        gene_tree_list=None,
+        gene_tree_glob=None,
+        chunk_index=1,
+        n_chunks=3,
+        solver_backend="reverse_score",
+        ridge_lambda=0.05,
+        neff_threshold=15.0,
+        auto_rho=True,
+    )
+
+    _apply_output_dir_defaults(args)
+
+    assert args.out_csv == str(tmp_path / "output" / "genome_wide_stats.csv")
+    assert args.out_meta == str(tmp_path / "output" / "solver_meta.json")
+    assert args.out_summary == str(tmp_path / "output" / "solver_summary.json")
+
+    stats = Path(args.out_csv)
+    stats.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "orthogroup_id": "OG1",
+                "test_mode": "presence_absence",
+                "solver_backend": "reverse_score",
+                "z_score": 2.0,
+                "p_value": 0.01,
+            },
+            {
+                "orthogroup_id": "OG1",
+                "test_mode": "copy_number",
+                "solver_backend": "reverse_score",
+                "z_score": -1.0,
+                "p_value": 0.2,
+            },
+        ]
+    ).to_csv(stats, index=False)
+    meta = {
+        "rho_blend": 0.4,
+        "input_window": {
+            "label": "OGs",
+            "start": 10,
+            "end": 20,
+            "count": 10,
+            "total": 30,
+        },
+    }
+
+    summary_path = _write_solver_summary(
+        args=args,
+        written=[str(stats)],
+        n_output_rows=2,
+        meta=meta,
+    )
+    payload = json.loads(summary_path.read_text())
+
+    assert payload["input"]["features_total"] == 30
+    assert payload["input"]["features_assigned_to_chunk"] == 10
+    assert payload["input"]["chunk_index"] == 1
+    assert payload["results"]["row_count"] == 2
+    assert payload["results"]["feature_count"] == 1
+    assert payload["results"]["test_mode_counts"] == {
+        "presence_absence": 1,
+        "copy_number": 1,
+    }
 
 
 def test_run_count_matrix_uses_parquet_matrix_cache(tmp_path: Path, capsys):

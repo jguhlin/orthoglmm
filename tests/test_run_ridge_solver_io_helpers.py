@@ -357,6 +357,8 @@ def test_build_solver_meta_and_input_paths():
         "neff_threshold": 12.0,
         "rho_blend": 0.3,
         "auto_rho": True,
+        "chunk_index": 0,
+        "n_chunks": 1,
     }
     assert solver_input_paths(args) == ["prep.npz", "counts.tsv"]
 

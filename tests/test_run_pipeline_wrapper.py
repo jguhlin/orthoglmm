@@ -121,6 +121,8 @@ out_format = "csv"
     assert "dry-run" in dry.stdout
     assert "-m orthoglmm.prepare_data_cli" in dry.stdout
     assert "-m orthoglmm.calibrate_results_cli" in dry.stdout
+    assert "/output/genome_wide_stats.csv" in dry.stdout
+    assert "/output/calibrated_summary.json" in dry.stdout
 
 
 def test_run_pipeline_requires_species_tree_for_fixed_trait_clade(tmp_path: Path):
@@ -406,6 +408,9 @@ def test_run_pipeline_template_and_dry_run(tmp_path: Path, capsys):
     assert "dry-run" in out
     assert "orthoglmm.prepare_data_cli" in out
     assert "orthoglmm.calibrate_results_cli" in out
+    assert "orthoglmm.tools summarize" in out
+    assert "/output/genome_wide_stats.csv" in out
+    assert "/output/calibrated_summary.json" in out
     assert not (dry_dir / "TraitA").exists()
 
 
@@ -479,7 +484,14 @@ def test_run_pipeline_command_builders_preserve_multi_covariates_and_count_matri
     args = _pipeline_args(covariate_columns=["GC", "BUSCO"], busco_column="BUSCO")
 
     prep = build_prepare_command(args, "Trait", "out/Trait/prep")
-    solver = build_solver_command(args, "out/Trait/prep", "stats.csv", "meta.json")
+    solver = build_solver_command(
+        args,
+        "out/Trait/prep",
+        "out/Trait/output",
+        "stats.csv",
+        "meta.json",
+        "solver_summary.json",
+    )
     calibrate = build_calibrate_command(
         args, "out/Trait/prep", "stats.csv", "meta.json", "calibrated"
     )
@@ -491,6 +503,8 @@ def test_run_pipeline_command_builders_preserve_multi_covariates_and_count_matri
     assert solver[solver.index("--count-matrix") + 1] == "counts.tsv"
     assert solver[solver.index("--count-matrix-sep") + 1] == "\t"
     assert solver[solver.index("--out-format") + 1] == "both"
+    assert solver[solver.index("--output-dir") + 1] == "out/Trait/output"
+    assert solver[solver.index("--out-summary") + 1] == "solver_summary.json"
     assert calibrate[calibrate.index("--species-tree") + 1] == "species.nwk"
     assert calibrate[calibrate.index("--solver-null-ogs") + 1] == "11"
     assert qq == [
@@ -520,7 +534,14 @@ def test_run_pipeline_forwards_matrix_cache_and_backend_options():
         firth_tol=1e-4,
     )
 
-    solver = build_solver_command(args, "prep", "stats.csv", "meta.json")
+    solver = build_solver_command(
+        args,
+        "prep",
+        "output",
+        "stats.csv",
+        "meta.json",
+        "solver_summary.json",
+    )
     calibrate = build_calibrate_command(
         args, "prep", "stats.csv", "meta.json", "calibrated"
     )
@@ -556,7 +577,14 @@ def test_run_pipeline_gene_tree_sources_and_non_clade_calibration():
         solver_null_scheme="iid",
     )
 
-    list_solver = build_solver_command(list_args, "prep", "stats.csv", "meta.json")
+    list_solver = build_solver_command(
+        list_args,
+        "prep",
+        "output",
+        "stats.csv",
+        "meta.json",
+        "solver_summary.json",
+    )
     glob_cal = build_calibrate_command(
         glob_args, "prep", "stats.csv", "meta.json", "calibrated"
     )
@@ -601,11 +629,18 @@ def test_run_one_trait_uses_builders_without_executing_subprocesses(
 
     assert trait_dir == tmp_path / "Trait"
     assert trait_dir.exists()
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert calls[0][0][1:3] == ["-m", "orthoglmm.prepare_data_cli"]
     assert calls[1][0][1:3] == ["-m", "orthoglmm.run_ridge_solver_cli"]
     assert calls[2][0][1:3] == ["-m", "orthoglmm.calibrate_results_cli"]
     assert calls[3][0][1:3] == ["-m", "orthoglmm.qq_plots"]
+    assert calls[4][0][1:4] == ["-m", "orthoglmm.tools", "summarize"]
+    assert calls[1][0][calls[1][0].index("--output-dir") + 1] == str(
+        tmp_path / "Trait" / "output"
+    )
+    assert calls[1][0][calls[1][0].index("--out-summary") + 1] == str(
+        tmp_path / "Trait" / "output" / "solver_summary.json"
+    )
     assert all("[Trait]" in label for _, label in calls)
 
 
@@ -683,7 +718,14 @@ def test_run_pipeline_main_orchestrates_multiple_traits_without_subprocesses(
 def test_installed_console_scripts_target_packaged_modules():
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     scripts = pyproject["project"]["scripts"]
+    tasks = pyproject["tool"]["pixi"]["tasks"]
 
     assert scripts["orthoglmm"] == "orthoglmm.tools:main"
-    assert scripts["orthoglmm-laplace"] == "orthoglmm.run_ridge_solver_cli:main"
+    assert scripts["orthoglmm-solver"] == "orthoglmm.run_ridge_solver_cli:main"
+    assert "orthoglmm-laplace" not in scripts
     assert all(not target.startswith("scripts.") for target in scripts.values())
+
+    assert tasks["solver"] == "python -m orthoglmm.run_ridge_solver_cli"
+    assert tasks["orthoglmm-solver"] == "python -m orthoglmm.run_ridge_solver_cli"
+    assert "orthoglmm-laplace" not in tasks
+    assert "bench-laplace" not in tasks

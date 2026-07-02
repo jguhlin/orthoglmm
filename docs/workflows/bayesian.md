@@ -7,7 +7,7 @@ Use the deterministic workflow for production scans:
 ```bash
 pixi run pipeline \
   --species-list species_names.txt \
-  --cov-matrix covariance_matrix_new_regularized.txt \
+  --cov-matrix phylo_relatedness_matrix.tsv \
   --phenotype-file GC_master.csv \
   --phenotype-columns Eusocial \
   --gene-tree-glob 'data/OG*_tree.txt' \

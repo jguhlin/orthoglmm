@@ -79,8 +79,8 @@ phylogenetic relatedness.
 The core end-to-end workflow is:
 
 1. Align inputs to a shared species order.
-2. Build an analysis bundle containing the phenotype vector, covariance matrix,
-   covariates, and optional PC fallback covariates.
+2. Build an analysis bundle containing the phenotype vector, phylogenetic
+   relatedness matrix, covariates, and optional PC fallback covariates.
 3. Convert each orthogroup to one or more response vectors:
    - binary presence/absence
    - numeric copy number
@@ -96,7 +96,8 @@ The core end-to-end workflow is:
 The standard deterministic workflow consumes:
 
 - species list: the canonical species order for all matrices and traits
-- phylogenetic covariance matrix: usually derived from a species tree
+- phylogenetic relatedness matrix: derived from a species tree and passed
+  through the historical `--cov-matrix` / `COV_MATRIX` input
 - phenotype table: one or more species-level traits to test
 - orthogroup data, either:
   - gene trees per orthogroup, or

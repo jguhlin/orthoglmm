@@ -6,6 +6,8 @@ Output: genome-wide stats CSV with raw z/beta/SE per test_mode (presence, copynu
 
 from __future__ import annotations
 
+# ruff: noqa: F401
+
 import argparse
 from pathlib import Path
 import json
@@ -71,6 +73,11 @@ from orthoglmm.solver_io import (
 )
 from orthoglmm.solver_output import solver_result_row as _solver_result_row
 from orthoglmm.solver_utils import find_optimal_rho
+
+
+DEFAULT_STATS_NAME = "genome_wide_stats.csv"
+DEFAULT_META_NAME = "solver_meta.json"
+DEFAULT_SUMMARY_NAME = "solver_summary.json"
 
 
 def slice_family_chunk(
@@ -146,13 +153,42 @@ def _checkpoint_path_for_args(args: argparse.Namespace) -> Path | None:
     return _resolve_checkpoint_path(args) if args.checkpoint_every > 0 else None
 
 
+def _apply_output_dir_defaults(args: argparse.Namespace) -> None:
+    output_dir = getattr(args, "output_dir", None)
+    if not output_dir:
+        if not getattr(args, "out_summary", None):
+            args.out_summary = str(Path(args.out_meta).with_name(DEFAULT_SUMMARY_NAME))
+        return
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "out_csv", DEFAULT_STATS_NAME) == DEFAULT_STATS_NAME:
+        args.out_csv = str(out_dir / DEFAULT_STATS_NAME)
+    if getattr(args, "out_meta", DEFAULT_META_NAME) == DEFAULT_META_NAME:
+        args.out_meta = str(out_dir / DEFAULT_META_NAME)
+    if not getattr(args, "out_summary", None):
+        args.out_summary = str(out_dir / DEFAULT_SUMMARY_NAME)
+
+
+def _record_input_window(
+    args: argparse.Namespace, *, label: str, start: int, end: int, total: int
+) -> None:
+    args._input_window_label = label
+    args._input_window_start = int(start)
+    args._input_window_end = int(end)
+    args._input_window_count = int(max(0, end - start))
+    args._input_window_total = int(total)
+
+
 def _log_store_chunk(
     args: argparse.Namespace,
     *,
     label: str,
     start: int,
     end: int,
+    total: int,
 ) -> None:
+    _record_input_window(args, label=label, start=start, end=end, total=total)
     if args.n_chunks <= 1:
         return
     print(
@@ -175,7 +211,7 @@ def _run_count_matrix_store(
 ) -> tuple[list[dict], int]:
     n_families = store.n_rows
     start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
-    _log_store_chunk(args, label="OGs", start=start, end=end)
+    _log_store_chunk(args, label="OGs", start=start, end=end, total=n_families)
     args._matrix_store_mode = mode
     rows = _solve_count_matrix_row_iter(
         matrix_rows=store.iter_rows(row_start=start, row_end=end),
@@ -258,6 +294,12 @@ def run_count_matrix(
         family_ids, counts, start, end = slice_family_chunk(
             family_ids, counts, args.chunk_index, args.n_chunks
         )
+    else:
+        start, end = 0, n_families
+    _record_input_window(
+        args, label="OGs", start=start, end=end, total=n_families
+    )
+    if args.n_chunks > 1:
         print(
             f"[solver] Chunk {args.chunk_index}/{args.n_chunks}: "
             f"OGs {start}-{end - 1} ({len(family_ids)} total)",
@@ -335,7 +377,7 @@ def _run_feature_matrix_store(
 ) -> tuple[list[dict], int]:
     n_features = store.n_rows
     start, end = store.chunk_bounds(args.chunk_index, args.n_chunks)
-    _log_store_chunk(args, label="features", start=start, end=end)
+    _log_store_chunk(args, label="features", start=start, end=end, total=n_features)
     args._feature_matrix_load_mode = mode
     args._matrix_store_mode = mode
     rows = _solve_feature_matrix_row_iter(
@@ -388,7 +430,7 @@ def _run_feature_matrix_stream(
 ) -> tuple[list[dict], int]:
     n_features = count_feature_matrix_rows(feature_matrix)
     start, end = feature_chunk_bounds(n_features, args.chunk_index, args.n_chunks)
-    _log_store_chunk(args, label="features", start=start, end=end)
+    _log_store_chunk(args, label="features", start=start, end=end, total=n_features)
     args._feature_matrix_load_mode = "stream"
     rows = _solve_feature_matrix_row_iter(
         feature_rows=iter_feature_matrix_rows(
@@ -433,7 +475,9 @@ def _run_feature_matrix_eager(
         feature_ids, counts, start, end = slice_family_chunk(
             feature_ids, counts, args.chunk_index, args.n_chunks
         )
-        _log_store_chunk(args, label="features", start=start, end=end)
+    else:
+        start, end = 0, n_features
+    _log_store_chunk(args, label="features", start=start, end=end, total=n_features)
     rows = _solve_feature_matrix_rows(
         feature_ids=feature_ids,
         counts=counts,
@@ -585,6 +629,9 @@ def _run_solver_inputs(args: argparse.Namespace, prep: dict, rho: float) -> tupl
         streamed_output = output_writer is not None
     else:
         tree_paths = tree_paths_from_args(args)
+        _record_input_window(
+            args, label="gene_trees", start=0, end=len(tree_paths), total=len(tree_paths)
+        )
         for p in tree_paths:
             all_rows.extend(
                 run_on_tree(
@@ -642,6 +689,120 @@ def _write_solver_results(
     return written, n_output_rows, meta
 
 
+def _read_solver_result_frame(written: list[str]) -> pd.DataFrame:
+    for path in written:
+        result_path = Path(path)
+        if result_path.suffix.lower() == ".csv":
+            return pd.read_csv(result_path)
+    for path in written:
+        result_path = Path(path)
+        if result_path.suffix.lower() == ".parquet":
+            return pd.read_parquet(result_path)
+    return pd.DataFrame()
+
+
+def _value_counts(df: pd.DataFrame, column: str) -> dict[str, int]:
+    if column not in df.columns:
+        return {}
+    counts = df[column].astype(str).value_counts(dropna=False)
+    return {str(key): int(value) for key, value in counts.items()}
+
+
+def _finite_numeric_summary(df: pd.DataFrame, column: str) -> dict[str, int | float | None]:
+    if column not in df.columns:
+        return {"finite": 0, "min": None, "max": None}
+    values = pd.to_numeric(df[column], errors="coerce")
+    finite = np.isfinite(values.to_numpy(dtype=float, na_value=np.nan))
+    if not finite.any():
+        return {"finite": 0, "min": None, "max": None}
+    finite_values = values[finite]
+    return {
+        "finite": int(finite.sum()),
+        "min": float(finite_values.min()),
+        "max": float(finite_values.max()),
+    }
+
+
+def _solver_input_kind(args: argparse.Namespace) -> str:
+    if getattr(args, "orthofinder_results", None):
+        return "orthofinder_results"
+    if getattr(args, "feature_matrix", None):
+        return "feature_matrix"
+    if getattr(args, "count_matrix", None):
+        return "count_matrix"
+    if getattr(args, "gene_tree_list", None):
+        return "gene_tree_list"
+    return "gene_tree_glob"
+
+
+def _build_solver_summary(
+    *,
+    args: argparse.Namespace,
+    written: list[str],
+    n_output_rows: int,
+    meta: dict,
+) -> dict[str, object]:
+    df = _read_solver_result_frame(written)
+    id_column = "orthogroup_id" if "orthogroup_id" in df.columns else None
+    feature_count = int(df[id_column].nunique()) if id_column else 0
+    input_window = meta.get("input_window") or {}
+    return {
+        "stage": "solver",
+        "input": {
+            "kind": _solver_input_kind(args),
+            "features_total": int(
+                input_window.get(
+                    "total", meta.get("families_matrix") or meta.get("gene_trees") or 0
+                )
+            ),
+            "features_assigned_to_chunk": int(input_window.get("count", feature_count)),
+            "chunk_index": int(getattr(args, "chunk_index", 0)),
+            "n_chunks": int(getattr(args, "n_chunks", 1)),
+            "window": input_window,
+        },
+        "outputs": {
+            "stats": written,
+            "meta": str(args.out_meta),
+            "summary": str(args.out_summary),
+        },
+        "results": {
+            "row_count": int(n_output_rows),
+            "feature_count": feature_count,
+            "test_mode_counts": _value_counts(df, "test_mode"),
+            "convergence_status_counts": _value_counts(df, "convergence_status"),
+            "solver_backend_counts": _value_counts(df, "solver_backend"),
+            "z_score": _finite_numeric_summary(df, "z_score"),
+            "p_value": _finite_numeric_summary(df, "p_value"),
+            "p_val": _finite_numeric_summary(df, "p_val"),
+        },
+        "solver": {
+            "backend": getattr(args, "solver_backend", "auto"),
+            "ridge_lambda": float(args.ridge_lambda),
+            "neff_threshold": float(args.neff_threshold),
+            "rho_blend": float(meta.get("rho_blend", 0.0)),
+            "auto_rho": bool(getattr(args, "auto_rho", False)),
+        },
+    }
+
+
+def _write_solver_summary(
+    *,
+    args: argparse.Namespace,
+    written: list[str],
+    n_output_rows: int,
+    meta: dict,
+) -> Path:
+    summary_path = Path(args.out_summary)
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = _build_solver_summary(
+        args=args, written=written, n_output_rows=n_output_rows, meta=meta
+    )
+    summary_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
+    )
+    return summary_path
+
+
 def _write_solver_provenance(
     *,
     args: argparse.Namespace,
@@ -649,9 +810,12 @@ def _write_solver_provenance(
     written: list[str],
     feature_paths: dict[str, str],
     meta: dict,
+    summary_path: Path,
 ) -> None:
     input_paths = solver_input_paths(args)
-    output_paths = written + [args.out_meta] + list(feature_paths.values())
+    output_paths = written + [args.out_meta, str(summary_path)] + list(
+        feature_paths.values()
+    )
     if args.checkpoint_every > 0:
         ckpt = _resolve_checkpoint_path(args)
         if ckpt.exists():
@@ -668,6 +832,7 @@ def _write_solver_provenance(
 
 def main(args: argparse.Namespace) -> None:
     repo_root = Path(__file__).resolve().parents[1]
+    _apply_output_dir_defaults(args)
     prep = load_prep_bundle(args.prep_npz)
     validate_prep_bundle(prep)
 
@@ -690,20 +855,30 @@ def main(args: argparse.Namespace) -> None:
         output_writer=output_writer,
         streamed_output=streamed_output,
     )
+    summary_path = _write_solver_summary(
+        args=args,
+        written=written,
+        n_output_rows=n_output_rows,
+        meta=meta,
+    )
     _write_solver_provenance(
         args=args,
         repo_root=repo_root,
         written=written,
         feature_paths=feature_paths,
         meta=meta,
+        summary_path=summary_path,
     )
     out_csv = Path(args.out_csv)
     target_desc = ", ".join(written) if written else str(out_csv)
     print(f"Wrote {target_desc} ({n_output_rows} rows)")
+    print(f"Wrote solver summary: {summary_path}")
 
 
 if __name__ == "__main__":
-    import os, sys, io
+    import io
+    import os
+    import sys
 
     # Use line-buffered stdout: avoids blocking on WekaFS I/O stalls (flush=True blocks
     # indefinitely when the filesystem is unresponsive; buffered writes coalesce I/O).

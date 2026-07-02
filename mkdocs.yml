@@ -30,6 +30,7 @@ nav:
   - Home: index.md
   - Getting Started: getting-started.md
   - V1 Quickstart: v1-quickstart.md
+  - Production Guide: production-guide.md
   - Inputs: inputs.md
   - Mathematical Methods: mathematical-methods.md
   - Recommended Research Workflow: research-workflow.md

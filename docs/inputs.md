@@ -25,13 +25,26 @@ dropping species where `BUSCO` is missing and removing the entire column if \(\s
 - Provide covariate names via `--covariate-columns`; each column \(x\) is standardized as \((x - \bar{x})/(\mathrm{sd}(x)+10^{-8})\).
 - The deterministic and Bayesian pipelines share this prep step, so trait alignment stays consistent.
 
-## Species list & tree
+## Species List And Tree
 - `species_names.txt` lists one species per line; ordering defines the phenotype vector order.
 - `SpeciesTree.tre` must contain all species; optional for deterministic solver but required for clade nulls / Nextflow.
 
-## Covariance matrix
-- Symmetric positive-definite matrix exported by `create_phylo_relatedness_matrix.py`.
-- Use the same ordering as `species_names.txt`.
+## Phylogenetic Relatedness Matrix
+
+The solver input named `--cov-matrix` / `COV_MATRIX` is a phylogenetic
+relatedness matrix, not a genomic relationship matrix. Prefer **PRM** or
+**phylogenetic relatedness matrix** in runbooks and directory names. Existing
+paths named `grm/` are legacy.
+
+- Symmetric positive-definite matrix exported by
+  `create_phylo_relatedness_matrix.py`.
+- Derived from the species tree under the project convention for phylogenetic
+  covariance.
+- Uses the same ordering as `species_names.txt`.
+- Must be regenerated whenever species are added, removed, renamed, or
+  reordered.
+- Keep the source species tree alongside the PRM because calibration and
+  follow-up scans need topology, not only the dense matrix.
 
 ## Orthogroup trees
 - Files like `OG0000123_tree.txt` (Newick). Deterministic solver expects duplicates/losses encoded via branch labels.

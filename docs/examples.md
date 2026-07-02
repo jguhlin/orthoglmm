@@ -2,7 +2,7 @@
 
 ## 1) Prep a species tree with aliasing and genus grafting
 ```bash
-python -m orthoglmm.tools prep-tree \
+pixi run python -m orthoglmm.tools prep-tree \
   --species-list species_names.txt \
   --tree SpeciesTree.tre \
   --alias-map species_aliases.csv \
@@ -12,17 +12,17 @@ python -m orthoglmm.tools prep-tree \
   --report tree_prep_report.csv
 ```
 
-Then build a covariance matrix:
+Then build the phylogenetic relatedness matrix (PRM):
 ```bash
-python create_phylo_relatedness_matrix.py \
+pixi run python create_phylo_relatedness_matrix.py \
   --species_tree SpeciesTree.prep.tre \
-  --output_matrix covariance_matrix.txt \
+  --output_matrix phylo_relatedness_matrix.tsv \
   --output_species species_names.prep.txt
 ```
 
 ## 2) Batch-rename/prune many trees
 ```bash
-python -m orthoglmm.tools tree-batch-rename \
+pixi run python -m orthoglmm.tools tree-batch-rename \
   --tree-glob "gene_trees/*_tree.txt" \
   --alias-map species_aliases.csv \
   --species-list species_names.prep.txt \
@@ -34,7 +34,7 @@ python -m orthoglmm.tools tree-batch-rename \
 ## 3) Sensitivity sweep across multiple species trees
 Run the deterministic sweep:
 ```bash
-python -m orthoglmm.tools tree-sweep-run \
+pixi run python -m orthoglmm.tools tree-sweep-run \
   --trees TreeA.tre TreeB.tre TreeC.tre \
   --labels A B C \
   --phenotype-file phenotypes.csv \
@@ -45,7 +45,7 @@ python -m orthoglmm.tools tree-sweep-run \
 
 Summarize concordance:
 ```bash
-python -m orthoglmm.tools tree-sweep-summary \
+pixi run python -m orthoglmm.tools tree-sweep-summary \
   --stats sweep_runs/A/genome_wide_stats.csv sweep_runs/B/genome_wide_stats.csv \
   --test presence_absence \
   --top-k 500 \
@@ -54,7 +54,7 @@ python -m orthoglmm.tools tree-sweep-summary \
 
 ## 4) Residualize a trait against size covariates
 ```bash
-python -m orthoglmm.tools residualize-trait \
+pixi run python -m orthoglmm.tools residualize-trait \
   --input-csv phenotypes.csv \
   --trait-column CuticleVolume \
   --covariate-columns BodyVolume \
@@ -66,7 +66,7 @@ python -m orthoglmm.tools residualize-trait \
 ## 5) Trait evolution diagnostics (BM/OU/EB/etc.)
 Requires R with `ape`, `phytools`, and `geiger` installed.
 ```bash
-python -m orthoglmm.tools trait-evolution \
+pixi run python -m orthoglmm.tools trait-evolution \
   --tree SpeciesTree.tre \
   --phenotype-csv phenotypes.csv \
   --trait-column Trait \

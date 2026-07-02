@@ -7,7 +7,7 @@ Use `benchmarks/simulate_traits.py` to create correlated binary traits and gene 
 ```bash
 pixi run python benchmarks/simulate_traits.py \
   --species-list species_names.txt \
-  --cov-matrix covariance_matrix_new_regularized.txt \
+  --cov-matrix phylo_relatedness_matrix.tsv \
   --n-replicates 50 \
   --lambda 0.8 \
   --trait-prevalence 0.4 \

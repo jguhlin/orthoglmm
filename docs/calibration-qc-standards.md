@@ -14,9 +14,9 @@ For highly structured evolutionary transitions such as eusociality, parasitism, 
 
 These mechanisms are the maintained production foundation and should not be changed without explicit A/B calibration benchmarks.
 
-- Presence/absence mode uses the Bernoulli solver path with a nearly unpenalized focal effect (`focal_ridge_lambda = 1e-4`). This keeps the focal orthogroup coefficient from being crushed by the ridge/PQL penalty in sparse or separated binary scans.
+- Presence/absence mode uses the Bernoulli solver path with the orthogroup/feature presence vector as the response and the trait as the focal predictor. The nearly unpenalized focal trait effect (`focal_ridge_lambda = 1e-4`) keeps sparse or separated binary response signals from being crushed by the ridge/PQL penalty.
 - Copy-number mode uses rank-inverse-normal transformation (RINT), then fits the transformed response with the Gaussian solver path. The Gaussian path correlation-normalizes the kinship matrix and applies a variance clamp penalty to prevent random-effect variance from absorbing flat likelihood surfaces.
-- Calibration uses `fixed_trait_clade` for highly structured binary traits: phenotype and covariates are held fixed, while orthogroup predictors are clade-shuffled before rerunning the same deterministic solver.
+- Calibration uses `fixed_trait_clade` for highly structured binary traits: phenotype and covariates are held fixed, while orthogroup response vectors are clade-shuffled before rerunning the same deterministic solver.
 - Representative calibration is stratified by mode: prevalence bins for presence/absence, and mean-count by sparsity bins for copy-number.
 - Highly structured production traits should target 10,000 nulls per bin, for example `10` representatives per bin times `1000` permutations, or `5` representatives times `2000` permutations. This pushes the empirical p-value floor to approximately \(10^{-4}\) and prevents \(\lambda_{90}\) from saturating at the 500-null plateau.
 
@@ -24,9 +24,9 @@ These mechanisms are the maintained production foundation and should not be chan
 
 In phylogenetic comparative GWAS, standard median genomic control, \(\lambda_{GC}\), is not a valid calibration-health metric for highly structured binary presence/absence traits evaluated with penalized solvers such as ridge or PQL.
 
-For traits with severe phylogenetic collinearity, such as eusociality, observed test statistics are driven by blocky clade-specific gene presence. The strongest current null for these traits is `fixed_trait_clade`: keep the observed phenotype and covariates fixed, then shuffle orthogroup predictors within clades.
+For traits with severe phylogenetic collinearity, such as eusociality, observed test statistics are driven by blocky clade-specific gene presence. The strongest current null for these traits is `fixed_trait_clade`: keep the observed phenotype and covariates fixed, then shuffle orthogroup response vectors within clades.
 
-That null preserves the trait geometry, but it breaks the most severe predictor collinearity. When the penalized solver evaluates these jagged null predictors against the blocky phenotype, the ridge penalty often shrinks null coefficients toward zero. The median null statistic can therefore become artificially small. Any median-ratio metric then reports apparent inflation even when the discovery tail is controlled.
+That null preserves the trait geometry, but it breaks the most severe feature-response collinearity with the trait. When the penalized solver evaluates these jagged null response vectors against the blocky phenotype, the ridge penalty often shrinks null coefficients toward zero. The median null statistic can therefore become artificially small. Any median-ratio metric then reports apparent inflation even when the discovery tail is controlled.
 
 This is the null-shrinkage paradox: a high binary-trait median \(\lambda_{GC}\) can be a mathematical artifact of regularization under structured permutations, not evidence of failed Type I error control.
 

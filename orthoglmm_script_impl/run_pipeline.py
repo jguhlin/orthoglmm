@@ -13,10 +13,11 @@ Wraps the individual scripts with recommended defaults so a typical run is:
       --outdir runs/my_analysis
 
 For each phenotype this runs:
-  1. prepare_data.py   → {outdir}/{trait}/prep.npz
-  2. run_ridge_solver.py → {outdir}/{trait}/genome_wide_stats.csv
-  3. calibrate.py      → {outdir}/{trait}/calibrated_*
-  4. qq_plots           → {outdir}/{trait}/qq/
+  1. prepare_data.py   → {outdir}/{trait}/work/prep.npz
+  2. solver            → {outdir}/{trait}/output/genome_wide_stats.*
+  3. calibrate.py      → {outdir}/{trait}/output/calibrated_*
+  4. qq_plots          → {outdir}/{trait}/output/qq/
+  5. summarize         → {outdir}/{trait}/output/calibrated_summary.json
 """
 
 from __future__ import annotations
@@ -264,7 +265,12 @@ def build_prepare_command(
 
 
 def build_solver_command(
-    args: argparse.Namespace, prep_prefix: str, stats_csv: str, solver_meta: str
+    args: argparse.Namespace,
+    prep_prefix: str,
+    output_dir: str,
+    stats_csv: str,
+    solver_meta: str,
+    solver_summary: str,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -272,6 +278,8 @@ def build_solver_command(
         "orthoglmm.run_ridge_solver_cli",
         "--prep-npz",
         prep_prefix + ".npz",
+        "--output-dir",
+        output_dir,
         "--ridge-lambda",
         str(args.ridge_lambda),
         "--neff-threshold",
@@ -283,6 +291,8 @@ def build_solver_command(
         args.out_format,
         "--out-meta",
         solver_meta,
+        "--out-summary",
+        solver_summary,
     ]
     if getattr(args, "build_matrix_cache", False):
         cmd += ["--build-matrix-cache"]
@@ -606,16 +616,99 @@ def build_qq_command(cal_prefix: str, qq_dir: str) -> list[str]:
     ]
 
 
+def build_result_summary_command(results_csv: str, summary_json: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "orthoglmm.tools",
+        "summarize",
+        "--results",
+        results_csv,
+        "--out",
+        summary_json,
+    ]
+
+
+def _existing_relative_files(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and not path.name.startswith(".")
+    )
+
+
+def _write_trait_summary_files(trait_dir: Path, output_dir: Path) -> Path:
+    summary_files = output_dir / "summary_files.txt"
+    summary_files.parent.mkdir(parents=True, exist_ok=True)
+    lines = [str(output_dir / rel) for rel in _existing_relative_files(output_dir)]
+    summary_files.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return summary_files
+
+
+def _write_pipeline_summary(
+    args: argparse.Namespace,
+    results: dict[str, Path],
+    *,
+    elapsed: float,
+) -> Path:
+    root = Path(args.outdir)
+    payload: dict[str, object] = {
+        "stage": "pipeline",
+        "outdir": str(root),
+        "elapsed_seconds": elapsed,
+        "phenotypes": list(results),
+        "calibration": {
+            "preset": args.preset,
+            "solver_null_scheme": _resolve_pipeline_solver_null_scheme(args),
+            "solver_null_binning": _resolve_pipeline_solver_null_binning(args),
+            "solver_null_ogs": int(args.solver_null_ogs),
+            "solver_null_perms": int(args.solver_null_perms),
+            "solver_reps_per_bin": int(args.solver_reps_per_bin),
+        },
+        "traits": {},
+    }
+    summary_paths: list[str] = []
+    for trait, trait_dir in results.items():
+        output_dir = trait_dir / "output"
+        summary_files = _write_trait_summary_files(trait_dir, output_dir)
+        trait_payload = {
+            "trait_dir": str(trait_dir),
+            "work_dir": str(trait_dir / "work"),
+            "output_dir": str(output_dir),
+            "summary_files": str(summary_files),
+            "files": _existing_relative_files(output_dir),
+        }
+        payload["traits"][trait] = trait_payload
+        summary_paths.append(str(summary_files))
+
+    summary_path = root / "pipeline_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
+    )
+    root_summary_files = root / "summary_files.txt"
+    root_summary_files.write_text(
+        "\n".join([str(summary_path), *summary_paths]) + "\n", encoding="utf-8"
+    )
+    return summary_path
+
+
 def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
     """Run the full pipeline for a single phenotype column."""
     trait_dir = Path(args.outdir) / trait
+    work_dir = trait_dir / "work"
+    output_dir = trait_dir / "output"
     if not getattr(args, "dry_run", False):
-        trait_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
 
-    prep_prefix = str(trait_dir / "prep")
-    stats_csv = str(trait_dir / "genome_wide_stats.csv")
-    solver_meta = str(trait_dir / "solver_meta.json")
-    cal_prefix = str(trait_dir / "calibrated")
+    prep_prefix = str(work_dir / "prep")
+    stats_csv = str(output_dir / "genome_wide_stats.csv")
+    solver_meta = str(output_dir / "solver_meta.json")
+    solver_summary = str(output_dir / "solver_summary.json")
+    cal_prefix = str(output_dir / "calibrated")
 
     # ── Step 1: Prepare ──────────────────────────────────────────
     cmd = build_prepare_command(args, trait, prep_prefix)
@@ -623,22 +716,35 @@ def run_one_trait(args: argparse.Namespace, trait: str) -> Path:
     runner(cmd, f"[{trait}] Step 1/4: Prepare data")
 
     # ── Step 2: Solve ────────────────────────────────────────────
-    cmd = build_solver_command(args, prep_prefix, stats_csv, solver_meta)
-    runner(cmd, f"[{trait}] Step 2/4: Ridge solver")
+    cmd = build_solver_command(
+        args,
+        prep_prefix,
+        str(output_dir),
+        stats_csv,
+        solver_meta,
+        solver_summary,
+    )
+    runner(cmd, f"[{trait}] Step 2/5: Deterministic solver")
 
     # ── Step 3: Calibrate ────────────────────────────────────────
     cmd = build_calibrate_command(args, prep_prefix, stats_csv, solver_meta, cal_prefix)
-    runner(cmd, f"[{trait}] Step 3/4: Calibrate (solver-permutation)")
+    runner(cmd, f"[{trait}] Step 3/5: Calibrate (solver-permutation)")
 
     # ── Step 4: QQ plots ─────────────────────────────────────────
-    qq_dir = str(trait_dir / "qq")
+    qq_dir = str(output_dir / "qq")
     cmd = build_qq_command(cal_prefix, qq_dir)
-    runner(cmd, f"[{trait}] Step 4/4: QQ plots")
+    runner(cmd, f"[{trait}] Step 4/5: QQ plots")
+
+    # ── Step 5: Result summary ───────────────────────────────────
+    summary_json = str(output_dir / "calibrated_summary.json")
+    cmd = build_result_summary_command(cal_prefix + "_genome_wide_stats.csv", summary_json)
+    runner(cmd, f"[{trait}] Step 5/5: Summarize calibrated results")
 
     if getattr(args, "dry_run", False):
-        print(f"\n  Dry-run plan for '{trait}' targets: {trait_dir}/")
+        print(f"\n  Dry-run plan for '{trait}' targets: {output_dir}/")
     else:
-        print(f"\n  Results for '{trait}' in: {trait_dir}/")
+        _write_trait_summary_files(trait_dir, output_dir)
+        print(f"\n  Results for '{trait}' in: {output_dir}/")
     return trait_dir
 
 
@@ -1055,15 +1161,24 @@ def main(argv: list[str] | None = None) -> None:
         results[trait] = trait_dir
 
     elapsed = time.time() - t_total
+    summary_path = None
+    if not args.dry_run:
+        summary_path = _write_pipeline_summary(args, results, elapsed=elapsed)
+
     print(f"\n{'='*60}")
     print(f"  Pipeline complete ({elapsed:.0f}s)")
     print(f"{'='*60}")
     for trait, d in results.items():
+        output_dir = d / "output"
         print(f"  {trait}:")
-        print(f"    Stats:      {d}/calibrated_genome_wide_stats.csv")
-        print(f"    Top hits:   {d}/calibrated_top_candidates.csv")
-        print(f"    QQ plots:   {d}/qq/")
-        print(f"    Calibrator: {d}/calibrated_calibrator.json")
+        print(f"    Output:     {output_dir}/")
+        print(f"    Stats:      {output_dir}/calibrated_genome_wide_stats.csv")
+        print(f"    Top hits:   {output_dir}/calibrated_top_candidates.csv")
+        print(f"    QQ plots:   {output_dir}/qq/")
+        print(f"    Summary:    {output_dir}/calibrated_summary.json")
+        print(f"    Calibrator: {output_dir}/calibrated_calibrator.json")
+    if summary_path is not None:
+        print(f"  Run summary: {summary_path}")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ Phenotype scaling: \(\tilde{y} = (y - \bar{y}) / (\mathrm{sd}(y) + 10^{-8})\). B
 ## `solve_glmm_robust`
 Arguments (abridged):
 - `x_pheno`: standardized phenotype (n × 1).
-- `y_vec`: predictor vector for presence or copy-number.
+- `y_vec`: orthogroup/feature response vector for presence or copy-number.
 - `phylo_cov`: covariance matrix.
 - `covariates`: extra regressors.
 - `weights`: optional bridge weights.
@@ -35,10 +35,18 @@ Returns a dict with `beta`, `se_beta`, `z_beta`, `wald_p`, `n_eff`, `rho_used`, 
 
 The deterministic production path is intentionally hybrid by test mode.
 
-- Presence/absence uses the Bernoulli solver path. The focal orthogroup effect uses a soft prior (`focal_ridge_lambda = 1e-4`) rather than the main covariate ridge penalty, which prevents true separated binary signals from being erased by regularization.
+- Presence/absence uses the Bernoulli solver path with the orthogroup/feature presence vector as the response and the trait as the focal predictor. The focal trait effect uses a soft prior (`focal_ridge_lambda = 1e-4`) rather than the main covariate ridge penalty, which prevents true separated binary response signals from being erased by regularization.
 - Copy-number uses rank-inverse-normal transformation (RINT) and then fits the transformed response as Gaussian. In this mode the blended kinship matrix is converted to a correlation matrix, and the Gaussian objective includes a variance clamp penalty that discourages random-effect variance blow-up on flat likelihood surfaces.
 
 These choices are part of the calibrated architecture. Changing focal penalties, RINT behavior, covariance normalization, or the Gaussian variance clamp changes the null distribution and requires rerunning empirical calibration benchmarks.
+
+Exact Bernoulli fits can use `SolverOptions.firth_policy`:
+
+- `always`: legacy behavior; run Firth fixed-effect refit for every Bernoulli exact model.
+- `auto`: run Firth only for sparse, separated, nonfinite, or poorly converged rows.
+- `never`: skip Firth refit.
+
+`SolverOptions.pql_reuse_newton_hessian` reuses the dense PQL Hessian across damping attempts within one Newton step. `SolverOptions.firth_padded_design` keeps the Firth design shape fixed and masks unused rows with zero weight, which reduces repeated compilation for padded scans.
 
 ### Tiered fallback logic
 

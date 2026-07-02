@@ -170,6 +170,16 @@ null_suite_r2000/
 orthoglmm.md
 preamble.md
 data/amr_massachusetts
+
+# Local production runbooks and analysis notes
+runbooks/
+BACTERIA_LAB_NOTEBOOK.md
+FUTURE_IDEAS.md
+FUTURE_TODO.md
+HEAT_TOLERANCE_USE_CASE.md
+.codex/config.toml
+.codex/hooks.json
+
 # data inputs / outputs
 data/*.fa
 data/*.gff

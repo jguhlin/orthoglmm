@@ -329,7 +329,12 @@ def test_main_count_matrix_path_writes_outputs_meta_and_provenance(
     assert meta["gene_trees"] == 0
     assert meta["rho_blend"] == pytest.approx(0.25)
     assert meta["result_write_mode"] == "stream"
-    assert provenance["outputs"] == [str(out_csv), str(out_meta), str(checkpoint)]
+    assert provenance["outputs"] == [
+        str(out_csv),
+        str(out_meta),
+        str(tmp_path / "solver_summary.json"),
+        str(checkpoint),
+    ]
     assert provenance["extra"]["stage"] == "run_ridge_solver"
     assert "Auto-rho: optimal=0.2000" in capsys.readouterr().out
 

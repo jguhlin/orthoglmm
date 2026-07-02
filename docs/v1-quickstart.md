@@ -21,8 +21,8 @@ pixi run python scripts/prepare_data.py \
 ```
 
 This writes `runs/v1_tiny/prep.npz`, plus metadata and provenance files. The
-species list, covariance matrix, phenotype vector, covariates, and bridge
-weights are then reused by the scan and calibration steps.
+species list, phylogenetic relatedness matrix, phenotype vector, covariates,
+and bridge weights are then reused by the scan and calibration steps.
 
 ## Run The Observed Scan
 

@@ -31,8 +31,8 @@ and sequence-triage outputs are follow-up layers with separate interpretations.
 Let \(n\) be the number of species retained for a phenotype. For species
 \(i = 1,\ldots,n\):
 
-- \(y_i\) is the phenotype.
-- \(x_{ig}\) is the orthogroup predictor for orthogroup \(g\).
+- \(t_i\) is the phenotype or trait-state predictor.
+- \(x_{ig}\) is the orthogroup count for orthogroup \(g\).
 - \(C_i\) is an optional row vector of covariates.
 - \(P\) is the phylogenetic covariance matrix aligned to the retained species.
 
@@ -56,23 +56,25 @@ Each orthogroup can contribute two genome-content tests.
 a_{ig} = \mathbf{1}(x_{ig} > 0)
 \]
 
-Presence/absence is fitted with a Bernoulli phylogenetic GLMM:
+Presence/absence is fitted with a Bernoulli phylogenetic GLMM using the
+orthogroup presence state as the response and the trait as the focal predictor:
 
 \[
-y_i \sim \mathrm{Bernoulli}(p_i)
+a_{ig} \sim \mathrm{Bernoulli}(p_{ig})
 \]
 
 \[
-\mathrm{logit}(p_i) = \alpha + \beta_g a_{ig} + C_i\gamma + u_i
+\mathrm{logit}(p_{ig}) = \alpha_g + \beta_g t_i + C_i\gamma_g + u_i
 \]
 
 \[
 u \sim \mathcal{N}(0, \sigma^2 P_{\rho})
 \]
 
-The focal coefficient \(\beta_g\) uses a near-zero focal ridge guard so sparse
-or separated binary signals remain estimable without crushing true clade-scale
-effects.
+The focal coefficient \(\beta_g\) tests enrichment or depletion of orthogroup
+presence in trait-positive lineages. It uses a near-zero focal ridge guard so
+sparse or separated binary response signals remain estimable without crushing
+true clade-scale effects.
 
 ### Copy Number
 
@@ -85,10 +87,11 @@ transformation:
 \Phi^{-1}\left(\frac{\mathrm{rank}(x_{ig}) - 0.5}{n}\right).
 \]
 
-The fitted model is:
+The fitted model again uses the trait as the focal predictor and the
+orthogroup-derived quantity as the response:
 
 \[
-y_i = \alpha + \beta_g \tilde{x}_{ig} + C_i\gamma + u_i + \epsilon_i
+\tilde{x}_{ig} = \alpha_g + \beta_g t_i + C_i\gamma_g + u_i + \epsilon_i
 \]
 
 \[
@@ -120,9 +123,9 @@ Final inference uses solver-rerun empirical calibration.
 
 ```mermaid
 flowchart TB
-    O[Observed y] --> Keep[Keep fixed]
+    O[Observed trait t] --> Keep[Keep fixed]
     P[Covariance + covariates] --> Keep
-    G[OG predictors] --> Shuffle[Clade shuffle]
+    G[OG response vectors] --> Shuffle[Clade shuffle]
     Tree[Species tree] --> Blocks[Clade blocks]
     Blocks --> Shuffle
     Keep --> FitNull[Refit solver]
@@ -134,7 +137,8 @@ flowchart TB
 
 For highly structured binary traits, the production null scheme is
 `fixed_trait_clade`. It holds the observed phenotype and covariates fixed, then
-clade-shuffles representative orthogroup predictors within species-tree blocks.
+clade-shuffles representative orthogroup response vectors within species-tree
+blocks.
 For null replicate \(b\), the same deterministic solver gives
 \(Z^{(b)}_{g,m}\), where \(m\) is the test mode.
 

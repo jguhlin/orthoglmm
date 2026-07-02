@@ -15,6 +15,15 @@ def add_solver_output_arguments(
 ) -> None:
     out_csv_kwargs = {"help": out_csv_help} if out_csv_help is not None else {}
     out_meta_kwargs = {"help": out_meta_help} if out_meta_help is not None else {}
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help=(
+            "Directory for standard solver outputs. When set with default "
+            "--out-csv/--out-meta values, writes genome_wide_stats.*, "
+            "solver_meta.json, solver_summary.json, and provenance here."
+        ),
+    )
     parser.add_argument("--out-csv", default=out_csv_default, **out_csv_kwargs)
     parser.add_argument(
         "--out-format",
@@ -23,11 +32,16 @@ def add_solver_output_arguments(
         help="Choose CSV, Parquet, or both for the genome-wide stats output",
     )
     parser.add_argument("--out-meta", default=out_meta_default, **out_meta_kwargs)
+    parser.add_argument(
+        "--out-summary",
+        default=None,
+        help="Optional solver summary JSON path (default: solver_summary.json next to --out-meta).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Run ridge solver across gene trees or count matrices"
+        description="Run the deterministic OrthoGLMM solver across gene trees or feature matrices"
     )
     p.add_argument("--prep-npz", required=True)
     group = p.add_mutually_exclusive_group(required=True)

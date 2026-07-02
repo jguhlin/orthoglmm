@@ -39,22 +39,22 @@ Outputs `prep.npz` (arrays) and `prep_meta.json` (metadata). The
 species tree. BUSCO completeness is scaled from 0-100 to [0,1], z-scored, and
 dropped when empty; see [Inputs](inputs.md#phenotypes-covariates) for details.
 
-## 4. Run the Laplace solver
+## 4. Run the deterministic solver
 ```bash
-pixi run orthoglmm-laplace \
+pixi run solver \
   --prep-npz prep.npz \
   --gene-tree-glob "data/OG*_tree.txt" \
+  --output-dir runs/test/output \
   --auto-rho \
   --ridge-lambda 0.05 \
-  --out-csv runs/test/genome_wide_stats.csv \
   --out-format both
 ```
-`--auto-rho` finds the minimum covariance blending parameter that achieves the target effective sample size, preventing all OGs from falling back to ridge GLM when phylogeny is strong. Use `--rho-blend 0.9` instead if you want manual control. Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `pixi run orthoglmm-merge-parquet`.
+`--auto-rho` finds the minimum covariance blending parameter that achieves the target effective sample size, preventing all OGs from falling back to ridge GLM when phylogeny is strong. Use `--rho-blend 0.9` instead if you want manual control. `--output-dir` writes `genome_wide_stats.*`, `solver_meta.json`, `solver_summary.json`, and provenance in one bundle. Set `--out-format parquet` or `both` to get columnar outputs for Polars/Pandas. Large batches can be merged later via `pixi run orthoglmm-merge-parquet`.
 
 ## 5. Calibrate against null solver statistics
 ```bash
 pixi run python -m orthoglmm.calibrate_results_cli \
-  --genome-wide runs/test/genome_wide_stats.csv \
+  --genome-wide runs/test/output/genome_wide_stats.csv \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \
@@ -66,7 +66,7 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --solver-null-scheme fixed_trait_clade \
   --solver-null-binning hybrid \
   --solver-null-min-pool 1000 \
-  --out-prefix runs/test/calibrated
+  --out-prefix runs/test/output/calibrated
 ```
 This is the preferred production calibration shape for highly structured binary traits. Always pass `--calibration-backend solver_permutation` explicitly because the CLI default is still the legacy `parametric` backend. `fixed_trait_clade` keeps the observed phenotype fixed and clade-shuffles orthogroup response vectors; hybrid binning calibrates presence/absence against representative null OGs with similar prevalence and pools copy-number nulls globally.
 
@@ -76,7 +76,7 @@ For larger calibration fits, split null solves into deterministic packed chunks 
 
 ```bash
 pixi run python -m orthoglmm.calibrate_results_cli \
-  --genome-wide runs/test/genome_wide_stats.csv \
+  --genome-wide runs/test/output/genome_wide_stats.csv \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \

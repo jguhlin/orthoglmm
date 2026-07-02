@@ -52,7 +52,19 @@ def build_solver_meta(
         "neff_threshold": args.neff_threshold,
         "rho_blend": rho,
         "auto_rho": args.auto_rho,
+        "chunk_index": int(getattr(args, "chunk_index", 0)),
+        "n_chunks": int(getattr(args, "n_chunks", 1)),
     }
+    if getattr(args, "output_dir", None):
+        meta["output_dir"] = str(getattr(args, "output_dir"))
+    if getattr(args, "_input_window_label", None):
+        meta["input_window"] = {
+            "label": str(args._input_window_label),
+            "start": int(args._input_window_start),
+            "end": int(args._input_window_end),
+            "count": int(args._input_window_count),
+            "total": int(args._input_window_total),
+        }
     if hasattr(args, "solver_backend"):
         meta["solver_backend"] = getattr(args, "solver_backend", "auto")
         meta["max_pql_dim"] = int(getattr(args, "max_pql_dim", 512))
