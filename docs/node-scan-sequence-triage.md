@@ -40,7 +40,7 @@ Run a primary node scan on per-orthogroup gene trees:
 pixi run node-scan \
   --prep-npz prep.npz \
   --gene-tree-glob 'Gene_Trees/*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --out-prefix results/node_scan \
   --workers 8 \
   --worker-threads 1
@@ -231,7 +231,7 @@ every shard:
 pixi run orthoglmm-tools node-scan \
   --prep-npz prep.npz \
   --gene-tree-list top_trees.txt \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --out-prefix results/node_observed \
   --node-null-perms 0 \
   --node-prefilter-topk 128 \
@@ -246,7 +246,7 @@ pixi run orthoglmm-tools node-scan \
   --node-null-task fit-nulls \
   --prep-npz prep.npz \
   --gene-tree-list top_trees.txt \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --out-prefix results/node_null_0 \
   --node-null-shard-index 0 \
   --node-null-n-shards 20 \
@@ -290,7 +290,7 @@ pixi run orthoglmm-tools node-scan \
   --node-null-task fit \
   --prep-npz prep.npz \
   --gene-tree-list shard_trees.txt \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --out-prefix results/node_null_0 \
   --node-null-shard-index 0 \
   --node-null-n-shards 20 \
@@ -335,7 +335,7 @@ supplemental handoff list for external sequence-evolution models:
 pixi run sequence-triage \
   --prep-npz prep.npz \
   --gene-tree-glob 'Gene_Trees/*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --orthogroup-sequences-dir Orthogroup_Sequences \
   --count-matrix Orthogroups.GeneCount.tsv \
   --out-csv results/sequence_triage_audit.csv \

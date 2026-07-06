@@ -37,6 +37,6 @@ This page walks through every top-level module/script so you can find the right 
 | `runs/` | Gitignored directory where tarball/regression outputs live. |
 | `HOW_TO_RUN.md` | Legacy HPC playbook; now a pointer to MkDocs. |
 | `README.md` | GitHub landing page with environment summary + CLI table. |
-| `TODO.md`, `REFACTOR.md`, `DOCS_TODO.md` | Backlog tracking for refactor/doc work. |
+| Local ignored notes | Backlog tracking for refactor/doc work; keep personal planning files out of version control. |
 
 For deeper details, follow the links in the rest of the documentation (e.g., [Solver API](../api/solver.md) or [CLI Reference](../cli-reference.md)).

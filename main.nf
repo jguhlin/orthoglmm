@@ -9,11 +9,11 @@ def param_or = { name, defaultValue ->
 // --- Main pipeline parameters ---
 // ---
 params.gene_trees       = param_or('gene_trees', 'data/OG*_tree.txt')
-params.phenotype_file   = param_or('phenotype_file', 'GC_master.csv')
-params.species_list     = param_or('species_list', 'species_names_new.txt')
-params.cov_matrix       = param_or('cov_matrix', 'covariance_matrix_new_regularized.txt')
+params.phenotype_file   = param_or('phenotype_file', 'phenotypes.tsv')
+params.species_list     = param_or('species_list', 'species_list.txt')
+params.cov_matrix       = param_or('cov_matrix', 'phylo_relatedness_matrix.tsv')
 params.phenotype_column = param_or('phenotype_column', 'Eusocial')
-params.species_tree     = param_or('species_tree', 'SpeciesTree.tre')
+params.species_tree     = param_or('species_tree', 'species_tree.nwk')
 params.output_dir       = param_or('output_dir', 'nextflow_results')
 
 params.mode = param_or('mode', 'filter_verify')

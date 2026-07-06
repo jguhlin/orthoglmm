@@ -376,7 +376,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument(
         "--null-calibrator",
         default=None,
-        help="Optional calibrator_zbeta.json; when provided, also plot QQ for calibrated null p-values.",
+        help="Optional calibrator.json; when provided, also plot QQ for calibrated null p-values.",
     )
     args = ap.parse_args(argv)
 

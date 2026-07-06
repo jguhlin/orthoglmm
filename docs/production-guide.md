@@ -84,8 +84,8 @@ phenotype table and feature matrix. If needed, first normalize the tree:
 
 ```bash
 pixi run python -m orthoglmm.tools prep-tree \
-  --species-list species_names.txt \
-  --tree SpeciesTree.tre \
+  --species-list species_list.txt \
+  --tree species_tree.nwk \
   --alias-map species_aliases.csv \
   --out-tree SpeciesTree.prep.tre \
   --out-species-list species_names.prep.txt \

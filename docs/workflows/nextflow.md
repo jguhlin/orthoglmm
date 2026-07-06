@@ -25,9 +25,9 @@ nextflow run main.nf -profile pixi \
   --mode filter_verify \
   --gene_trees "data/OG*_tree.txt" \
   --traits_csv traits_manifest.csv \
-  --cov_matrix covariance_matrix_new_regularized.txt \
-  --phenotype_file GC_master.csv \
-  --species_tree SpeciesTree.tre \
+  --cov_matrix phylo_relatedness_matrix.tsv \
+  --phenotype_file phenotypes.tsv \
+  --species_tree species_tree.nwk \
   --n_null 200000 \
   --top_n 2000 \
   --output_dir nextflow_results

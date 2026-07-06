@@ -813,7 +813,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--species-list",
-        default="species_names.txt",
+        default="species_list.txt",
         help="Species list for tree-derived predictors",
     )
     p.add_argument(

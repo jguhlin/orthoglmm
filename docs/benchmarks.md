@@ -6,8 +6,8 @@ We are building a reproducible suite to compare OrthoGLMM with other phylogeneti
 Use `benchmarks/simulate_traits.py` to create correlated binary traits and gene predictors.
 ```bash
 pixi run python benchmarks/simulate_traits.py \
-  --species-list species_names.txt \
-  --cov-matrix phylo_relatedness_matrix.tsv \
+  --species-list examples/v1_tiny_orthofinder/species.txt \
+  --cov-matrix examples/v1_tiny_orthofinder/covariance.tsv \
   --n-replicates 50 \
   --lambda 0.8 \
   --trait-prevalence 0.4 \
@@ -32,7 +32,7 @@ pixi run python benchmarks/simulate_traits.py \
   ```bash
   (cd benchmarks && PIXI_CACHE_DIR=../.pixi/rattler-cache pixi run rscript run_phyloglm.R \
       --input-csv results/sim_traits.csv \
-      --tree ../SpeciesTree.tre \
+      --tree ../examples/v1_tiny_orthofinder/species_tree.nwk \
       --mode presence \
       --output-csv results/phyloglm_presence.csv)
   ```
@@ -42,4 +42,5 @@ pixi run python benchmarks/simulate_traits.py \
 - Define manifest files describing each benchmark batch (dataset, seeds, methods) to keep runs reproducible.
 - Integrate results into the docs once parity figures are generated.
 
-Refer to `BENCHMARK_PARITY_TODO.md` for the full roadmap.
+Use the benchmark scripts and generated result manifests as the roadmap for
+reproducible comparator runs.

@@ -34,7 +34,7 @@ pixi run pipeline \
   --cov-matrix phylo_relatedness_matrix.tsv \
   --phenotype-file phenotypes.tsv \
   --phenotype-columns Eusocial Sociality \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --gene-tree-glob 'data/OG*_tree.txt' \
   --preset standard \
   --outdir runs/my_analysis
@@ -50,7 +50,7 @@ species_list = "species_list.txt"
 cov_matrix = "phylo_relatedness_matrix.tsv"
 phenotype_file = "phenotypes.tsv"
 phenotype_columns = ["Eusocial", "Sociality"]
-species_tree = "SpeciesTree.tre"
+species_tree = "species_tree.nwk"
 
 [gene_data]
 gene_tree_glob = "data/OG*_tree.txt"
@@ -114,7 +114,7 @@ pixi run orthoglmm make-tasks \
   --prep-npz RUN/work/prep.npz \
   --count-matrix counts.tsv \
   --calibration-backend solver_permutation \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --trait-name Eusocial \
   --solver-null-scheme auto \
   --solver-null-binning auto \
@@ -174,7 +174,7 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/OG*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --auto-rho \
   --solver-null-ogs 400 \
   --solver-null-scheme auto \

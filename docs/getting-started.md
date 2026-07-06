@@ -26,9 +26,9 @@ For tree prep, sweeps, and residualization walkthroughs, see [Examples](examples
 ## 3. Prepare data for the deterministic DAG
 ```bash
 pixi run python -m orthoglmm.prepare_data_cli \
-  --species-list species_names.txt \
+  --species-list species_list.txt \
   --cov-matrix phylo_relatedness_matrix.tsv \
-  --phenotype-file GC_master.csv \
+  --phenotype-file phenotypes.tsv \
   --phenotype-column Eusocial \
   --covariate-columns GC \
   --busco-column BUSCO \
@@ -58,7 +58,7 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --auto-rho \
   --solver-null-ogs 400 \
   --solver-reps-per-bin 10 \
@@ -80,7 +80,7 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --solver-null-task fit \
   --solver-null-n-chunks 64 \
   --solver-null-chunk-indices 0-63 \
@@ -97,7 +97,7 @@ pixi run python -m orthoglmm.calibrate_results_cli \
   --prep-npz prep.npz \
   --calibration-backend solver_permutation \
   --gene-tree-glob 'data/*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --solver-null-task apply \
   --solver-null-input 'runs/test/null_chunks/chunk*.parquet' \
   --solver-null-scheme auto \
@@ -111,7 +111,7 @@ The old `orthoglmm-calibrate` helper for `NULL_*.json` null-suite outputs has be
 ```bash
 pixi run orthoglmm-filter-verify \
   --stats runs/test/calibrated_genome_wide_stats.csv \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --target-branches "NodeA,NodeB" \
   --top-n 2000 \
   --output runs/test/verified_candidates.csv

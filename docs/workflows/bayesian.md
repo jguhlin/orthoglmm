@@ -6,12 +6,12 @@ Use the deterministic workflow for production scans:
 
 ```bash
 pixi run pipeline \
-  --species-list species_names.txt \
+  --species-list species_list.txt \
   --cov-matrix phylo_relatedness_matrix.tsv \
-  --phenotype-file GC_master.csv \
+  --phenotype-file phenotypes.tsv \
   --phenotype-columns Eusocial \
   --gene-tree-glob 'data/OG*_tree.txt' \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --outdir runs/eusocial
 ```
 

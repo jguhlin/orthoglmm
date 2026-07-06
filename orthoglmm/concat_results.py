@@ -100,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--calibrator",
         default=None,
-        help="Optional calibrator_zbeta.json to map main-test z to calibrated p (presence/copynumber)",
+        help="Optional calibrator.json to map main-test z to calibrated p (presence/copynumber)",
     )
     return p
 

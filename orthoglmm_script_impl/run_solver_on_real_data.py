@@ -174,10 +174,10 @@ def _ridge_main_se(X: np.ndarray, weights: np.ndarray, ridge_lambda: float) -> f
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--species-list", default="species_names_matched.txt")
-    ap.add_argument("--cov", default="covariance_matrix_new_regularized.txt")
-    ap.add_argument("--pheno-file", default="GC_master.csv")
-    ap.add_argument("--pheno-col", default="Eusocial")
+    ap.add_argument("--species-list", default="species_list.txt")
+    ap.add_argument("--cov", default="phylo_relatedness_matrix.tsv")
+    ap.add_argument("--pheno-file", default="phenotypes.tsv")
+    ap.add_argument("--pheno-col", default="Trait")
     ap.add_argument("--tree-dir", default="data")
     ap.add_argument("--out", default="logs/deterministic_solver/real_og_results.csv")
     ap.add_argument(

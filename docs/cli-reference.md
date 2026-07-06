@@ -247,7 +247,7 @@ orthoglmm make-tasks \
   --prep-npz runs/test/prep.npz \
   --calibration-backend solver_permutation \
   --solver-meta runs/test/solver_meta.json \
-  --species-tree SpeciesTree.tre \
+  --species-tree species_tree.nwk \
   --solver-null-scheme auto \
   --solver-null-binning auto \
   --solver-null-n-chunks 64 \

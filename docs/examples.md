@@ -3,8 +3,8 @@
 ## 1) Prep a species tree with aliasing and genus grafting
 ```bash
 pixi run python -m orthoglmm.tools prep-tree \
-  --species-list species_names.txt \
-  --tree SpeciesTree.tre \
+  --species-list examples/v1_tiny_orthofinder/species.txt \
+  --tree examples/v1_tiny_orthofinder/species_tree.nwk \
   --alias-map species_aliases.csv \
   --genus-map species_to_genus.csv \
   --out-tree SpeciesTree.prep.tre \
@@ -67,7 +67,7 @@ pixi run python -m orthoglmm.tools residualize-trait \
 Requires R with `ape`, `phytools`, and `geiger` installed.
 ```bash
 pixi run python -m orthoglmm.tools trait-evolution \
-  --tree SpeciesTree.tre \
+  --tree examples/v1_tiny_orthofinder/species_tree.nwk \
   --phenotype-csv phenotypes.csv \
   --trait-column Trait \
   --out-csv trait_evolution_models.csv

@@ -3,7 +3,7 @@ Utility CLI with subcommands that consolidate analysis helpers under one entry p
 
 Usage examples:
 - python -m orthoglmm.tools evaluate-null --summary null_suite_results/null_suite_summary.csv
-- python -m orthoglmm.tools build-calibrator --null-dir null_suite --out calibrator_zbeta.json
+- python -m orthoglmm.tools build-calibrator --null-dir null_suite --out calibrator.json
 - python -m orthoglmm.tools summarize-og OG0001234.json --markdown
 """
 

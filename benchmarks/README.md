@@ -14,8 +14,8 @@ More utilities (R wrappers, CAFE runners, orchestrators) will live here as the p
 ## Simulating traits
 ```
 pixi run python benchmarks/simulate_traits.py \
-  --species-list species_names.txt \
-  --cov-matrix covariance_matrix_new_regularized.txt \
+  --species-list examples/v1_tiny_orthofinder/species.txt \
+  --cov-matrix examples/v1_tiny_orthofinder/covariance.tsv \
   --n-replicates 10 \
   --lambda 0.9 \
   --trait-prevalence 0.3 \
@@ -31,7 +31,7 @@ Future additions:
   ```bash
   (cd benchmarks && PIXI_CACHE_DIR=../.pixi/rattler-cache pixi run rscript run_phyloglm.R \
      --input-csv ../benchmarks/results/sim_traits.csv \
-     --tree ../SpeciesTree.tre \
+     --tree ../examples/v1_tiny_orthofinder/species_tree.nwk \
      --mode presence \
      --output-csv ../benchmarks/results/phyloglm_presence.csv)
   ```

@@ -8,7 +8,7 @@ Wraps the individual scripts with recommended defaults so a typical run is:
       --cov-matrix covariance.txt \
       --phenotype-file traits.tsv \
       --phenotype-columns Eusocial Sociality \
-      --species-tree SpeciesTree.tre \
+      --species-tree species_tree.nwk \
       --gene-tree-glob 'data/OG*_tree.txt' \
       --outdir runs/my_analysis
 
@@ -532,7 +532,7 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
             cov_matrix = "covariance_matrix.txt"
             phenotype_file = "phenotypes.tsv"
             phenotype_columns = ["TraitA", "TraitB"]
-            species_tree = "SpeciesTree.tre"
+            species_tree = "species_tree.nwk"
 
             [gene_data]
             # Pick exactly one gene data source.
@@ -595,7 +595,7 @@ def pipeline_config_template(path: str | Path | None = None) -> str:
 
         # Recommended for structured binary traits. If omitted, auto calibration
         # falls back to phylo_matched instead of requiring a species tree.
-        species_tree: SpeciesTree.tre
+        species_tree: species_tree.nwk
 
         # Optional covariates.
         # covariate_columns: [GC]
@@ -821,14 +821,14 @@ Examples:
   pixi run pipeline \\
     --species-list species.txt --cov-matrix cov.txt \\
     --phenotype-file traits.tsv --phenotype-columns Eusocial \\
-    --species-tree SpeciesTree.tre \\
+    --species-tree species_tree.nwk \\
     --gene-tree-glob 'data/OG*_tree.txt'
 
   # Multiple phenotypes, count matrix:
   pixi run pipeline \\
     --species-list species.txt --cov-matrix cov.txt \\
     --phenotype-file traits.tsv --phenotype-columns Eusocial Sociality BodyMass \\
-    --species-tree SpeciesTree.tre \\
+    --species-tree species_tree.nwk \\
     --count-matrix gene_counts.tsv \\
     --outdir runs/multi_trait
 

@@ -1,9 +1,13 @@
 """Pytest configuration for dating tests."""
 
 import os
+import tempfile
 
-# Set JAX cache directory before any JAX imports
-os.environ.setdefault("JAX_CACHE_DIR", "/weka/users/guhjo98p/.jax_cache")
+# Set JAX cache directory before any JAX imports.
+os.environ.setdefault(
+    "JAX_CACHE_DIR",
+    os.path.join(tempfile.gettempdir(), "orthoglmm_jax_cache"),
+)
 
 # Try to create the directory
 import pathlib

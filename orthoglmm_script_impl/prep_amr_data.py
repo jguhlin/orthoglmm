@@ -191,8 +191,8 @@ def _write_pruned_tree_and_covariance(
     pruned_tree_path = out_dir / "core_genome_aln_pruned.tree"
     tree.write(path=str(pruned_tree_path), schema="newick", suppress_rooting=True)
 
-    cov_path = out_dir / "covariance_matrix_new_regularized.txt"
-    species_list_path = out_dir / "species_names.txt"
+    cov_path = out_dir / "phylo_relatedness_matrix.tsv"
+    species_list_path = out_dir / "species_list.txt"
     create_relatedness_matrix(
         str(pruned_tree_path), str(cov_path), str(species_list_path)
     )

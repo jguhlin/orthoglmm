@@ -26,8 +26,8 @@ dropping species where `BUSCO` is missing and removing the entire column if \(\s
 - The deterministic and Bayesian pipelines share this prep step, so trait alignment stays consistent.
 
 ## Species List And Tree
-- `species_names.txt` lists one species per line; ordering defines the phenotype vector order.
-- `SpeciesTree.tre` must contain all species; optional for deterministic solver but required for clade nulls / Nextflow.
+- A species-list file lists one species per line; ordering defines the phenotype vector order.
+- The species tree must contain all species; optional for deterministic solver but required for clade nulls / Nextflow.
 
 ## Phylogenetic Relatedness Matrix
 
@@ -40,7 +40,7 @@ paths named `grm/` are legacy.
   `create_phylo_relatedness_matrix.py`.
 - Derived from the species tree under the project convention for phylogenetic
   covariance.
-- Uses the same ordering as `species_names.txt`.
+- Uses the same ordering as the species-list file.
 - Must be regenerated whenever species are added, removed, renamed, or
   reordered.
 - Keep the source species tree alongside the PRM because calibration and

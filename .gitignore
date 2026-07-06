@@ -173,12 +173,27 @@ data/amr_massachusetts
 
 # Local production runbooks and analysis notes
 runbooks/
+TODO.md
+AGENTS.md
 BACTERIA_LAB_NOTEBOOK.md
 FUTURE_IDEAS.md
 FUTURE_TODO.md
 HEAT_TOLERANCE_USE_CASE.md
+.mcp.json
+.codex/
 .codex/config.toml
 .codex/hooks.json
+
+# Retired local input/data artifacts from pre-publication analyses.
+GC_master.csv
+SpeciesTree.tre
+species_names*.txt
+covariance_matrix_new_regularized.txt
+correlation_matrix.txt
+approach_comparison_summary.csv
+calibrator_zbeta.json
+random_tree.txt
+test_ogs.txt
 
 # data inputs / outputs
 data/*.fa

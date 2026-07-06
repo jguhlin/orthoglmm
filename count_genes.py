@@ -69,7 +69,7 @@ def main():
         description="Count genes per species in a gene tree.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    parser.add_argument("--species_tree", default="SpeciesTree.tre", help="Path to the species tree file.")
+    parser.add_argument("--species_tree", default="species_tree.nwk", help="Path to the species tree file.")
     parser.add_argument("--gene_tree", required=True, help="Path to the gene tree file.")
     parser.add_argument("--output_csv", required=True, help="Path for the output CSV file.")
     
