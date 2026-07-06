@@ -33,9 +33,7 @@ This page walks through every top-level module/script so you can find the right 
 | `main.nf` | Nextflow workflow orchestrating the deterministic filter+verify DAG. |
 | `nextflow.config`, `local.config` | Profiles and resource settings for Nextflow runs. |
 | `tests/` | Pytest suite covering IO, solver, calibrator, verifier, CLI glue. Each file mirrors a subsystem: e.g., `test_nulls_calibrator.py`, `test_pipeline_cli.py`. |
-| `analysis/` | Historical notebooks and one-off studies (not part of the shipping pipeline). |
 | `runs/` | Gitignored directory where tarball/regression outputs live. |
-| `HOW_TO_RUN.md` | Legacy HPC playbook; now a pointer to MkDocs. |
 | `README.md` | GitHub landing page with environment summary + CLI table. |
 | Local ignored notes | Backlog tracking for refactor/doc work; keep personal planning files out of version control. |
 

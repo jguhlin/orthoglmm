@@ -19,11 +19,6 @@ For step-by-step execution examples, see the tutorials:
 - [Run With Nextflow](tutorials/nextflow.md)
 - [Interpret Outputs](tutorials/outputs.md)
 
-For AI-assisted operations, use the repo-local Codex skill at
-`.codex/skills/orthoglmm-production/SKILL.md`. It is an operational checklist
-for launching, monitoring, validating, and documenting runs; the guide below
-remains the canonical human-readable reference.
-
 ## Operating Principles
 
 - Use `pixi run ...` for all OrthoGLMM commands. Avoid ad hoc environment

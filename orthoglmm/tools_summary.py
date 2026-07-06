@@ -10,15 +10,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from orthoglmm import result_summary as _sr
 from orthoglmm.provenance import git_state
 from orthoglmm.tools_null_depth import _read_table_auto, _value_counts
 
 
 def cmd_summarize_og(args: argparse.Namespace) -> None:
-    try:
-        import summarize_result as _sr
-    except Exception as e:
-        raise SystemExit(f"Could not import summarize_result.py from repo root: {e}")
     try:
         obj = json.loads(Path(args.json_file).read_text())
     except Exception as e:

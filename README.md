@@ -11,10 +11,7 @@ pixi run smoke-v1     # run the tiny end-to-end workflow check
 ```
 
 For production analyses, start with `docs/production-guide.md`, then keep
-run-specific TOML configs and runbooks with the active analysis project. For
-AI-assisted operations, the
-repo-local skill lives at `.codex/skills/orthoglmm-production/SKILL.md`.
-`PIPELINE.md` and `HOW_TO_RUN.md` are retained as historical entry points.
+run-specific TOML configs and runbooks with the active analysis project.
 
 ## Production Backend
 
@@ -280,5 +277,3 @@ pixi run bench-solver        # solver micro-benchmark
 - `tests/` — unit and property-based tests
 - `docs/production-guide.md` — current production workflow and validation guide
 - `docs/publication-methods.md` — manuscript and reviewer methods notes
-- `.codex/skills/orthoglmm-production/` — repo-local AI skill for production operations
-- `PIPELINE.md`, `HOW_TO_RUN.md` — historical entry points; prefer the production guide for current runs

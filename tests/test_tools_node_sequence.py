@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import types
 from pathlib import Path
 
@@ -510,10 +509,6 @@ outdir = "{tmp_path / "sequence_out"}"
 
     result_json = tmp_path / "OG.json"
     result_json.write_text(json.dumps({"orthogroup_id": "OG1"}), encoding="utf-8")
-    fake_summary_module = types.SimpleNamespace(
-        summarize=lambda obj, **kwargs: f"{obj['orthogroup_id']} markdown={kwargs['markdown']}"
-    )
-    monkeypatch.setitem(sys.modules, "summarize_result", fake_summary_module)
     tools.cmd_summarize_og(
         argparse.Namespace(
             json_file=str(result_json),
@@ -524,7 +519,9 @@ outdir = "{tmp_path / "sequence_out"}"
         )
     )
 
-    assert "OG1 markdown=True" in capsys.readouterr().out
+    summary_out = capsys.readouterr().out
+    assert "Summary for OG1" in summary_out
+    assert "Interpretation Guide" in summary_out
 
     with pytest.raises(SystemExit, match="Failed to read JSON"):
         tools.cmd_summarize_og(

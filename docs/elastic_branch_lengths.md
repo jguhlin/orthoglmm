@@ -107,25 +107,6 @@ pixi run python scripts/run_elastic_solver.py \
 - `branch_scalars.parquet` - Learned scalars for each orthogroup (if `--save-branch-scalars`)
 - `elastic_solver_meta.json` - Metadata (tree info, penalty weight, etc.)
 
-### Visualization
-
-```bash
-# Visualize elastic tree with stretched branches highlighted
-pixi run python analysis/visualize_node_effects.py \
-  --results elastic_results.json \
-  --gene_tree gene_tree.nwk \
-  --outdir plots/ \
-  --elastic-branch-scalars branch_scalars.parquet \
-  --elastic-color-threshold 0.1 \
-  --elastic-width-scale 5.0
-```
-
-**Output:**
-- `plots/elastic_tree.png` - Tree with branch widths proportional to stretch:
-  - **Red branches**: Stretched (slower evolution)
-  - **Teal branches**: Shrunk (faster evolution)
-  - **Gray branches**: Unchanged
-
 ## Hyperparameter Tuning
 
 ### Branch Penalty Weight (`branch_penalty_weight`)
@@ -317,13 +298,7 @@ branch_data = pd.DataFrame({
 })
 branch_data.to_parquet("branch_scalars.parquet", index=False)
 
-# 3. Visualize (via CLI)
-# In shell:
-# python analysis/visualize_node_effects.py \
-#   --results results.json \
-#   --gene_tree tree.nwk \
-#   --outdir plots/ \
-#   --elastic-branch-scalars branch_scalars.parquet
+# 3. Use branch_scalars.parquet as input to your preferred tree plotting tool.
 ```
 
 ## Performance Considerations
@@ -492,7 +467,7 @@ class ElasticSolverResult(SolverResult):
 
 - **Pagel's Lambda**: Pagel (1999) "Inferring the historical pattern of biological evolution"
 - **Phylogenetic regression**: Hadfield & Nakagawa (2010) "General linear mixed model for phylogenetic data"
-- **Elastic phylogenies**: See `DPHYLO_DESIGN_DOCUMENT.md` for the original design
+- **Elastic phylogenies**: experimental branch-length adaptation for follow-up analyses
 
 ### Implementation
 

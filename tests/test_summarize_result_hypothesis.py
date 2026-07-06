@@ -1,16 +1,9 @@
-import importlib.util
-from pathlib import Path
-
 import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
 
-repo_root = Path(__file__).resolve().parents[1]
-mod_path = repo_root / "summarize_result.py"
-spec = importlib.util.spec_from_file_location("summarize_result", str(mod_path))
-sr = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(sr)  # type: ignore
+from orthoglmm import result_summary as sr
+
 _fmt = sr._fmt
 _significance_from_ci = sr._significance_from_ci
 _tail_probability_line = sr._tail_probability_line

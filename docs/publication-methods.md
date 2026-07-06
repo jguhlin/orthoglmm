@@ -7,12 +7,9 @@ This page is a drafting aid for manuscript methods and reviewer responses. It su
 ## Operational Reproducibility
 
 Production runs should be launched and audited with TOML runbooks as described
-in [OrthoGLMM Production Guide](production-guide.md). The repo-local AI skill at
-`.codex/skills/orthoglmm-production/SKILL.md` is a reproducibility aid for
-agents and collaborators: it points them to the same runbooks, validation
-checks, null-depth rules, and handoff notes. It is not a statistical method;
-manuscript text should cite the concrete solver, calibration, null, and
-provenance artifacts from each run.
+in [OrthoGLMM Production Guide](production-guide.md). Manuscript text should
+cite the concrete solver, calibration, null, and provenance artifacts from each
+run.
 
 ## Deterministic Hybrid Solver
 
