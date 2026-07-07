@@ -4,7 +4,13 @@ version = "0.1.0"
 description = "Orthogonal Generalized Linear Mixed Models"
 readme = "README.md"
 authors = [{ name = "OrthoGLMM Team", email = "maintainers@orthoglmm.org" }]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
 dependencies = [
     "dendropy>=4.5",
     "numpy>=2.1,<2.3",
