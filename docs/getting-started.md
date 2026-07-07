@@ -1,15 +1,44 @@
 # Getting Started
 
-## 1. Install dependencies with Pixi
+## 1. Install With Pixi
+
+Preferred installation is from the repository with Pixi:
+
 ```bash
+git clone https://github.com/jguhlin/orthoglmm.git
+cd orthoglmm
 pixi install
 ```
+
 This resolves both the Python packages (JAX, scikit-learn, pyarrow, etc.) and
-the Pixi task entry points defined in `pyproject.toml`. The lockfile is
-canonical; do not mix `pip install` calls into the workspace.
+the Pixi task entry points defined in `pyproject.toml`. The repository
+`pixi.lock` is canonical for reproducible analyses; do not mix ad hoc
+`pip install` calls into this workspace.
 The Pixi activation also clears inherited `LD_PRELOAD` values, which prevents
 cluster module stacks from forcing an older system `libstdc++` ahead of the
 conda-forge runtime used by packages such as `pyarrow`.
+
+The Python package is also available from PyPI:
+
+```bash
+pip install orthoglmm==0.1.0
+orthoglmm smoke --output-dir run --overwrite
+```
+
+To keep PyPI installation inside Pixi rather than using bare `pip`:
+
+```bash
+mkdir orthoglmm-run && cd orthoglmm-run
+pixi init
+pixi add python=3.12
+pixi add --pypi orthoglmm==0.1.0
+pixi run orthoglmm smoke --output-dir run --overwrite
+```
+
+The PyPI package includes the Python command-line entry points and bundled tiny
+test dataset. For production workflows that rely on external tools such as
+DIAMOND, MMseqs2, MCL, MAFFT, or InterProScan, use the repository Pixi
+environment unless you are managing those dependencies separately.
 
 ## 2. Validate the environment
 ```bash

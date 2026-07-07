@@ -5,7 +5,7 @@ OrthoGLMM is a phylogenetic genome-wide association toolkit focused on orthogrou
 - **Deterministic solver** for fast, reproducible screening of thousands of orthogroups with calibrated Wald statistics.
 - **Internal-node and sequence-triage follow-up** for localizing clade effects and routing sequence-evolution candidates to external tools.
 
-This documentation site is organized around the production DAG (prepare → solve → calibrate → verify) plus supporting APIs, validation guidance, and developer notes. All examples assume you created the Pixi environment via `pixi install`.
+This documentation site is organized around the production DAG (prepare → solve → calibrate → verify) plus supporting APIs, validation guidance, and developer notes. The preferred install is the repository Pixi environment via `pixi install`; the PyPI package is also available for package-style use, including `pixi add --pypi orthoglmm==0.1.0` in a separate Pixi workspace.
 
 ## Contents at a Glance
 - [Getting Started](getting-started.md)

@@ -4,11 +4,37 @@ Phylogenetic genome-wide association toolkit for orthogroup-level traits. Tests 
 
 ## Quick Start
 
+Preferred installation is from the repository with Pixi, because the checked-in
+`pixi.lock` pins the Python stack and optional bioinformatics tools used by the
+documented workflows:
+
 ```bash
+git clone https://github.com/jguhlin/orthoglmm.git
+cd orthoglmm
 pixi install          # set up environment
 pixi run pytest       # run tests
 pixi run smoke-v1     # run the tiny end-to-end workflow check
 ```
+
+The Python package is also published on PyPI for package-style installs:
+
+```bash
+pip install orthoglmm==0.1.0
+orthoglmm smoke --output-dir run --overwrite
+```
+
+If you want Pixi to manage a PyPI-package install in a separate workspace:
+
+```bash
+mkdir orthoglmm-run && cd orthoglmm-run
+pixi init
+pixi add python=3.12
+pixi add --pypi orthoglmm==0.1.0
+pixi run orthoglmm smoke --output-dir run --overwrite
+```
+
+For production runs, prefer the repository Pixi environment unless you are
+intentionally managing external tools and non-Python dependencies yourself.
 
 For production analyses, start with `docs/production-guide.md`, then keep
 run-specific TOML configs and runbooks with the active analysis project.
