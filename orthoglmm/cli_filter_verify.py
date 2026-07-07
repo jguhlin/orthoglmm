@@ -1,9 +1,9 @@
-"""CLI wrapper for the filter/verify stage (reuses `scripts/verify_candidates.py`)."""
+"""CLI wrapper for the filter/verify stage."""
 
 from __future__ import annotations
 
 import sys
-from scripts.verify_candidates import build_parser, main as _run_verify  # type: ignore
+from orthoglmm_script_impl.verify_candidates import build_parser, main as _run_verify
 
 
 def parse_args(argv: list[str] | None = None):

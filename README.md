@@ -13,6 +13,59 @@ pixi run smoke-v1     # run the tiny end-to-end workflow check
 For production analyses, start with `docs/production-guide.md`, then keep
 run-specific TOML configs and runbooks with the active analysis project.
 
+## Test Dataset And Reproducible Example
+
+The repository includes a tiny synthetic test dataset at
+[`examples/v1_tiny_orthofinder/`](examples/v1_tiny_orthofinder/). It is not
+biological data; it is a self-contained fixture for checking that installation,
+input parsing, model fitting, solver-null calibration, and output writing work
+from start to finish.
+
+Run the method on the test dataset:
+
+```bash
+git clone https://github.com/jguhlin/orthoglmm.git
+cd orthoglmm
+pixi install
+pixi run orthoglmm smoke \
+  --example-dir examples/v1_tiny_orthofinder \
+  --output-dir runs/v1_tiny_smoke \
+  --overwrite
+```
+
+Equivalent shortcut:
+
+```bash
+pixi run smoke-v1
+```
+
+Test-dataset inputs:
+
+| File | Description |
+|------|-------------|
+| `species.txt` | Species order used to align all matrices and phenotype rows. |
+| `traits.csv` | Synthetic binary trait `Trait` plus `BUSCO` and `GC` covariates. |
+| `covariance.tsv` | Phylogenetic relatedness matrix aligned to `species.txt`. |
+| `species_tree.nwk` | Newick species tree used by fixed-trait clade calibration. |
+| `OrthoFinder/Results/` | Minimal OrthoFinder-like orthogroup tables used as feature input. |
+| `count_matrix.tsv` | Equivalent orthogroup-by-species count matrix for matrix-mode examples. |
+
+Expected outputs under `runs/v1_tiny_smoke/`:
+
+| Output | Description |
+|--------|-------------|
+| `prep.npz` and `prep_meta.json` | Aligned model arrays and input metadata. |
+| `solver/genome_wide_stats.csv` and `.parquet` | Observed orthogroup scan statistics before empirical calibration. |
+| `solver/solver_meta.json` and `solver/solver_summary.json` | Solver settings, provenance, and row counts. |
+| `null_chunks/chunk0.parquet`, `null_chunks/chunk1.parquet` | Packed solver-null calibration shards. |
+| `calibrated_genome_wide_stats.csv` | Final calibrated result table. Use `empirical_p` and `empirical_q` for inference. |
+| `calibrated_top_candidates.csv` | Top calibrated candidates for inspection. |
+| `calibrated_calibrator.json` and `calibrated_summary.json` | Calibration metadata and compact run summary. |
+| `smoke_summary.json` | Commands executed and validation counts for the example run. |
+
+For the expanded step-by-step version of the same run, see
+[`docs/v1-quickstart.md`](docs/v1-quickstart.md).
+
 ## Production Backend
 
 | Backend | Command | Best for |

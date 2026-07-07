@@ -18,20 +18,16 @@ import json
 import math
 import re
 import shutil
-import sys
 from collections import defaultdict
 from pathlib import Path
 
 import pandas as pd
 import dendropy
 
-# Ensure we can import the repo-level helper without installing the package
+from orthoglmm.phylo_relatedness import create_relatedness_matrix
+
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
-
-from create_phylo_relatedness_matrix import create_relatedness_matrix  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:

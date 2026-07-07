@@ -737,9 +737,9 @@ def _create_relatedness_matrix(
     tree_path: str, output_matrix: str, output_species: str
 ) -> None:
     try:
-        from create_phylo_relatedness_matrix import create_relatedness_matrix
+        from orthoglmm.phylo_relatedness import create_relatedness_matrix
     except Exception as exc:
-        raise SystemExit(f"Failed to import create_phylo_relatedness_matrix: {exc}")
+        raise SystemExit(f"Failed to import phylogenetic relatedness helper: {exc}")
     create_relatedness_matrix(tree_path, output_matrix, output_species)
 
 

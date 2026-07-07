@@ -2,6 +2,7 @@
 name = "orthoglmm"
 version = "0.1.0"
 description = "Orthogonal Generalized Linear Mixed Models"
+readme = "README.md"
 authors = [{ name = "OrthoGLMM Team", email = "maintainers@orthoglmm.org" }]
 requires-python = ">=3.12"
 dependencies = [
@@ -130,7 +131,11 @@ dev = [
 [project.scripts]
 orthoglmm = "orthoglmm.tools:main"
 orthoglmm-tools = "orthoglmm.tools:main"
+orthoglmm-pipeline = "orthoglmm.pipeline_cli:main"
+orthoglmm-prepare-data = "orthoglmm.prepare_data_cli:main"
+orthoglmm-calibrate = "orthoglmm.calibrate_results_cli:main"
 orthoglmm-filter-verify = "orthoglmm.cli_filter_verify:main"
+orthoglmm-merge-parquet = "orthoglmm.merge_parquet:main"
 orthoglmm-solver = "orthoglmm.run_ridge_solver_cli:main"
 
 [project.optional-dependencies]

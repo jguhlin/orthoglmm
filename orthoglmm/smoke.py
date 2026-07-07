@@ -40,14 +40,7 @@ def _run_step(cmd: list[str], *, label: str, cwd: Path) -> dict[str, object]:
     print(f"\n== {label}", flush=True)
     print("$ " + " ".join(cmd), flush=True)
     started_at = time.time()
-    env = os.environ.copy()
-    repo_root = str(_repo_root())
-    env["PYTHONPATH"] = (
-        repo_root
-        if not env.get("PYTHONPATH")
-        else repo_root + os.pathsep + env["PYTHONPATH"]
-    )
-    result = subprocess.run(cmd, cwd=cwd, env=env, check=False)
+    result = subprocess.run(cmd, cwd=cwd, env=os.environ.copy(), check=False)
     elapsed = time.time() - started_at
     if result.returncode != 0:
         raise SystemExit(f"Smoke step failed ({result.returncode}): {label}")
@@ -130,7 +123,7 @@ def run_smoke(args: argparse.Namespace) -> Path:
     else:
         output_dir = Path(tempfile.mkdtemp(prefix="orthoglmm_v1_smoke_"))
 
-    cwd = _repo_root()
+    cwd = Path.cwd()
     py = sys.executable
     steps: list[dict[str, object]] = []
     steps.append(
