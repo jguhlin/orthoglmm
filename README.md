@@ -304,6 +304,37 @@ hits are causal candidates, not causal proof; causality requires follow-up
 evidence such as timing, dosage/specificity, independent transitions, functional
 annotation, or sequence-level validation.
 
+### Hypothesis testing
+
+For each orthogroup, HOG, count-matrix row, or derived feature, OrthoGLMM tests
+whether the focal trait coefficient is zero in the feature-as-response model:
+
+```text
+H0: feature presence/count is not associated with the trait after phylogenetic
+    and covariate adjustment.
+H1: feature presence/count is associated with the trait after those adjustments.
+```
+
+Tests are two-sided by default because both enrichment and depletion are
+biologically meaningful. Presence/absence and copy-number are separate test
+modes with separate response models, null pools, calibrated p-values, and FDR
+values; do not pool their raw p-values.
+
+The solver emits raw Wald statistics and nominal p-values, but production
+inference uses solver-rerun empirical calibration. The same solver is rerun
+under matched null inputs, observed `|z|` values are compared with null `|z|`
+pools to compute empirical mid-p values, and Benjamini-Hochberg FDR is computed
+from the calibrated empirical p-values. Use `empirical_p` and `empirical_q` as
+the final inference columns when present.
+
+For highly structured binary traits, the recommended automatic calibration with
+a species tree is `fixed_trait_clade` plus `hybrid` binning: keep the observed
+trait fixed, clade-shuffle feature responses, calibrate presence-like modes
+within matched bins, and calibrate copy-like modes against a global empirical
+null pool. See [Hypothesis Testing](docs/hypothesis-testing.md) and
+[Calibration QC Standards](docs/calibration-qc-standards.md) for the full
+statistical interpretation and QC rules.
+
 ### Calibration is mandatory
 
 Raw p-values from the solver show genomic inflation (lambda_GC >> 1) and are not valid for inference. The solver-permutation calibration corrects this by re-running the solver on matched null inputs and fitting an empirical map from null z-scores to calibrated p-values. Always pass `--calibration-backend solver_permutation` explicitly.

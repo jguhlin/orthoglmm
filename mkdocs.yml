@@ -39,6 +39,7 @@ nav:
       - Interpret Outputs: tutorials/outputs.md
   - Inputs: inputs.md
   - Mathematical Methods: mathematical-methods.md
+  - Hypothesis Testing: hypothesis-testing.md
   - Recommended Research Workflow: research-workflow.md
   - Workflows:
       - Deterministic: workflows/deterministic.md
