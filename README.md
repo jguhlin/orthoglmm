@@ -94,11 +94,34 @@ For the expanded step-by-step version of the same run, see
 
 ## Production Backend
 
-| Backend | Command | Best for |
-|---------|--------|----------|
-| **Deterministic solver** | `pixi run solver` | Genome-wide screening (fast, reproducible) |
+| Backend | Setting | Model orientation | Best for |
+|---------|---------|-------------------|----------|
+| **Reverse score** | `--solver-backend reverse_score` | `trait ~ feature + covariates + phylogenetic PCs` | High-throughput genome-wide triage |
+| **Exact PQL** | `--solver-backend exact_pql` | `feature ~ trait + covariates + phylogenetic covariance` | Small datasets and exact confirmation of shortlisted candidates |
+| **Automatic** | `--solver-backend auto` | Exact PQL when the dense problem fits; otherwise a scalable fallback | General runs where the backend transition is recorded and calibrated |
 
-The deterministic solver is the supported production path for genome-wide scans. The old Bayesian/SVI `orthoglmm.pipeline` runner has been retired; reusable IO and predictor helpers now live in smaller modules.
+The deterministic solver is the supported production path for genome-wide
+scans. Backend choice changes the fitted model and null distribution, so use
+the same backend and tuning settings for the observed scan and empirical-null
+reruns. The old Bayesian/SVI `orthoglmm.pipeline` runner has been retired;
+reusable IO and predictor helpers now live in smaller modules.
+
+### Scope
+
+OrthoGLMM is designed primarily for comparative genome-content associations
+with species-level traits. The supported preparation workflow currently treats
+the focal phenotype as binary and scans presence, copy-number, HOG,
+duplication, xenolog, and related derived features.
+
+It is not currently a differential-abundance pipeline: it does not ingest
+per-taxon metagenomic effect estimates and standard errors, extend terminal
+branches by measurement uncertainty, or fit robust regression on phylogenetic
+independent contrasts. For that use case, see Tran, Kananen, and Bradley's
+[robust permutration preprint](https://doi.org/10.64898/2026.07.15.738679) and
+the associated Phylogenize2/repermulize implementation. The methods are
+complementary: robust permutration targets noisy continuous metagenomic
+differential abundance, whereas OrthoGLMM targets mode-aware comparative
+genome-content scans and their gene-tree-aware follow-up analyses.
 
 ## Deterministic Pipeline (Recommended)
 
@@ -266,54 +289,55 @@ pixi run python -m orthoglmm.qq_plots \
   --outdir qq_plots
 ```
 
-### Model orientation: feature response, trait predictor
+### Model orientation
 
-The exact production solver fits each orthogroup or feature as the species-level
-response and tests the phenotype as the focal predictor:
+OrthoGLMM has two intentional model orientations. The exact PQL backend fits
+each orthogroup or feature as the species-level response and tests the trait as
+the focal predictor:
 
 ```text
 orthogroup presence/count ~ trait + phylogeny + covariates
 ```
 
-This orientation is intentional. OrthoGLMM asks whether a gene-content feature
-is enriched, depleted, expanded, or reduced in trait-positive lineages after
-accounting for shared ancestry and nuisance covariates. A positive effect means
-the feature is more present or has higher copy burden in trait-positive species;
-a negative effect means it is depleted or lower copy in those species.
+This exact model uses the phylogenetic relatedness matrix directly and handles
+presence/absence and copy number with mode-specific response paths. A positive
+effect means that the feature is more present or has higher copy burden in
+trait-positive species; a negative effect means that it is depleted or has
+lower copy burden.
 
-The opposite orientation,
+The high-throughput `reverse_score` backend instead fits:
 
 ```text
-trait ~ orthogroup presence/count + phylogeny + covariates
+trait ~ orthogroup presence/count + covariates + phylogenetic PCs
 ```
 
-is also a valid association question, and for a simple binary trait by binary
-orthogroup table with no phylogeny or covariates it detects nearly the same
-co-occurrence. In real comparative genome scans the two orientations are not
-equivalent: the response likelihood changes, phylogenetic random effects are
-attached to a different stochastic process, sparse orthogroups can separate a
-binary trait model, and calibration must match the fitted statistic.
+This is a nuisance-adjusted score screen using leading eigenvectors of the
+phylogenetic relatedness matrix as covariates. It is intended for scalable
+tier-1 prioritization, followed by exact PQL confirmation where feasible.
 
-We use the feature-as-response model because genome-content presence and copy
-burden have mode-specific error structures that the solver can model directly,
-and because the production null is designed to preserve the observed trait
-geometry while clade-shuffling feature response vectors. This gives a defensible
-phylogenetic enrichment scan: candidate features are associated with
-trait-positive lineages under calibrated empirical nulls. As with GWAS, these
-hits are causal candidates, not causal proof; causality requires follow-up
-evidence such as timing, dosage/specificity, independent transitions, functional
+The two orientations test related association questions, but they are not the
+same estimand. Their response likelihoods, phylogenetic adjustments, effect
+scales, and finite-sample behavior differ. Results always record the selected
+backend, and observed and null runs must use the same one. In either orientation,
+a hit is an associated candidate rather than causal proof; causal interpretation
+requires evidence such as timing, dosage, independent transitions, functional
 annotation, or sequence-level validation.
 
 ### Hypothesis testing
 
 For each orthogroup, HOG, count-matrix row, or derived feature, OrthoGLMM tests
-whether the focal trait coefficient is zero in the feature-as-response model:
+the backend-specific null of no conditional feature-trait association:
 
 ```text
-H0: feature presence/count is not associated with the trait after phylogenetic
-    and covariate adjustment.
-H1: feature presence/count is associated with the trait after those adjustments.
+H0: the feature has no association with the trait after the selected
+    phylogenetic and covariate adjustment.
+H1: the feature is associated with the trait after those adjustments.
 ```
+
+For exact PQL this is a zero focal trait coefficient in the feature-response
+model. For `reverse_score` it is a zero feature score in the trait-response
+model. Do not compare their raw coefficients as though they were on the same
+scale.
 
 Tests are two-sided by default because both enrichment and depletion are
 biologically meaningful. Presence/absence and copy-number are separate test
