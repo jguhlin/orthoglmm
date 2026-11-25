@@ -27,6 +27,7 @@ _EXPORT_MODULES = (
     "orthoglmm.tools_scan",
     "orthoglmm.tools_trait",
     "orthoglmm.tools_summary",
+    "orthoglmm.shortlist",
     "orthoglmm.tools_tasks",
     "orthoglmm.tools_meta",
 )

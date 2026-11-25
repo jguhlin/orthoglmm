@@ -141,6 +141,29 @@ pixi run pipeline \
 
 This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, automatic null scheme selection, and automatic null binning). With `--species-tree`, the automatic calibration path resolves to `fixed_trait_clade` plus hybrid binning. Results in `runs/my_analysis/{trait}/`.
 
+Each completed trait also writes four exploratory shortlist TSVs under its
+`output/` directory: the top 100 and top 1,000 feature–mode rows and parent
+families. To rebuild them from an archived run:
+
+```bash
+orthoglmm shortlist --results calibrated_genome_wide_stats.parquet \
+  --prep-npz prep.npz --feature-matrix orthofinder_features_matrix.tsv \
+  --outdir shortlist
+```
+
+Use a full single-trait CSV, TSV, or Parquet result. The tables rank by absolute
+`z_score` and preserve its sign. Each family is represented by its highest-ranked
+feature and mode. The tie columns show the full span of equal scores before the
+cutoff. Positive and negative carrier counts describe genomes with at least
+one copy in each binary trait group, including for copy-number tests. Supply
+the matched preparation and matrix together for these counts. Missing cohort
+columns, nonbinary phenotypes, or unavailable evidence yield `NA`.
+`trait_origins_covered` counts reconstructed origin clades with presence in
+at least half their tips. `trait_origins_with_gain` counts origins with a
+feature gain on the origin stem or its parent edge. These statistics help
+distinguish an older retained gene from repeated gains. Shortlist ranks are
+exploratory and require no significance cutoff.
+
 For repeatable runs, put the same options in TOML and override only what changes:
 
 ```toml

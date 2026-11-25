@@ -629,7 +629,8 @@ def test_run_one_trait_uses_builders_without_executing_subprocesses(
 
     assert trait_dir == tmp_path / "Trait"
     assert trait_dir.exists()
-    assert len(calls) == 5
+    assert len(calls) == 6
+    assert calls[5][0][1:4] == ["-m", "orthoglmm.tools", "shortlist"]
     assert calls[0][0][1:3] == ["-m", "orthoglmm.prepare_data_cli"]
     assert calls[1][0][1:3] == ["-m", "orthoglmm.run_ridge_solver_cli"]
     assert calls[2][0][1:3] == ["-m", "orthoglmm.calibrate_results_cli"]
