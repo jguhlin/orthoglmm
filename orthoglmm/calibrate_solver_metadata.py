@@ -181,14 +181,28 @@ def _assign_count_bins(
     }
 
 
+def load_optional_solver_metadata(path: str | Path | None) -> dict | None:
+    if not path:
+        return None
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            metadata = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read solver metadata {path}: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Solver metadata {path} must contain a JSON object")
+    return metadata
+
+
 def feature_matrix_paths_for_args(
     args: argparse.Namespace,
 ) -> tuple[str | None, str | None]:
     feature_matrix = getattr(args, "feature_matrix", None)
     feature_metadata = getattr(args, "feature_metadata", None)
-    if getattr(args, "solver_meta", None) and Path(args.solver_meta).exists():
-        with open(args.solver_meta) as fh:
-            meta = json.load(fh)
+    meta = load_optional_solver_metadata(getattr(args, "solver_meta", None))
+    if meta is not None:
         feature_matrix = feature_matrix or meta.get("feature_matrix")
         feature_metadata = feature_metadata or meta.get("feature_metadata")
     return feature_matrix, feature_metadata

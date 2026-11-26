@@ -1,3 +1,4 @@
+import pytest
 from argparse import Namespace
 import json
 
@@ -149,3 +150,24 @@ def test_select_solver_null_orthogroups_builds_meta_from_predictors():
     )
 
     assert selected == ["OG1", "OG3"]
+
+
+@pytest.mark.parametrize("contents", ["{broken", "[]"])
+def test_calibration_paths_reject_invalid_solver_metadata(tmp_path, contents):
+    from orthoglmm.calibrate_config import apply_auto_rho, validate_solver_permutation_args
+
+    path = tmp_path / "solver_meta.json"
+    args = Namespace(solver_meta=str(path), auto_rho=True, gene_tree_glob=None,
+                     gene_tree_list=None, count_matrix=None, solver_null_perms=1)
+    assert feature_matrix_paths_for_args(args) == (None, None)
+    with pytest.raises(ValueError, match="requires --gene-tree"):
+        validate_solver_permutation_args(args)
+    path.write_text(contents)
+    for check in (feature_matrix_paths_for_args, validate_solver_permutation_args,
+                  lambda args: apply_auto_rho(args, {})):
+        with pytest.raises(ValueError, match="solver_meta.json"):
+            check(args)
+    path.write_text('{"feature_matrix": "features.tsv"}')
+    validate_solver_permutation_args(args)
+    with pytest.raises(ValueError, match="solver_meta.json.*rho_blend"):
+        apply_auto_rho(args, {})

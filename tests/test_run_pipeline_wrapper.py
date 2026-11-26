@@ -6,6 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 from hypothesis import assume, given, strategies as st
 
 from scripts.run_pipeline import (
@@ -736,3 +737,24 @@ def test_installed_console_scripts_target_packaged_modules():
     assert tasks["orthoglmm-solver"] == "python -m orthoglmm.run_ridge_solver_cli"
     assert "orthoglmm-laplace" not in tasks
     assert "bench-laplace" not in tasks
+
+
+@pytest.mark.parametrize(("source", "matrix", "sep"), [
+    ({"count_matrix": "counts.csv"}, "counts.csv", "auto"),
+    ({"feature_matrix": "features.csv", "feature_matrix_sep": ","}, "features.csv", ","),
+    ({"orthofinder_results": "Results", "feature_matrix_sep": ","},
+     "out/orthofinder_features_matrix.tsv", "\t"),
+    ({"gene_tree_glob": "*.nwk"}, None, None),
+])
+def test_build_shortlist_command_selects_matrix(source, matrix, sep):
+    from orthoglmm_script_impl.run_pipeline import build_shortlist_command
+
+    cmd = build_shortlist_command(Namespace(**source), "prep", "cal", Path("out"))
+    assert cmd[1:8] == [
+        "-m", "orthoglmm.tools", "shortlist", "--results",
+        "cal_genome_wide_stats.csv", "--outdir", "out",
+    ]
+    expected = [] if matrix is None else [
+        "--prep-npz", "prep.npz", "--feature-matrix", matrix, "--feature-matrix-sep", sep,
+    ]
+    assert cmd[8:] == expected

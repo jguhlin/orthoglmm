@@ -37,6 +37,38 @@ def ranked_views(table):
 COUNTS = ["positive_carriers", "positive_taxa", "negative_carriers", "negative_taxa"]
 
 
+def _matrix_reader(stream, sep):
+    if sep == "auto":
+        first_line = stream.readline()
+        if not first_line.strip():
+            raise ValueError("Feature matrix is empty")
+        try:
+            sep = csv.Sniffer().sniff(first_line, delimiters=",\t;").delimiter
+        except csv.Error as exc:
+            raise ValueError("Cannot detect feature matrix delimiter") from exc
+        stream.seek(0)
+    reader = csv.reader(stream, delimiter=sep.replace("\\t", "\t"))
+    header = next(reader, None)
+    if not header:
+        raise ValueError("Feature matrix is empty")
+    if len(set(header)) != len(header):
+        raise ValueError("Duplicate feature matrix columns")
+    return reader, header
+
+
+def _selected_presence(row, indices, width, seen):
+    feature = row[0]
+    if feature in seen or len(row) != width:
+        raise ValueError(f"Duplicate or malformed matrix row {feature}")
+    try:
+        values = np.array([float(row[i]) for i in indices])
+    except ValueError as exc:
+        raise ValueError(f"Invalid counts for {feature}") from exc
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError(f"Invalid counts for {feature}")
+    return values > 0
+
+
 def carrier_counts(matrix, prep_path, sep, wanted):
     with np.load(prep_path, allow_pickle=True) as prep:
         species = list(map(str, prep["species_list"]))
@@ -47,26 +79,14 @@ def carrier_counts(matrix, prep_path, sep, wanted):
     if not np.isin(y, [0, 1]).all():
         return result
     with get_handle(matrix, "r", compression="infer") as handles:
-        stream = handles.handle
-        if sep == "auto":
-            sep = csv.Sniffer().sniff(stream.readline(), delimiters=",\t;").delimiter
-            stream.seek(0)
-        reader = csv.reader(stream, delimiter=sep.replace("\\t", "\t"))
-        header = next(reader)
-        if len(set(header)) != len(header):
-            raise ValueError("Duplicate feature matrix columns")
+        reader, header = _matrix_reader(handles.handle, sep)
         if set(species).difference(header[1:]):
             return result
         indices = [header.index(s) for s in species]
         for row in reader:
             if not row or row[0] not in wanted:
                 continue
-            if row[0] in result or len(row) != len(header):
-                raise ValueError(f"Duplicate or malformed matrix row {row[0]}")
-            values = np.array([float(row[i]) for i in indices])
-            if not np.isfinite(values).all() or (values < 0).any():
-                raise ValueError(f"Invalid counts for {row[0]}")
-            present = values > 0
+            present = _selected_presence(row, indices, len(header), result)
             result[row[0]] = [sum(present & (y == 1)), sum(y == 1),
                               sum(present & (y == 0)), sum(y == 0)]
     return result

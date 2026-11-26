@@ -152,6 +152,7 @@ test = [
 ]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "integration: integration-style tests that exercise multiple components together",
     "slow: slower-running tests not intended for tight inner loops",

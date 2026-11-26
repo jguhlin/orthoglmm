@@ -42,9 +42,14 @@ NODE_CANDIDATE_COLUMNS = [
 
 def _read_optional_csv(path: str) -> pd.DataFrame:
     try:
-        return pd.read_csv(path)
-    except Exception:
+        table = pd.read_csv(path)
+    except FileNotFoundError:
         return pd.DataFrame()
+    except (OSError, UnicodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        raise ValueError(f"Cannot read candidate summary {path}: {exc}") from exc
+    if not table.empty and "priority" not in table.columns:
+        raise ValueError(f"Candidate summary {path} must contain a 'priority' column")
+    return table
 
 
 def top_candidates(df: pd.DataFrame, columns: list[str], top: int) -> pd.DataFrame:

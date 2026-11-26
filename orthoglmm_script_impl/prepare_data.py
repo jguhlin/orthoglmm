@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse.linalg import ArpackError
 
 from orthoglmm.pipeline_io import prepare_trait_inputs
 from orthoglmm.nulls import estimate_pagels_lambda
@@ -66,7 +68,15 @@ def _pc_covariates(prep: dict, args: argparse.Namespace) -> np.ndarray | None:
 def _optional_pc_covariates(prep: dict, args: argparse.Namespace) -> np.ndarray | None:
     try:
         return _pc_covariates(prep, args)
-    except Exception:
+    except (np.linalg.LinAlgError, ArpackError) as exc:
+        solver = "eigsh" if args.large_n_mode else "eigh"
+        warnings.warn(
+            f"Trait {args.phenotype_column!r}: could not compute {args.pc_k} "
+            f"requested phylogenetic PCs with {solver}: {exc}. "
+            "Continuing without phylogenetic PC covariates.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return None
 
 

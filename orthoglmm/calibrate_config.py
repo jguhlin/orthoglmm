@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from orthoglmm.calibrate_solver_metadata import load_optional_solver_metadata
 from orthoglmm.solver_utils import find_optimal_rho
 
 
@@ -82,9 +82,10 @@ def apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
 
     if not args.auto_rho:
         return
-    if args.solver_meta and Path(args.solver_meta).exists():
-        with open(args.solver_meta) as fh:
-            solver_meta = json.load(fh)
+    solver_meta = load_optional_solver_metadata(getattr(args, "solver_meta", None))
+    if solver_meta is not None:
+        if "rho_blend" not in solver_meta:
+            raise ValueError(f"Solver metadata {args.solver_meta} is missing rho_blend")
         args.rho_blend = solver_meta["rho_blend"]
         print(f"Auto-rho: read rho={args.rho_blend:.4f} from {args.solver_meta}")
         return
@@ -102,13 +103,8 @@ def apply_auto_rho(args: argparse.Namespace, prep: dict) -> None:
 
 
 def _solver_meta_has_feature_matrix(args: argparse.Namespace) -> bool:
-    if not (getattr(args, "solver_meta", None) and Path(args.solver_meta).exists()):
-        return False
-    try:
-        meta = json.loads(Path(args.solver_meta).read_text())
-    except Exception:
-        return False
-    return bool(meta.get("feature_matrix"))
+    meta = load_optional_solver_metadata(getattr(args, "solver_meta", None))
+    return meta is not None and bool(meta.get("feature_matrix"))
 
 
 def _has_solver_permutation_inputs(args: argparse.Namespace) -> bool:

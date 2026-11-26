@@ -646,6 +646,25 @@ def build_result_summary_command(results_csv: str, summary_json: str) -> list[st
     ]
 
 
+def build_shortlist_command(
+    args: argparse.Namespace, prep_prefix: str, cal_prefix: str, output_dir: Path
+) -> list[str]:
+    cmd = [sys.executable, "-m", "orthoglmm.tools", "shortlist", "--results",
+           cal_prefix + "_genome_wide_stats.csv", "--outdir", str(output_dir)]
+    matrix = getattr(args, "feature_matrix", None)
+    sep = getattr(args, "feature_matrix_sep", None) or "\t"
+    if getattr(args, "count_matrix", None):
+        matrix = args.count_matrix
+        sep = getattr(args, "count_matrix_sep", None) or "auto"
+    elif not matrix and getattr(args, "orthofinder_results", None):
+        matrix = str(output_dir / "orthofinder_features_matrix.tsv")
+        sep = "\t"
+    if matrix:
+        cmd += ["--prep-npz", prep_prefix + ".npz", "--feature-matrix", matrix,
+                "--feature-matrix-sep", sep]
+    return cmd
+
+
 def _existing_relative_files(root: Path) -> list[str]:
     if not root.exists():
         return []
@@ -802,18 +821,7 @@ def run_one_trait(
         runner(cmd, f"[{trait}] Step 5/6: Summarize calibrated results"),
     )
 
-    cmd = [sys.executable, "-m", "orthoglmm.tools", "shortlist", "--results",
-           cal_prefix + "_genome_wide_stats.csv", "--outdir", str(output_dir)]
-    matrix = getattr(args, "feature_matrix", None)
-    sep = getattr(args, "feature_matrix_sep", None) or "\t"
-    if getattr(args, "count_matrix", None):
-        matrix = args.count_matrix
-        sep = getattr(args, "count_matrix_sep", None) or "auto"
-    elif getattr(args, "orthofinder_results", None):
-        matrix = str(output_dir / "orthofinder_features_matrix.tsv")
-    if matrix:
-        cmd += ["--prep-npz", prep_prefix + ".npz", "--feature-matrix", matrix,
-                "--feature-matrix-sep", sep]
+    cmd = build_shortlist_command(args, prep_prefix, cal_prefix, output_dir)
     _record_step(step_records, trait, "shortlist", runner(cmd, f"[{trait}] Step 6/6: Exploratory shortlist"))
 
     if getattr(args, "dry_run", False):
