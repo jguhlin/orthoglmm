@@ -139,7 +139,7 @@ pixi run pipeline \
   --outdir runs/my_analysis
 ```
 
-This runs prepare → solve → calibrate → QQ for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, automatic null scheme selection, and automatic null binning). With `--species-tree`, the automatic calibration path resolves to `fixed_trait_clade` plus hybrid binning. Results in `runs/my_analysis/{trait}/`.
+This runs prepare → solve → calibrate → QQ → summary → shortlist for each phenotype with recommended production defaults (`--auto-rho`, `--calibration-backend solver_permutation`, automatic null scheme selection, and automatic null binning). With `--species-tree`, the automatic calibration path resolves to `fixed_trait_clade` plus hybrid binning. Results in `runs/my_analysis/{trait}/`.
 
 Each completed trait also writes four exploratory shortlist TSVs under its
 `output/` directory: the top 100 and top 1,000 feature–mode rows and parent
@@ -158,6 +158,8 @@ cutoff. Positive and negative carrier counts describe genomes with at least
 one copy in each binary trait group, including for copy-number tests. Supply
 the matched preparation and matrix together for these counts. Missing cohort
 columns, nonbinary phenotypes, or unavailable evidence yield `NA`.
+The standard pipeline writes `NA` for both origin fields. The shortlist
+can preserve them from input tables that include reconstruction results.
 `trait_origins_covered` counts reconstructed origin clades with presence in
 at least half their tips. `trait_origins_with_gain` counts origins with a
 feature gain on the origin stem or its parent edge. These statistics help

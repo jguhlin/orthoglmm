@@ -238,3 +238,21 @@ experimentally, record:
 Do not mix CPU observed scans with GPU null scans unless you have validated
 that the backend and numerical behavior are equivalent for the statistic being
 calibrated.
+
+## Exploratory shortlists
+
+Each trait has top 100 and top 1,000 tables for both feature–mode pairs and
+families. The tables rank eligible rows by absolute z-score, breaking ties
+by feature ID and mode. Check `tie_min` and `tie_max` for ties that cross
+the cutoff. The family table keeps the strongest row per parent family,
+using the feature ID when no parent is recorded. A high-ranking sibling
+alone does not establish recovery of a specific gene.
+
+Read the signed score alongside the test mode. Carrier counts measure
+presence in each phenotype group, even for copy-number tests. Inspect the
+count distribution before interpreting dosage. The standard pipeline leaves
+origin coverage and gain coincidence as `NA`. These fields require input
+scores with reconstruction evidence. Missing evidence is unknown.
+
+Shortlist rank is exploratory. Use the calibrated results and their
+diagnostics for significance claims.

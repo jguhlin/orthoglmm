@@ -63,7 +63,7 @@ Use `preset = "smoke"` until paths and outputs are correct. Change to
 pixi run pipeline --config run.toml --dry-run
 ```
 
-The dry run prints the exact prepare, solver, calibration, QQ, and summary
+The dry run prints the exact prepare, solver, calibration, QQ, summary, and shortlist
 commands. Check that:
 
 - the intended trait column appears;
@@ -98,6 +98,10 @@ TraitA/output/calibrated_genome_wide_stats.parquet
 TraitA/output/calibrated_top_candidates.csv
 TraitA/output/calibrated_summary.json
 TraitA/output/calibrated_calibrator.json
+TraitA/output/shortlist_features_top100.tsv
+TraitA/output/shortlist_features_top1000.tsv
+TraitA/output/shortlist_families_top100.tsv
+TraitA/output/shortlist_families_top1000.tsv
 TraitA/output/qq/
 ```
 
@@ -140,3 +144,32 @@ When the smoke run is valid:
    limiting inference.
 3. For large matrices, move to [SLURM](slurm.md) or [Nextflow](nextflow.md)
    chunking instead of running one large local process.
+
+## Explore observed scores without calibration
+
+To rank candidates without drawing null phenotypes, run the solver and
+shortlist directly. This example uses the bundled binary trait and counts.
+
+```bash
+data=examples/v1_tiny_orthofinder
+run=runs/trait_observed
+mkdir -p "$run"
+pixi run python -m orthoglmm.prepare_data_cli \
+  --species-list "$data/species.txt" --cov-matrix "$data/covariance.tsv" \
+  --phenotype-file "$data/traits.csv" --phenotype-column Trait \
+  --busco-column BUSCO --covariate-columns GC --out-prefix "$run/prep"
+
+pixi run solver --prep-npz "$run/prep.npz" \
+  --count-matrix "$data/count_matrix.tsv" \
+  --solver-backend reverse_score --out-format parquet --output-dir "$run/solver"
+
+pixi run orthoglmm shortlist --results "$run/solver/genome_wide_stats.parquet" \
+  --prep-npz "$run/prep.npz" \
+  --feature-matrix "$data/count_matrix.tsv" \
+  --outdir "$run/shortlist"
+```
+
+Use a fresh directory per trait and feature layer. For an OrthoFinder scan,
+pass the solver's exported feature matrix to the shortlist. Keep the matching
+prep file so the carrier counts use the taxa and labels from the scan.
+See [Interpreting shortlists](outputs.md#exploratory-shortlists).
