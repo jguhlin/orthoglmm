@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from orthoglmm import provenance
 from orthoglmm.provenance import (
@@ -187,3 +188,17 @@ def test_write_provenance_records_hashes_and_tolerates_git_state(tmp_path: Path)
     assert payload["extra"]["stage"] == "unit-test"
     assert payload["inputs"][str(inp)] == sha256_file(inp)
     assert payload["outputs"][str(out)] == sha256_file(out)
+
+
+def test_git_helper_tolerates_missing_git_and_surfaces_programming_errors(tmp_path, monkeypatch):
+    def missing_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    def unexpected_error(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(subprocess, "run", missing_git)
+    assert provenance._git(["status"], tmp_path) is None
+    monkeypatch.setattr(subprocess, "run", unexpected_error)
+    with pytest.raises(RuntimeError, match="unexpected"):
+        provenance._git(["status"], tmp_path)

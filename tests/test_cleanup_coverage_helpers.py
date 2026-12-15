@@ -565,7 +565,7 @@ def test_prepare_data_main_omits_pc_covariates_when_disabled_or_eigh_fails(
         monkeypatch.setattr(
             prepare_data.np.linalg,
             "eigh",
-            lambda cov: (_ for _ in ()).throw(RuntimeError("boom")),
+            lambda cov: (_ for _ in ()).throw(np.linalg.LinAlgError("boom")),
         )
 
     args = build_prepare_parser().parse_args(
@@ -585,10 +585,47 @@ def test_prepare_data_main_omits_pc_covariates_when_disabled_or_eigh_fails(
         ]
     )
 
-    prepare_data.main(args)
+    if fail_eigh:
+        with pytest.warns(RuntimeWarning, match="Trait.*1.*eigh.*boom"):
+            prepare_data.main(args)
+    else:
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            prepare_data.main(args)
 
     bundle = np.load(str(out_prefix) + ".npz")
     meta = json.loads((tmp_path / f"prep_pc_{pc_k}_{fail_eigh}_meta.json").read_text())
     assert bundle["pc_covariates"].shape == (2, 0)
     assert meta["lambda_opt"] is None
     assert meta["lambda_success"] is False
+
+
+def test_prepare_data_sparse_pc_failure_and_unexpected_error(monkeypatch):
+    from argparse import Namespace
+    from scipy.sparse.linalg import ArpackError
+
+    args = Namespace(pc_k=2, large_n_mode=True, phenotype_column="trait")
+    prep = {"phylo_cov": np.eye(4)}
+    for error in (ArpackError(-1), RuntimeError("unexpected")):
+        def fail(*args):
+            raise error
+
+        monkeypatch.setattr(prepare_data, "_large_n_pc_covariates", fail)
+        if isinstance(error, ArpackError):
+            with pytest.warns(RuntimeWarning, match="trait.*2.*eigsh"):
+                assert prepare_data._optional_pc_covariates(prep, args) is None
+        else:
+            with pytest.raises(RuntimeError, match="unexpected"):
+                prepare_data._optional_pc_covariates(prep, args)
+
+
+@pytest.mark.parametrize("contents", ["", 'id,priority\n"unterminated', "id\nOG1\n"])
+def test_candidate_reader_reports_invalid_summary_path(tmp_path, contents):
+    path = tmp_path / "candidates.csv"
+    path.write_text(contents)
+    with pytest.raises(ValueError, match="candidates.csv"):
+        _read_optional_csv(str(path))
+    path.write_text("id,priority\n")
+    assert _read_optional_csv(str(path)).empty

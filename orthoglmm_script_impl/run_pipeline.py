@@ -646,6 +646,25 @@ def build_result_summary_command(results_csv: str, summary_json: str) -> list[st
     ]
 
 
+def build_shortlist_command(
+    args: argparse.Namespace, prep_prefix: str, cal_prefix: str, output_dir: Path
+) -> list[str]:
+    cmd = [sys.executable, "-m", "orthoglmm.tools", "shortlist", "--results",
+           cal_prefix + "_genome_wide_stats.csv", "--outdir", str(output_dir)]
+    matrix = getattr(args, "feature_matrix", None)
+    sep = getattr(args, "feature_matrix_sep", None) or "\t"
+    if getattr(args, "count_matrix", None):
+        matrix = args.count_matrix
+        sep = getattr(args, "count_matrix_sep", None) or "auto"
+    elif not matrix and getattr(args, "orthofinder_results", None):
+        matrix = str(output_dir / "orthofinder_features_matrix.tsv")
+        sep = "\t"
+    if matrix:
+        cmd += ["--prep-npz", prep_prefix + ".npz", "--feature-matrix", matrix,
+                "--feature-matrix-sep", sep]
+    return cmd
+
+
 def _existing_relative_files(root: Path) -> list[str]:
     if not root.exists():
         return []
@@ -754,7 +773,7 @@ def run_one_trait(
         step_records,
         trait,
         "prepare",
-        runner(cmd, f"[{trait}] Step 1/5: Prepare data"),
+        runner(cmd, f"[{trait}] Step 1/6: Prepare data"),
     )
 
     # ── Step 2: Solve ────────────────────────────────────────────
@@ -770,7 +789,7 @@ def run_one_trait(
         step_records,
         trait,
         "solver",
-        runner(cmd, f"[{trait}] Step 2/5: Deterministic solver"),
+        runner(cmd, f"[{trait}] Step 2/6: Deterministic solver"),
     )
 
     # ── Step 3: Calibrate ────────────────────────────────────────
@@ -779,7 +798,7 @@ def run_one_trait(
         step_records,
         trait,
         "calibrate",
-        runner(cmd, f"[{trait}] Step 3/5: Calibrate (solver-permutation)"),
+        runner(cmd, f"[{trait}] Step 3/6: Calibrate (solver-permutation)"),
     )
 
     # ── Step 4: QQ plots ─────────────────────────────────────────
@@ -789,7 +808,7 @@ def run_one_trait(
         step_records,
         trait,
         "qq",
-        runner(cmd, f"[{trait}] Step 4/5: QQ plots"),
+        runner(cmd, f"[{trait}] Step 4/6: QQ plots"),
     )
 
     # ── Step 5: Result summary ───────────────────────────────────
@@ -799,8 +818,11 @@ def run_one_trait(
         step_records,
         trait,
         "summarize",
-        runner(cmd, f"[{trait}] Step 5/5: Summarize calibrated results"),
+        runner(cmd, f"[{trait}] Step 5/6: Summarize calibrated results"),
     )
+
+    cmd = build_shortlist_command(args, prep_prefix, cal_prefix, output_dir)
+    _record_step(step_records, trait, "shortlist", runner(cmd, f"[{trait}] Step 6/6: Exploratory shortlist"))
 
     if getattr(args, "dry_run", False):
         print(f"\n  Dry-run plan for '{trait}' targets: {output_dir}/")
@@ -1238,6 +1260,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"  {trait}:")
         print(f"    Output:     {output_dir}/")
         print(f"    Stats:      {output_dir}/calibrated_genome_wide_stats.csv")
+        print(f"    Shortlists: {output_dir}/shortlist_{{features,families}}_top{{100,1000}}.tsv")
         print(f"    Top hits:   {output_dir}/calibrated_top_candidates.csv")
         print(f"    QQ plots:   {output_dir}/qq/")
         print(f"    Summary:    {output_dir}/calibrated_summary.json")

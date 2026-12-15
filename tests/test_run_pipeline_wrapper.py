@@ -6,6 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
 from hypothesis import assume, given, strategies as st
 
 from scripts.run_pipeline import (
@@ -629,7 +630,8 @@ def test_run_one_trait_uses_builders_without_executing_subprocesses(
 
     assert trait_dir == tmp_path / "Trait"
     assert trait_dir.exists()
-    assert len(calls) == 5
+    assert len(calls) == 6
+    assert calls[5][0][1:4] == ["-m", "orthoglmm.tools", "shortlist"]
     assert calls[0][0][1:3] == ["-m", "orthoglmm.prepare_data_cli"]
     assert calls[1][0][1:3] == ["-m", "orthoglmm.run_ridge_solver_cli"]
     assert calls[2][0][1:3] == ["-m", "orthoglmm.calibrate_results_cli"]
@@ -735,3 +737,24 @@ def test_installed_console_scripts_target_packaged_modules():
     assert tasks["orthoglmm-solver"] == "python -m orthoglmm.run_ridge_solver_cli"
     assert "orthoglmm-laplace" not in tasks
     assert "bench-laplace" not in tasks
+
+
+@pytest.mark.parametrize(("source", "matrix", "sep"), [
+    ({"count_matrix": "counts.csv"}, "counts.csv", "auto"),
+    ({"feature_matrix": "features.csv", "feature_matrix_sep": ","}, "features.csv", ","),
+    ({"orthofinder_results": "Results", "feature_matrix_sep": ","},
+     "out/orthofinder_features_matrix.tsv", "\t"),
+    ({"gene_tree_glob": "*.nwk"}, None, None),
+])
+def test_build_shortlist_command_selects_matrix(source, matrix, sep):
+    from orthoglmm_script_impl.run_pipeline import build_shortlist_command
+
+    cmd = build_shortlist_command(Namespace(**source), "prep", "cal", Path("out"))
+    assert cmd[1:8] == [
+        "-m", "orthoglmm.tools", "shortlist", "--results",
+        "cal_genome_wide_stats.csv", "--outdir", "out",
+    ]
+    expected = [] if matrix is None else [
+        "--prep-npz", "prep.npz", "--feature-matrix", matrix, "--feature-matrix-sep", sep,
+    ]
+    assert cmd[8:] == expected

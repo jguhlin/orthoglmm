@@ -38,6 +38,14 @@ def build_parser(commands: Any) -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    shortlist = sub.add_parser("shortlist", help="Write exploratory feature and family rankings")
+    shortlist.add_argument("--results", required=True)
+    shortlist.add_argument("--outdir", required=True)
+    shortlist.add_argument("--prep-npz")
+    shortlist.add_argument("--feature-matrix")
+    shortlist.add_argument("--feature-matrix-sep", default="\t")
+    shortlist.set_defaults(func=commands.cmd_shortlist)
+
     p_version = sub.add_parser(
         "version", help="Report OrthoGLMM version and git state."
     )

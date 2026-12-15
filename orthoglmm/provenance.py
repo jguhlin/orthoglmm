@@ -83,7 +83,7 @@ def _git(args: list[str], repo_root: Path) -> str | None:
             check=False,
             timeout=30,
         )
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
         return None
